@@ -289,11 +289,11 @@ try:
         scene.render.filepath = path
         bpy.ops.render.render(write_still=True)
         REPORT['files'][name] = 'view_%s.png' % name
-    # planche d'une animation : 4 instants du mouvement cote a cote (les deux premieres animations seulement)
+    # planche d'une animation : 4 instants du mouvement cote a cote (les quatre premieres animations seulement)
     strip_size = 256
     scene.render.resolution_x = strip_size
     scene.render.resolution_y = strip_size
-    for idx, anim in enumerate(ANIMATIONS[:2]):
+    for idx, anim in enumerate(ANIMATIONS[:4]):
         frames = [k[0] for ks in anim.keys.values() for k in ks]
         if not frames:
             continue
