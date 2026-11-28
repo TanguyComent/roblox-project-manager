@@ -4,6 +4,8 @@
 import { isInline, type Attachment } from './attachments.ts'
 import { DEFAULT_TITLE, EFFORTS, MAX_PROMPT, MAX_TITLE, MODELS, type Chat, type ChatMessage, type ChatState } from './chats.ts'
 import { renderMarkdown } from './markdown.ts'
+import { modelBlockHtml } from './models-views.ts'
+import type { ModelRow } from './models.ts'
 import type { PreviewRow } from './previews.ts'
 import type { Project } from './projects.ts'
 import { alert, appPage, csrfField, esc, type Viewer } from './views.ts'
@@ -100,7 +102,7 @@ export function uiBlockHtml(n: number, rows: PreviewRow[] | undefined): string {
   </div>`
 }
 
-function assistantHtml(m: ChatMessage, events: JobEvent[], previews: PreviewRow[] | undefined) {
+function assistantHtml(m: ChatMessage, events: JobEvent[], previews: PreviewRow[] | undefined, models: ModelRow[] | undefined) {
   const activity = activityHtml(m, events)
   let body = ''
   if (m.status === 'pending') {
@@ -114,7 +116,7 @@ function assistantHtml(m: ChatMessage, events: JobEvent[], previews: PreviewRow[
       duration(d.durationMs), money(d.costUsd),
       d.limit ? `<span class="warn-text" title="La reponse a ete interrompue pour controler la consommation : ecris « continue » pour poursuivre.">${d.limit === 'turns' ? 'limite de tours atteinte' : 'plafond de cout atteint'}</span>` : '',
     ].filter(Boolean) : []
-    body = `<div class="answer md">${renderMarkdown(m.content, { uiBlock: (n) => uiBlockHtml(n, previews) })}</div>
+    body = `<div class="answer md">${renderMarkdown(m.content, { uiBlock: (n) => uiBlockHtml(n, previews), modelBlock: (n) => modelBlockHtml(n, models) })}</div>
     ${d ? `<div class="reply-meta">${meta.map((x) => `<span>${x}</span>`).join('<span aria-hidden="true">·</span>')}<span class="stamp">${esc(ago(m.created_at))}</span></div>
     ${d.pushError ? alert(`Push impossible : ${d.pushError}`) : ''}
     ${d.commits?.length ? `<ul class="commits">${d.commits.map((c) => `<li><code>${esc(c)}</code></li>`).join('')}</ul>` : ''}
@@ -144,7 +146,7 @@ function stagedHtml(files: Attachment[], chatUrl: string) {
 }
 
 /** Fil de la conversation (renvoye tel quel par l'endpoint live). */
-export function threadHtml(o: { files: Map<number, Attachment[]>; chatUrl: string; messages: ChatMessage[]; events: Map<number, JobEvent[]>; previews: Map<number, PreviewRow[]>; noWorker: boolean; workerName: string | null }) {
+export function threadHtml(o: { files: Map<number, Attachment[]>; chatUrl: string; messages: ChatMessage[]; events: Map<number, JobEvent[]>; previews: Map<number, PreviewRow[]>; models: Map<number, ModelRow[]>; noWorker: boolean; workerName: string | null }) {
   const parts: string[] = []
   if (o.noWorker) parts.push(alert(`Aucun Worker connecte${o.workerName ? ` (« ${o.workerName} »)` : ''} ne dispose de Git et de Claude Code : la demande attend. Lance un Worker, ou verifie ses outils sur la page Workers.`))
   if (!o.messages.length) {
@@ -154,13 +156,13 @@ export function threadHtml(o: { files: Map<number, Attachment[]>; chatUrl: strin
   for (const m of o.messages) {
     parts.push(m.role === 'user'
       ? `<div class="msg user" id="m${m.id}"><div class="bubble">${filesHtml(o.files.get(m.id), o.chatUrl)}${esc(m.content)}</div></div>`
-      : assistantHtml(m, m.job_id ? (o.events.get(m.job_id) ?? []) : [], m.job_id ? o.previews.get(m.job_id) : undefined))
+      : assistantHtml(m, m.job_id ? (o.events.get(m.job_id) ?? []) : [], m.job_id ? o.previews.get(m.job_id) : undefined, m.job_id ? o.models.get(m.job_id) : undefined))
   }
   return `<div class="thread">${parts.join('\n')}</div>`
 }
 
 export interface ChatPageData {
-  project: Project; chats: Chat[]; chat: Chat | null; files: Map<number, Attachment[]>; staged: Attachment[]; messages: ChatMessage[]; events: Map<number, JobEvent[]>; previews: Map<number, PreviewRow[]>
+  project: Project; chats: Chat[]; chat: Chat | null; files: Map<number, Attachment[]>; staged: Attachment[]; messages: ChatMessage[]; events: Map<number, JobEvent[]>; previews: Map<number, PreviewRow[]>; models: Map<number, ModelRow[]>
   hasProjectRepo: boolean; noWorker: boolean; pending: boolean; error?: string
 }
 
@@ -204,7 +206,7 @@ export function chatPage(o: Viewer & ChatPageData) {
           </details>
         </div>
       </header>
-      <div class="messages" id="messages">${threadHtml({ files: o.files, chatUrl: base, messages: o.messages, events: o.events, previews: o.previews, noWorker: o.noWorker, workerName: c.worker_name })}</div>
+      <div class="messages" id="messages">${threadHtml({ files: o.files, chatUrl: base, messages: o.messages, events: o.events, previews: o.previews, models: o.models, noWorker: o.noWorker, workerName: c.worker_name })}</div>
       <div class="composer-wrap">
         <div class="composer-error" id="composer-error">${alert(o.error)}</div>
         <form class="composer" id="composer" method="post" action="${base}/messages" autocomplete="off" data-attach="${base}/attachments" data-csrf="${esc(o.csrf)}">

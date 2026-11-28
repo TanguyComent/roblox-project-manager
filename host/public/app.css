@@ -508,3 +508,18 @@ ul.diag li { padding: 8px 10px; background: var(--surface2); border: 1px solid v
 #lib-modal[open] { animation: lib-pop .2s cubic-bezier(.2, .8, .2, 1); }
 #lib-modal[open]::backdrop { animation: lib-fade .2s ease-out; }
 @media (prefers-reduced-motion: reduce) { #lib-modal[open], #lib-modal[open]::backdrop { animation: none; } .lib-card .lib-thumb { transition: none; } }
+
+/* Modeles 3D */
+.no-thumb { display: grid; place-items: center; width: 100%; height: 100%; font-size: 22px; font-weight: 700; letter-spacing: .05em; color: var(--accent); background: var(--surface3); }
+.model-frame { display: block; width: 100%; aspect-ratio: 4 / 3; border: 0; border-radius: 12px; background: #1f2128; }
+.model-block { max-width: 560px; margin: 10px 0; padding: 10px; background: var(--surface); border: 1px solid var(--line2); border-radius: 12px; }
+.model-block .ui-preview-head { display: flex; align-items: center; flex-wrap: wrap; gap: 4px 12px; margin-bottom: 8px; }
+.model-block.unavailable { padding: 8px 12px; }
+.model-info { grid-template-columns: minmax(280px, 1.1fr) 1fr; }
+.info-viewer .model-frame { min-height: 300px; }
+body.embed-model { margin: 0; height: 100vh; overflow: hidden; background: #1f2128; }
+body.embed-model #viewer { position: absolute; inset: 0; }
+body.embed-model #viewer canvas { display: block; touch-action: none; }
+.viewer-note { position: absolute; inset: 0; display: grid; place-items: center; margin: 0; padding: 16px; text-align: center; font-size: 14px; color: var(--muted); pointer-events: none; }
+.viewer-note[hidden] { display: none; }
+@media (max-width: 720px) { .model-info { grid-template-columns: 1fr; } }

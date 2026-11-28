@@ -23,3 +23,13 @@ export async function uploadPreview(hostUrl: string, token: string, jobId: numbe
   if (!res.ok || typeof body.id !== 'string') throw new Error(typeof body.error === 'string' ? body.error : `refuse par le Host (${res.status})`)
   return body.id
 }
+
+/** Envoie un modele 3D (GLB + vignette) au Host, qui le range dans la bibliotheque de modeles de l'utilisateur. Renvoie l'identifiant du modele. */
+export async function uploadModel(hostUrl: string, token: string, jobId: number, m: import('./models.ts').ModelUpload, fetchImpl: typeof fetch = fetch): Promise<string> {
+  const res = await fetchImpl(new URL('/api/worker/models', hostUrl), {
+    method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` }, body: JSON.stringify({ jobId, ...m }), signal: AbortSignal.timeout(180_000),
+  })
+  const body = (await res.json().catch(() => ({}))) as { id?: unknown; error?: unknown }
+  if (!res.ok || typeof body.id !== 'string') throw new Error(typeof body.error === 'string' ? body.error : `refuse par le Host (${res.status})`)
+  return body.id
+}

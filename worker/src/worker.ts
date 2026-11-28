@@ -2,7 +2,7 @@
 import { defaultHandlers, JobCancelled, type JobHandler } from './jobs.ts'
 import { downloadAttachment } from './attachments.ts'
 import { downloadLibraryImage, publishLibrary, searchLibrary } from './library.ts'
-import { uploadPreview } from './upload.ts'
+import { uploadModel, uploadPreview } from './upload.ts'
 import { CLOSE, PROTOCOL_VERSION, WORKER_WS_PATH, type Capability, type HostMessage, type WorkerMessage } from './protocol.ts'
 
 export type WorkerState = 'connecting' | 'connected' | 'waiting' | 'stopped' | 'rejected'
@@ -71,6 +71,7 @@ export function startWorker(opts: WorkerOptions): RunningWorker {
         downloadAttachment: (id) => downloadAttachment(opts.hostUrl, opts.token, id),
         downloadLibraryImage: (id) => downloadLibraryImage(opts.hostUrl, opts.token, id),
         searchLibrary: (q) => searchLibrary(opts.hostUrl, opts.token, q),
+        uploadModel: (m) => uploadModel(opts.hostUrl, opts.token, jobId, m),
         publishLibrary: (ids) => publishLibrary(opts.hostUrl, opts.token, ids),
       })
       send({ type: 'result', jobId, ok: true, output })
