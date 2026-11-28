@@ -28,6 +28,8 @@ export interface MarkdownOptions {
    * Numerotation identique a celle du Worker (worker/src/preview.ts, scanFences) : seuls les blocs de code de premier niveau comptent.
    */
   uiBlock?: (n: number, raw: string) => string
+  /** Rendu des blocs ```rpm-model (modeles 3D) : meme principe, rang compte a part. */
+  modelBlock?: (n: number, raw: string) => string
 }
 
 export function renderMarkdown(src: string, opts: MarkdownOptions = {}): string {
@@ -35,6 +37,7 @@ export function renderMarkdown(src: string, opts: MarkdownOptions = {}): string 
   const out: string[] = []
   let i = 0
   let uiN = 0
+  let modelN = 0
   const startsBlock = (l: string) => /^(```|#{1,6}\s|\s*[-*+]\s|\s*\d+[.)]\s|>\s?|\s*---+\s*$)/.test(l)
 
   while (i < lines.length) {
@@ -48,6 +51,7 @@ export function renderMarkdown(src: string, opts: MarkdownOptions = {}): string 
       while (i < lines.length && !/^```[ \t]*$/.test(lines[i])) code.push(lines[i++])
       i++ // fence fermante (absente : le bloc va jusqu'a la fin)
       if (fence[1] === 'rpm-ui' && opts.uiBlock) { out.push(opts.uiBlock(uiN++, code.join('\n'))); continue }
+      if (fence[1] === 'rpm-model' && opts.modelBlock) { out.push(opts.modelBlock(modelN++, code.join('\n'))); continue }
       out.push(`<pre class="code md-code"><code>${esc(code.join('\n'))}</code></pre>`)
       continue
     }

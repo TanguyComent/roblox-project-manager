@@ -294,6 +294,29 @@ export const MIGRATIONS = [
   // 19 : contexte automatique des chats envoye seulement quand il change (empreinte du dernier contexte envoye, messages depuis) : voir worker/src/ai.ts.
   `ALTER TABLE chats ADD COLUMN context_hash TEXT;
    ALTER TABLE chats ADD COLUMN context_age INTEGER NOT NULL DEFAULT 0;`,
+  // 20 : bibliotheque de modeles 3D de l'utilisateur (GLB sur disque, metadonnees ici). job_id / block_n : le chat qui l'a montre (bloc rpm-model de rang n).
+  `CREATE TABLE models (
+     id TEXT PRIMARY KEY,
+     user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+     title TEXT NOT NULL,
+     description TEXT NOT NULL DEFAULT '',
+     tags TEXT NOT NULL DEFAULT '',
+     triangles INTEGER NOT NULL DEFAULT 0,
+     vertices INTEGER NOT NULL DEFAULT 0,
+     objects INTEGER NOT NULL DEFAULT 0,
+     materials INTEGER NOT NULL DEFAULT 0,
+     dims TEXT NOT NULL DEFAULT '',
+     size INTEGER NOT NULL,
+     sha256 TEXT NOT NULL,
+     source TEXT NOT NULL CHECK (source IN ('ai', 'upload')),
+     blender TEXT,
+     job_id INTEGER,
+     block_n INTEGER,
+     has_thumb INTEGER NOT NULL DEFAULT 0,
+     created_at INTEGER NOT NULL
+   );
+   CREATE INDEX models_user ON models(user_id, created_at DESC);
+   CREATE INDEX models_job ON models(job_id, block_n);`,
 ]
 
 export function openDb(file?: string): Db {

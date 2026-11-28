@@ -1,0 +1,12 @@
+{
+  "name": "rpm-model-viewer",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Visionneuse 3D (three.js) des modeles GLB : construit host/public/model-viewer.js (fichier commite : le Host n'a pas besoin de Node pour le servir).",
+  "scripts": {
+    "build": "esbuild src/viewer.js --bundle --minify --format=iife --legal-comments=none --outfile=../host/public/model-viewer.js"
+  },
+  "dependencies": { "three": "0.187.0" },
+  "devDependencies": { "esbuild": "0.28.2" }
+}

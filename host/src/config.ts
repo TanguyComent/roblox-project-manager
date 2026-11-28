@@ -30,6 +30,12 @@ export const config = {
     maxZip: Number(env.LIBRARY_MAX_ZIP_MB ?? 300) * 1048576,
     maxZipEntries: Number(env.LIBRARY_MAX_ZIP_ENTRIES ?? 20000),
   },
+  // Bibliotheque de modeles 3D (voir models.ts).
+  models: {
+    maxFile: Number(env.MODELS_MAX_FILE_MB ?? 40) * 1048576,
+    maxModels: Number(env.MODELS_MAX_COUNT ?? 500),
+    userQuota: Number(env.MODELS_QUOTA_MB ?? 1024) * 1048576,
+  },
   get secureCookies() { return this.publicUrl.startsWith('https://') },
 }
 
