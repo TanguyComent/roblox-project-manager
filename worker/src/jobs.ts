@@ -15,6 +15,8 @@ export interface JobContext {
   searchLibrary?(q: { query?: string; scope?: string; style?: string; subject?: string; color?: string; ratio?: string; id?: string; similar?: string }): Promise<unknown>
   /** Demande au Host de publier des images de la bibliotheque sur Roblox (integration d'un concept dans le projet). */
   publishLibrary?(ids: string[]): Promise<unknown>
+  /** Envoie un modele 3D (construit par l'IA) au Host : bibliotheque de modeles et affichage dans le chat. Renvoie l'identifiant du modele. */
+  uploadModel?(m: import('./models.ts').ModelUpload): Promise<string>
   uploadPreview?(dir: string | null, meta: import('./preview.ts').PreviewMeta): Promise<string>
 }
 export type JobHandler = (ctx: JobContext) => Promise<unknown>

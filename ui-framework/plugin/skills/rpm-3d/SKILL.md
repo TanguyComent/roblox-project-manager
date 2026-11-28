@@ -1,0 +1,73 @@
+---
+name: rpm-3d
+description: Creer un modele 3D (objet, arme, decor, personnage simple) avec Blender, VERIFIER son rendu sur trois vues, puis le MONTRER a l'utilisateur dans le chat et l'ajouter a sa bibliotheque de modeles. A utiliser des que l'utilisateur demande un modele 3D, un mesh, un objet 3D, une arme, un prop ou un decor en 3D.
+---
+
+# Creer et montrer un modele 3D
+
+L'utilisateur ne voit PAS ton script : il voit le modele que tu **montres**. Toi, tu **vois** ce que tu construis : l'outil `model_build` te renvoie trois rendus. Travaille en boucle : script → rendu → regard critique → correction → montrer.
+
+## 1. L'outil `model_build(name, script, title?, description?, tags?)`
+
+- `script` : du Python Blender (`bpy`) qui construit le modele dans une **scene vide**. Ne cree ni camera, ni lumiere : le rendu s'en occupe.
+- `name` : identifiant court (minuscules, chiffres, tirets : `epee-acier`). Le meme `name` **remplace** la version precedente.
+- Il te renvoie : nombre d'objets / triangles / sommets, dimensions, et **trois images** (3/4, face, cote). **Regarde-les vraiment** : proportions, symetrie, parties manquantes ou flottantes, echelle relative, couleurs.
+- 8 constructions par reponse au plus. Une erreur de script te renvoie la ligne et l'exception : corrige et recommence.
+
+### Ce que le script peut faire (et ne peut pas)
+
+Le script est **analyse avant d'etre execute**. Autorise : `import bpy, bmesh, mathutils, math, random, colorsys, itertools, functools, collections`, les primitives (`bpy.ops.mesh.primitive_cube_add`, `..._uv_sphere_add`, `..._cylinder_add`, `..._cone_add`, `..._torus_add`...), les transformations (`bpy.ops.transform.*`, `scale`, `location`, `rotation_euler`), les modificateurs (`bevel`, `mirror`, `array`, `subsurf`, `solidify`), `bmesh`, les materiaux simples (`bpy.data.materials.new`, `diffuse_color`).
+Refuse : tout import d'un autre module (`os`, `sys`, `subprocess`...), `open`, `exec`, `eval`, `getattr`, les acces `__xxx__`, les operateurs de fichiers (import / export / save / load, `bpy.ops.wm`, `bpy.ops.script`, `bpy.data.images.load`...). Pas de reseau, pas de fichiers : tu ne fais que **construire la geometrie**.
+
+## 2. Qualite d'un modele pour un jeu Roblox
+
+- **Poids** : vise 500 a 5 000 triangles ; jamais plus de 20 000 pour un objet. Pas de sphere a 64 segments pour une poignee.
+- **Echelle** : 1 unite Blender ≈ 1 metre ; un stud Roblox vaut environ 0,28 m. Un objet tenu en main fait 0,3 a 1 m ; un personnage environ 1,8 m.
+- **Orientation** : Z vers le haut dans Blender, l'avant du modele vers **−Y**. L'origine au centre de la base (ou de la poignee pour une arme).
+- **Style** : formes simples et lisibles, silhouettes claires (low poly). Plusieurs objets simples bien assembles valent mieux qu'un seul objet complique.
+- **Couleurs** : un **materiau par couleur** (`diffuse_color`), peu de materiaux (≤ 6). Pas de textures externes.
+- **Proprete** : rien ne doit flotter ni se chevaucher par erreur ; applique les echelles (`bpy.ops.object.transform_apply(scale=True)`) avant d'assembler plusieurs pieces.
+
+Squelette type :
+
+```python
+import bpy, math
+
+def materiau(nom, couleur):
+    m = bpy.data.materials.new(nom)
+    m.diffuse_color = (*couleur, 1)
+    return m
+
+acier = materiau("acier", (0.62, 0.66, 0.72))
+bois = materiau("bois", (0.35, 0.22, 0.12))
+
+bpy.ops.mesh.primitive_cube_add(size=1, location=(0, 0, 1.0))
+lame = bpy.context.active_object
+lame.scale = (0.10, 0.02, 1.0)
+lame.data.materials.append(acier)
+
+bpy.ops.mesh.primitive_cylinder_add(vertices=8, radius=0.04, depth=0.3, location=(0, 0, -0.2))
+manche = bpy.context.active_object
+manche.data.materials.append(bois)
+```
+
+## 3. Montrer le modele
+
+Quand le modele te convient, termine ta reponse par un bloc `rpm-model` (apres ton texte, jamais dans un autre bloc de code) :
+
+````
+```rpm-model
+{"file": "_models/epee-acier.glb", "title": "Epee en acier"}
+```
+````
+
+- `file` : toujours `_models/<name>.glb` (le `name` donne a `model_build`).
+- Le modele est alors **ajoute a la bibliotheque de modeles de l'utilisateur** et affiche en 3D dans le chat (il peut le tourner et zoomer).
+- 6 blocs au plus par reponse. Montre le **meilleur** modele obtenu, pas chaque essai.
+- Dis en une phrase ce que tu as construit (triangles, dimensions, choix de style) et propose une variante ou un ajustement.
+
+## 4. Ce que tu ne fais pas
+
+- Pas de textures peintes ni d'animations (pas encore).
+- Pas d'import de modeles existants : tu construis a partir de primitives.
+- Pas de publication sur Roblox : l'utilisateur gere cela depuis sa bibliotheque.
