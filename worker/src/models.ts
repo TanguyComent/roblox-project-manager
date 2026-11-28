@@ -10,7 +10,7 @@ export const MAX_MODEL_BLOCKS = 6
 export const MAX_GLB_BYTES = 40 * 1024 * 1024
 const SLUG = /^[a-z0-9][a-z0-9-]{0,39}$/
 
-export interface ModelMeta { slug: string; title: string; description: string; tags: string[]; stats: ModelStats; blender: string | null }
+export interface ModelMeta { slug: string; title: string; description: string; tags: string[]; stats: ModelStats; blender: string | null; animations?: { name: string; duration: number }[] }
 export const isSlug = (s: unknown): s is string => typeof s === 'string' && SLUG.test(s)
 export const modelPaths = (atelier: string, slug: string) => ({ dir: join(atelier, MODELS_DIR), glb: join(atelier, MODELS_DIR, `${slug}.glb`), png: join(atelier, MODELS_DIR, `${slug}.png`), json: join(atelier, MODELS_DIR, `${slug}.json`) })
 

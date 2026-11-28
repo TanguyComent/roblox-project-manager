@@ -69,6 +69,82 @@ def safe_import(name, globals=None, locals=None, fromlist=(), level=0):
     return __import__(name, globals, locals, fromlist, level)
 
 
+MAX_ANIMATIONS = 12
+MAX_SECONDS = 60
+
+
+class _Animation:
+    """Une animation nommee : des cles de position / rotation (degres) / echelle sur des objets. Fournie au script sous le nom `animation(nom, fps=24, interpolation='BEZIER')`."""
+
+    def __init__(self, registry, name, fps, interpolation):
+        self.name = str(name)[:40]
+        self.fps = fps
+        self.interpolation = interpolation
+        self.keys = {}  # objet -> liste de (image, position, rotation, echelle)
+        registry.append(self)
+
+    def key(self, obj, frame, location=None, rotation=None, scale=None):
+        if obj is None or getattr(obj, 'type', None) is None:
+            raise ValueError("key() attend un objet Blender")
+        self.keys.setdefault(obj, []).append((float(frame), location, rotation, scale))
+        return self
+
+
+ANIMATIONS = []
+
+
+def make_animation(name, fps=24, interpolation='BEZIER'):
+    if interpolation not in ('BEZIER', 'LINEAR', 'CONSTANT'):
+        raise ValueError("interpolation : 'BEZIER', 'LINEAR' ou 'CONSTANT'")
+    if not (1 <= int(fps) <= 60):
+        raise ValueError('fps : entre 1 et 60')
+    if len(ANIMATIONS) >= MAX_ANIMATIONS:
+        raise ValueError('trop d animations (%d au plus)' % MAX_ANIMATIONS)
+    if any(a.name == str(name)[:40] for a in ANIMATIONS):
+        raise ValueError('une animation porte deja le nom « %s »' % name)
+    return _Animation(ANIMATIONS, name, int(fps), interpolation)
+
+
+def bake_animations(bpy, math):
+    """Transforme les animations declarees en actions Blender rangees dans des pistes NLA (une piste par animation, du nom de l'animation) : c'est ce que l'export glTF lit.
+    Les objets retrouvent ensuite leur pose de depart."""
+    rest = {}
+    for anim in ANIMATIONS:
+        for obj in anim.keys:
+            if obj not in rest:
+                obj.rotation_mode = 'XYZ'
+                rest[obj] = (tuple(obj.location), tuple(obj.rotation_euler), tuple(obj.scale))
+    for anim in ANIMATIONS:
+        for obj, keys in anim.keys.items():
+            ad = obj.animation_data_create()
+            ad.action = None
+            act = bpy.data.actions.new('%s__%s' % (anim.name, obj.name))
+            ad.action = act
+            loc0, rot0, sc0 = rest[obj]
+            for frame, location, rotation, scale in sorted(keys, key=lambda k: k[0]):
+                # une cle donne l'etat de TOUS les canaux (ceux non precises gardent la pose de depart) : l'animation reste coherente
+                obj.location = tuple(location) if location is not None else loc0
+                obj.rotation_euler = tuple(math.radians(a) for a in rotation) if rotation is not None else rot0
+                obj.scale = tuple(scale) if scale is not None else sc0
+                obj.keyframe_insert('location', frame=frame)
+                obj.keyframe_insert('rotation_euler', frame=frame)
+                obj.keyframe_insert('scale', frame=frame)
+            if hasattr(act, 'fcurves'):
+                for fc in act.fcurves:
+                    for kp in fc.keyframe_points:
+                        kp.interpolation = anim.interpolation
+            first = int(min(k[0] for k in keys))
+            track = ad.nla_tracks.new()
+            track.name = anim.name
+            strip = track.strips.new(anim.name, first, act)
+            strip.name = anim.name
+            ad.action = None
+    for obj, (loc, rot, sc) in rest.items():
+        obj.location, obj.rotation_euler, obj.scale = loc, rot, sc
+    if ANIMATIONS:
+        bpy.context.scene.render.fps = ANIMATIONS[0].fps
+
+
 try:
     import bpy
     import bmesh  # noqa: F401
@@ -89,7 +165,7 @@ try:
     safe_builtins = {k: getattr(_b, k) for k in dir(_b) if k not in BAD_CALLS and not k.startswith('_')}
     safe_builtins['__import__'] = safe_import
     safe_builtins['__build_class__'] = _b.__build_class__
-    namespace = {'__builtins__': safe_builtins, '__name__': '__main__', 'bpy': bpy, 'bmesh': bmesh, 'mathutils': mathutils, 'math': math}
+    namespace = {'__builtins__': safe_builtins, '__name__': '__main__', 'bpy': bpy, 'bmesh': bmesh, 'mathutils': mathutils, 'math': math, 'animation': make_animation}
     t0 = time.time()
     try:
         exec(compile(tree, 'script.py', 'exec'), namespace)
@@ -100,6 +176,10 @@ try:
         fail('Erreur dans le script : ' + '\n'.join(tb[-14:]))
 
     scene = bpy.context.scene
+    try:
+        bake_animations(bpy, math)
+    except Exception:
+        fail('Erreur dans les animations : ' + '\n'.join(traceback.format_exc().strip().splitlines()[-8:]))
 
     # Les scripts donnent souvent seulement `diffuse_color` (couleur de la vue 3D) : ni le rendu ni l'export glTF ne la lisent, ils lisent la couleur de base du nuanceur Principled.
     # On la synchronise quand le nuanceur est reste a sa valeur par defaut.
@@ -148,7 +228,29 @@ try:
 
     # export GLB (modificateurs appliques)
     glb = os.path.join(OUT, 'model.glb')
-    bpy.ops.export_scene.gltf(filepath=glb, export_format='GLB', export_apply=True, use_selection=False)
+    try:
+        bpy.ops.export_scene.gltf(filepath=glb, export_format='GLB', export_apply=True, use_selection=False, export_animations=True, export_animation_mode='NLA_TRACKS', export_force_sampling=True)
+    except TypeError:
+        bpy.ops.export_scene.gltf(filepath=glb, export_format='GLB', export_apply=True, use_selection=False)
+    # animations effectivement presentes dans le fichier (nom, duree en secondes)
+    REPORT['animations'] = []
+    try:
+        raw = open(glb, 'rb').read()
+        n = int.from_bytes(raw[12:16], 'little')
+        gj = json.loads(raw[20:20 + n].decode('utf-8'))
+        accs = gj.get('accessors', [])
+        for a in gj.get('animations', []):
+            dur = 0.0
+            for smp in a.get('samplers', []):
+                acc = accs[smp['input']]
+                if acc.get('max'):
+                    dur = max(dur, float(acc['max'][0]))
+            REPORT['animations'].append({'name': a.get('name', 'animation'), 'duration': round(dur, 3), 'channels': len(a.get('channels', []))})
+    except Exception:
+        pass
+    for a in REPORT['animations']:
+        if a['duration'] > MAX_SECONDS:
+            fail("L'animation « %s » dure %.1f s (maximum %d s)." % (a['name'], a['duration'], MAX_SECONDS))
     REPORT['files']['glb'] = 'model.glb'
 
     # trois rendus : cadrage automatique, lumiere simple
@@ -187,6 +289,65 @@ try:
         scene.render.filepath = path
         bpy.ops.render.render(write_still=True)
         REPORT['files'][name] = 'view_%s.png' % name
+    # planche d'une animation : 4 instants du mouvement cote a cote (les deux premieres animations seulement)
+    strip_size = 256
+    scene.render.resolution_x = strip_size
+    scene.render.resolution_y = strip_size
+    for idx, anim in enumerate(ANIMATIONS[:2]):
+        frames = [k[0] for ks in anim.keys.values() for k in ks]
+        if not frames:
+            continue
+        f0, f1 = min(frames), max(frames)
+        a, e = math.radians(35), math.radians(25)
+        cam.location = (center[0] + dist * math.sin(a) * math.cos(e), center[1] - dist * math.cos(a) * math.cos(e), center[2] + dist * math.sin(e))
+        cam.rotation_euler = (mathutils.Vector(center) - cam.location).to_track_quat('-Z', 'Y').to_euler()
+        # une seule animation a la fois : les pistes NLA se superposent, celle du dessus l'emporterait sur les autres
+        for other in ANIMATIONS:
+            for obj in other.keys:
+                for tr in obj.animation_data.nla_tracks:
+                    tr.mute = (tr.name != anim.name)
+        pieces = []
+        for i in range(4):
+            # instants non alignes sur la boucle (0, 22 %, 50 %, 78 %) : un mouvement symetrique (roue, pales) ne retombe pas sur la meme pose a chaque image
+            fr = int(round(f0 + (f1 - f0) * (0.0, 0.22, 0.5, 0.78)[i]))
+            scene.frame_set(fr)
+            tmp = os.path.join(OUT, 'tmp_%d_%d.png' % (idx, i))
+            scene.render.filepath = tmp
+            bpy.ops.render.render(write_still=True)
+            img = bpy.data.images.load(tmp)
+            pieces.append(list(img.pixels[:]))
+            bpy.data.images.remove(img)
+            os.remove(tmp)
+        # mouvement visible : part des pixels qui changent entre le premier instant et les autres (un mouvement nul est signale a l'IA)
+        base = pieces[0]
+        motion = 0.0
+        for px in pieces[1:]:
+            diff = 0
+            total = 0
+            for k in range(0, len(base), 16):  # un pixel sur quatre
+                total += 1
+                if abs(px[k] - base[k]) > 0.02 or abs(px[k + 1] - base[k + 1]) > 0.02 or abs(px[k + 2] - base[k + 2]) > 0.02:
+                    diff += 1
+            motion = max(motion, diff / max(total, 1))
+        REPORT.setdefault('motion', {})[anim.name] = round(motion, 5)
+        W = strip_size * 4
+        combined = [0.0] * (W * strip_size * 4)
+        for i, px in enumerate(pieces):
+            for row in range(strip_size):
+                dst = (row * W + i * strip_size) * 4
+                combined[dst:dst + strip_size * 4] = px[row * strip_size * 4:(row + 1) * strip_size * 4]
+        out_img = bpy.data.images.new('strip%d' % idx, W, strip_size, alpha=False)
+        out_img.pixels = combined
+        out_img.filepath_raw = os.path.join(OUT, 'anim_%d.png' % idx)
+        out_img.file_format = 'PNG'
+        out_img.save()
+        REPORT['files']['anim_%d' % idx] = 'anim_%d.png' % idx
+        REPORT.setdefault('strips', []).append(anim.name)
+    for other in ANIMATIONS:
+        for obj in other.keys:
+            for tr in obj.animation_data.nla_tracks:
+                tr.mute = False
+    scene.frame_set(scene.frame_start)
     REPORT['ok'] = True
     REPORT['seconds'] = round(time.time() - t0, 2)
     finish(0)

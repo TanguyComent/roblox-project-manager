@@ -13,7 +13,7 @@ import {
 import { config } from './config.ts'
 import { uiTemplateOf } from './github-connection.ts'
 import type { Db } from './db.ts'
-import { modelsForJobs } from './models.ts'
+import { deleteDraftsOfJobs, modelsForJobs } from './models.ts'
 import { deletePreviewsOfJobs, previewsForJobs } from './previews.ts'
 import { getProject, type Project } from './projects.ts'
 import { messagePage } from './views.ts'
@@ -241,6 +241,7 @@ export function chatRoutes(app: Hono<Env>, ctx: Ctx) {
     if ('res' in g) return g.res
     for (const jobId of pendingJobIds(db, g.chat!.id)) hub.cancel(g.a.user.id, jobId) // une reponse en cours est arretee
     deletePreviewsOfJobs(db, allJobIds(db, g.chat!.id)) // paquets d'apercu : lignes et fichiers
+    deleteDraftsOfJobs(db, allJobIds(db, g.chat!.id)) // modeles 3D jamais valides (ceux de la bibliotheque restent)
     deleteChatAttachments(db, g.chat!.id)
     deleteChat(db, g.project.id, g.chat!.id)
     return c.redirect(`/projects/${g.project.id}/chats`, 303)

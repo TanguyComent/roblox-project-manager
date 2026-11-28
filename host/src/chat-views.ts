@@ -234,5 +234,5 @@ export function chatPage(o: Viewer & ChatPageData) {
 <div class="chat-app" id="chat-app" data-live="${c ? `/projects/${p.id}/chats/${c.id}/live` : ''}" data-pending="${o.pending}">
   <aside class="chat-list" id="chat-list" aria-label="Chats du projet">${list}</aside>
   ${main}
-</div>`, { full: true, scripts: ['chat.js'] })
+</div>`, { full: true, scripts: ['chat.js', 'model-modal.js'] })
 }

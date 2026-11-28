@@ -317,6 +317,9 @@ export const MIGRATIONS = [
    );
    CREATE INDEX models_user ON models(user_id, created_at DESC);
    CREATE INDEX models_job ON models(job_id, block_n);`,
+  // 21 : un modele montre dans un chat n'entre dans la bibliotheque que valide par l'utilisateur (in_library) ; animations : [{name, duration}] lues dans le GLB.
+  `ALTER TABLE models ADD COLUMN in_library INTEGER NOT NULL DEFAULT 1;
+   ALTER TABLE models ADD COLUMN animations TEXT NOT NULL DEFAULT '[]';`,
 ]
 
 export function openDb(file?: string): Db {

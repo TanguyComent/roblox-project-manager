@@ -51,6 +51,28 @@ manche = bpy.context.active_object
 manche.data.materials.append(bois)
 ```
 
+## 2 bis. Animations
+
+Si l'utilisateur veut un modele **anime** (moulin qui tourne, porte qui s'ouvre, coffre, arme qui frappe, personnage fait de pieces), declare des animations **dans le script**, sans import :
+
+```python
+tourne = animation('Tourne', fps=24, interpolation='LINEAR')   # nom, images/seconde, interpolation (BEZIER, LINEAR, CONSTANT)
+tourne.key(pale, 1,  rotation=(0, 0, 0))                       # objet, numero d'image, puis position / rotation (DEGRES) / echelle
+tourne.key(pale, 25, rotation=(0, 180, 0))
+tourne.key(pale, 49, rotation=(0, 360, 0))                     # 48 images a 24/s = 2 secondes
+
+ouvre = animation('Ouvre')
+ouvre.key(porte, 1,  rotation=(0, 0, 0))
+ouvre.key(porte, 13, rotation=(0, 0, 100))
+```
+
+- **Une animation par mouvement**, avec un **nom clair** (Idle, Marche, Ouvre, Attaque...) : l'utilisateur les choisit et les joue dans la visionneuse. 12 animations et 60 secondes au plus.
+- **Animation par PARTIES** : chaque piece mobile est **un objet** (pas de squelette ni de deformation). Pour une boucle, la derniere cle reprend la pose de la premiere.
+- Une cle donne l'etat de la piece a cet instant ; les valeurs non precisees gardent la pose de depart. Une meme animation peut animer **plusieurs objets**.
+- Place l'**origine** (point de pivot) de chaque piece mobile la ou elle doit tourner (charniere, axe) : `bpy.context.scene.cursor.location = ...` puis `bpy.ops.object.origin_set(type='ORIGIN_CURSOR')`.
+- `model_build` te renvoie, pour les deux premieres animations, une **planche de 4 instants** (de gauche a droite) : verifie que le mouvement est le bon et ne traverse pas le modele.
+- Le rendu statique et le GLB gardent la pose de depart ; les animations sont ajoutees au fichier.
+
 ## 3. Montrer le modele
 
 Quand le modele te convient, termine ta reponse par un bloc `rpm-model` (apres ton texte, jamais dans un autre bloc de code) :
@@ -68,6 +90,6 @@ Quand le modele te convient, termine ta reponse par un bloc `rpm-model` (apres t
 
 ## 4. Ce que tu ne fais pas
 
-- Pas de textures peintes ni d'animations (pas encore).
+- Pas de textures peintes, ni de squelette (os) ni de deformation de maillage : les animations sont des mouvements de pieces.
 - Pas d'import de modeles existants : tu construis a partir de primitives.
 - Pas de publication sur Roblox : l'utilisateur gere cela depuis sa bibliotheque.

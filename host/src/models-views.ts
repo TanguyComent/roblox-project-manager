@@ -1,5 +1,5 @@
 // Page « Modeles 3D » (bibliotheque de l'utilisateur), fenetre d'un modele (visionneuse 3D, informations, modification) et bloc d'un modele dans le chat.
-import type { ModelRow } from './models.ts'
+import { animationsOf, type ModelRow } from './models.ts'
 import { alert, appPage, csrfField, esc, type Viewer } from './views.ts'
 
 export const MODEL_PAGE_SIZE = 48
@@ -17,7 +17,8 @@ export function matchesModel(m: ModelRow, q: string): boolean {
   return words.every((w) => hay.includes(w))
 }
 
-const frame = (id: string, title: string) => `<iframe class="model-frame" src="/models/${id}/embed" sandbox="allow-scripts allow-same-origin" loading="lazy" title="${esc(title)}" allow="fullscreen"></iframe>`
+/** Cadre de la visionneuse (page du site, voir /models/:id/embed) ; `controls` : avec la liste des animations et les boutons de lecture (version agrandie). */
+const frame = (id: string, title: string, controls = false) => `<iframe class="model-frame" src="/models/${id}/embed${controls ? '?controls=1' : ''}" sandbox="allow-scripts allow-same-origin" loading="lazy" title="${esc(title)}" allow="fullscreen"></iframe>`
 
 /** Vignette : l'image seule (ou une pastille « 3D » quand le modele n'a pas de rendu). Le reste est dans la fenetre. */
 const card = (m: ModelRow) => `<article class="lib-card" id="m${m.id}"><a class="lib-thumb" href="/models/${m.id}/file" title="${esc(m.title)}">${
@@ -63,20 +64,23 @@ export function modelsPage(o: Viewer & ModelsPageData) {
   <form method="get" action="/models" class="lib-search" role="search"><input type="search" name="q" value="${esc(o.q ?? '')}" maxlength="100" placeholder="Filtrer par mots (titre, description, mot-cle...)" aria-label="Filtrer par mots"><button type="submit">Filtrer</button>${o.q ? '<a href="/models">Effacer</a>' : ''}</form>
   <div class="lib-drop" id="models-drop" hidden>Depose tes fichiers .glb pour les ajouter</div>
   <div id="models-grid">${modelsGridHtml(o.models, { q: o.q, page: o.page })}</div>
-</div>`, { scripts: ['models.js'] })
+</div>`, { scripts: ['models.js', 'model-modal.js'] })
 }
 
 /** Contenu de la fenetre d'un modele : visionneuse 3D, informations, modification, suppression. */
 export function modelInfoHtml(m: ModelRow, csrf: string): string {
   const row = (label: string, value: string) => (value ? `<dt>${label}</dt><dd>${value}</dd>` : '')
   const dims = m.dims ? m.dims.split(',').map((x) => Number(x).toLocaleString('fr-FR')).join(' × ') : ''
+  const anims = animationsOf(m)
+  const draft = m.in_library === 0
   return `<div class="info model-info">
-  <div class="info-viewer">${frame(m.id, m.title)}<p class="muted small">Glisse pour tourner, molette pour zoomer.</p></div>
+  <div class="info-viewer">${frame(m.id, m.title, true)}<p class="muted small">Glisse pour tourner, molette pour zoomer${anims.length ? ' ; choisis une animation sous le modele pour la jouer' : ''}.</p></div>
   <div class="info-body">
     <h2 id="lib-modal-title">${esc(m.title)}</h2>
     ${m.description ? `<p class="lib-desc">${esc(m.description)}</p>` : ''}
+    ${draft ? `<form method="post" action="/models/${m.id}/add" class="modal-add">${csrfField(csrf)}<p class="muted small">Ce modele n'est pas encore dans ta bibliotheque.</p><button type="submit" class="primary">Ajouter a la bibliotheque</button></form>` : '<p class="model-state ok small">✓ Dans ta bibliotheque</p>'}
     <dl class="info-list">
-      ${row('Mots-cles', m.tags ? `<div class="tags">${chips(m.tags)}</div>` : '')}${row('Triangles', m.triangles ? fmtNum(m.triangles) : '')}${row('Sommets', m.vertices ? fmtNum(m.vertices) : '')}${row('Objets', m.objects ? fmtNum(m.objects) : '')}${row('Materiaux', m.materials ? String(m.materials) : '')}
+      ${row('Animations', anims.length ? `<div class="tags">${anims.map((a) => `<span class="tag">${esc(a.name)} · ${a.duration.toLocaleString('fr-FR')} s</span>`).join('')}</div>` : '')}${row('Mots-cles', m.tags ? `<div class="tags">${chips(m.tags)}</div>` : '')}${row('Triangles', m.triangles ? fmtNum(m.triangles) : '')}${row('Sommets', m.vertices ? fmtNum(m.vertices) : '')}${row('Objets', m.objects ? fmtNum(m.objects) : '')}${row('Materiaux', m.materials ? String(m.materials) : '')}
       ${row('Dimensions', dims ? `${dims} <span class="muted small">(unites du modele)</span>` : '')}${row('Fichier', `GLB · ${fmtSize(m.size)}`)}${row('Origine', m.source === 'ai' ? `construit par une IA${m.blender ? ` (Blender ${esc(m.blender)})` : ''}` : 'ajoute par toi')}${row('Ajoute le', day(m.created_at))}
     </dl>
     <p><a class="button" href="/models/${m.id}/file?download=1" download>Telecharger le .glb</a></p>
@@ -93,22 +97,23 @@ export function modelInfoHtml(m: ModelRow, csrf: string): string {
 </div>`
 }
 
-/** Bloc ```rpm-model d'une reponse du chat : le modele en 3D (cadre de la visionneuse du site), ou la raison pour laquelle il n'existe pas. */
+/** Bloc ```rpm-model d'une reponse du chat : le modele en 3D (cadre de la visionneuse du site), un bouton pour l'agrandir, ou la raison pour laquelle il n'existe pas. */
 export function modelBlockHtml(n: number, rows: ModelRow[] | undefined): string {
   const m = rows?.find((r) => r.block_n === n)
-  if (!m) return '<div class="model-block unavailable"><p class="muted small">Modele indisponible pour ce bloc (il n\'a pas pu etre enregistre, ou il a ete supprime de ta bibliotheque).</p></div>'
+  if (!m) return '<div class="model-block unavailable"><p class="muted small">Modele indisponible pour ce bloc (il n\'a pas pu etre enregistre, ou il a ete supprime).</p></div>'
   const stats = [m.triangles ? `${fmtNum(m.triangles)} triangles` : '', m.dims ? m.dims.split(',').map((x) => Number(x).toLocaleString('fr-FR')).join(' × ') : ''].filter(Boolean)
+  const anims = animationsOf(m)
   return `<div class="model-block" data-mid="${m.id}">
-    <div class="ui-preview-head"><strong>${esc(m.title)}</strong>${stats.length ? `<span class="muted small">${esc(stats.join(' · '))}</span>` : ''}<a class="small" href="/models" title="Dans ta bibliotheque de modeles">Bibliotheque ↗</a></div>
-    ${frame(m.id, m.title)}
+    <div class="ui-preview-head"><strong>${esc(m.title)}</strong>${stats.length ? `<span class="muted small">${esc(stats.join(' · '))}</span>` : ''}${anims.length ? `<span class="chip accent" title="${esc(anims.map((x) => x.name).join(', '))}">${anims.length} animation${anims.length > 1 ? 's' : ''}</span>` : ''}<span class="model-state small ${m.in_library ? 'ok' : 'draft'}">${m.in_library ? '✓ Dans ta bibliotheque' : 'Pas encore dans ta bibliotheque'}</span></div>
+    <div class="frame-wrap">${frame(m.id, m.title)}<button type="button" class="expand-btn" data-model-expand="${m.id}" title="Ouvrir en grand : animations, ajout a la bibliotheque">⤢ Agrandir</button></div>
   </div>`
 }
 
 /** Page de la visionneuse (dans un cadre) : uniquement le script du site, aucune ressource externe. */
-export function modelEmbedHtml(m: ModelRow): string {
+export function modelEmbedHtml(m: ModelRow, controls = false): string {
   return `<!doctype html>
 <html lang="fr"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="color-scheme" content="dark">
 <title>${esc(m.title)}</title><link rel="stylesheet" href="/static/app.css">
 <script src="/static/model-viewer.js" defer></script></head>
-<body class="embed-model"><div id="viewer" data-src="/models/${m.id}/file"></div><p id="viewer-note" class="viewer-note" hidden></p></body></html>`
+<body class="embed-model"><div id="viewer" data-src="/models/${m.id}/file"${controls ? ' data-controls="1"' : ''}></div><p id="viewer-note" class="viewer-note" hidden></p></body></html>`
 }

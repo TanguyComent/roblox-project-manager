@@ -15,6 +15,18 @@ export interface ModelRow {
   id: string; user_id: number; title: string; description: string; tags: string
   triangles: number; vertices: number; objects: number; materials: number; dims: string
   size: number; sha256: string; source: 'ai' | 'upload'; blender: string | null; job_id: number | null; block_n: number | null; has_thumb: number; created_at: number
+  /** 0 : montre dans un chat mais pas (encore) valide par l'utilisateur ; 1 : dans sa bibliotheque. */
+  in_library: number
+  /** JSON : [{ name, duration }] */
+  animations: string
+}
+
+export interface ModelAnimation { name: string; duration: number }
+export function animationsOf(m: Pick<ModelRow, 'animations'>): ModelAnimation[] {
+  try {
+    const list = JSON.parse(m.animations) as unknown
+    return Array.isArray(list) ? list.flatMap((a) => (a && typeof a === 'object' && typeof (a as ModelAnimation).name === 'string' && typeof (a as ModelAnimation).duration === 'number' ? [{ name: (a as ModelAnimation).name.slice(0, 40), duration: (a as ModelAnimation).duration }] : [])).slice(0, 12) : []
+  } catch { return [] }
 }
 
 export class ModelError extends Error {
@@ -44,7 +56,7 @@ export function cleanTags(raw: unknown): string {
 
 // --- lecture d'un GLB -------------------------------------------------------------------------------------------------------------------------------
 
-export interface GlbStats { vertices: number; triangles: number; objects: number; materials: number; size: number[] | null }
+export interface GlbStats { vertices: number; triangles: number; objects: number; materials: number; size: number[] | null; animations: ModelAnimation[] }
 export type GlbCheck = { ok: true; stats: GlbStats } | { ok: false; error: string }
 
 /** Verifie un fichier GLB (glTF binaire 2.0) et en tire des statistiques. Refuse les ressources externes. */
@@ -55,13 +67,14 @@ export function parseGlb(buf: Buffer): GlbCheck {
   if (total > buf.length || total < 28) return { ok: false, error: 'Fichier GLB tronque ou corrompu.' }
   const jsonLen = buf.readUInt32LE(12)
   if (buf.readUInt32LE(16) !== 0x4e4f534a || 20 + jsonLen > total || jsonLen > 8 * 1024 * 1024) return { ok: false, error: 'Fichier GLB corrompu (bloc JSON illisible).' }
-  let j: { buffers?: { uri?: string }[]; images?: { uri?: string }[]; accessors?: { count?: number; min?: number[]; max?: number[] }[]; meshes?: { primitives?: { attributes?: Record<string, number>; indices?: number; mode?: number }[] }[]; materials?: unknown[] }
+  let j: { buffers?: { uri?: string }[]; images?: { uri?: string }[]; accessors?: { count?: number; min?: number[]; max?: number[] }[]; meshes?: { primitives?: { attributes?: Record<string, number>; indices?: number; mode?: number }[] }[]; materials?: unknown[]; animations?: { name?: string; samplers?: { input?: number }[] }[] }
   try { j = JSON.parse(buf.toString('utf8', 20, 20 + jsonLen)) } catch { return { ok: false, error: 'Fichier GLB corrompu (JSON invalide).' } }
   if (!j || typeof j !== 'object') return { ok: false, error: 'Fichier GLB corrompu.' }
   for (const r of [...(j.buffers ?? []), ...(j.images ?? [])]) {
     if (typeof r?.uri === 'string' && !r.uri.startsWith('data:')) return { ok: false, error: 'Ce modele reference des fichiers ou adresses externes : exporte-le en GLB autonome (tout dans un seul fichier).' }
   }
   const acc = j.accessors ?? []
+  const acc_ = (i: number) => acc[i]
   let vertices = 0
   let tris = 0
   const mn = [Infinity, Infinity, Infinity]
@@ -77,17 +90,25 @@ export function parseGlb(buf: Buffer): GlbCheck {
       if (Array.isArray(pos.min) && Array.isArray(pos.max)) for (let i = 0; i < 3; i++) { mn[i] = Math.min(mn[i], Number(pos.min[i])); mx[i] = Math.max(mx[i], Number(pos.max[i])) }
     }
   }
+  const animations: ModelAnimation[] = []
+  for (const a of (j.animations ?? []).slice(0, 12)) {
+    let duration = 0
+    for (const sm of a.samplers ?? []) { const acc = typeof sm.input === 'number' ? acc_(sm.input) : undefined; if (acc && Array.isArray(acc.max) && typeof acc.max[0] === 'number') duration = Math.max(duration, acc.max[0]) }
+    animations.push({ name: clean(a.name, 40) || `Animation ${animations.length + 1}`, duration: Math.round(duration * 1000) / 1000 })
+  }
   const finite = mn.every(Number.isFinite) && mx.every(Number.isFinite)
-  return { ok: true, stats: { vertices, triangles: tris, objects: (j.meshes ?? []).length, materials: (j.materials ?? []).length, size: finite ? mx.map((v, i) => Math.round((v - mn[i]) * 1e4) / 1e4) : null } }
+  return { ok: true, stats: { vertices, triangles: tris, objects: (j.meshes ?? []).length, materials: (j.materials ?? []).length, size: finite ? mx.map((v, i) => Math.round((v - mn[i]) * 1e4) / 1e4) : null, animations } }
 }
 
 // --- ajout, lecture, modification, suppression ------------------------------------------------------------------------------------------------
 
-const COLS = 'id, user_id, title, description, tags, triangles, vertices, objects, materials, dims, size, sha256, source, blender, job_id, block_n, has_thumb, created_at'
+const COLS = 'id, user_id, title, description, tags, triangles, vertices, objects, materials, dims, size, sha256, source, blender, job_id, block_n, has_thumb, created_at, in_library, animations'
 const num = (v: unknown, max = 1e9) => (typeof v === 'number' && Number.isFinite(v) && v >= 0 ? Math.min(Math.floor(v), max) : 0)
 
 export interface NewModel {
   title: unknown; description?: unknown; tags?: unknown; glb: Buffer; thumb?: Buffer | null; source: 'ai' | 'upload'
+  /** Par defaut : un depot de l'utilisateur entre dans sa bibliotheque ; un modele construit par une IA attend sa validation. */
+  inLibrary?: boolean
   blender?: unknown; jobId?: number | null; n?: number | null; stats?: { objects?: unknown; vertices?: unknown; triangles?: unknown; materials?: unknown; size?: unknown } | null
 }
 
@@ -114,19 +135,21 @@ export function addModel(db: Db, userId: number, m: NewModel): ModelRow {
   // les statistiques de Blender (si fournies) priment sur celles lues dans le fichier ; elles sont bornees et converties en nombres
   const given = m.stats ?? {}
   const size = Array.isArray(given.size) && given.size.length === 3 && given.size.every((x) => typeof x === 'number' && Number.isFinite(x)) ? (given.size as number[]) : st.size
-  db.prepare(`INSERT INTO models (${COLS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(
+  db.prepare(`INSERT INTO models (${COLS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(
     id, userId, cleanTitle(m.title), cleanDescription(m.description), cleanTags(m.tags),
     num(given.triangles) || st.triangles, num(given.vertices) || st.vertices, num(given.objects) || st.objects, num(given.materials) || st.materials,
     size ? size.map((x) => Math.round(Math.abs(x) * 1e4) / 1e4).join(',') : '', m.glb.length, createHash('sha256').update(m.glb).digest('hex'),
     m.source, typeof m.blender === 'string' ? m.blender.slice(0, 20) : null, m.jobId ?? null, m.n ?? null, thumb ? 1 : 0, Date.now(),
+    (m.inLibrary ?? m.source === 'upload') ? 1 : 0, JSON.stringify(st.animations),
   )
   return getModel(db, userId, id)!
 }
 
 export const getModel = (db: Db, userId: number, id: string) =>
   isModelId(id) ? (db.prepare(`SELECT ${COLS} FROM models WHERE id = ? AND user_id = ?`).get(id, userId) as unknown as ModelRow | undefined) : undefined
-export const listModels = (db: Db, userId: number) => db.prepare(`SELECT ${COLS} FROM models WHERE user_id = ? ORDER BY created_at DESC, id`).all(userId) as unknown as ModelRow[]
-export const countModels = (db: Db, userId: number) => (db.prepare('SELECT COUNT(*) AS n FROM models WHERE user_id = ?').get(userId) as { n: number }).n
+/** La bibliotheque : les modeles valides par l'utilisateur (pas les brouillons montres dans un chat). */
+export const listModels = (db: Db, userId: number) => db.prepare(`SELECT ${COLS} FROM models WHERE user_id = ? AND in_library = 1 ORDER BY created_at DESC, id`).all(userId) as unknown as ModelRow[]
+export const countModels = (db: Db, userId: number) => (db.prepare('SELECT COUNT(*) AS n FROM models WHERE user_id = ? AND in_library = 1').get(userId) as { n: number }).n
 
 /** Modeles montres dans les reponses de ces taches (un bloc `rpm-model` de rang n = le modele de rang n). */
 export function modelsForJobs(db: Db, jobIds: number[]): Map<number, ModelRow[]> {
@@ -166,4 +189,32 @@ export function addUpload(db: Db, userId: number, rawName: unknown, data: Buffer
 export function deleteUserModels(db: Db, userId: number) {
   for (const r of db.prepare('SELECT id FROM models WHERE user_id = ?').all(userId) as unknown as { id: string }[]) { rmSync(glbOf(r.id), { force: true }); rmSync(thumbOf(r.id), { force: true }) }
   db.prepare('DELETE FROM models WHERE user_id = ?').run(userId)
+}
+
+/** L'utilisateur valide un modele montre dans un chat : il entre dans sa bibliotheque. */
+export function addToLibrary(db: Db, userId: number, id: string): ModelRow {
+  const m = getModel(db, userId, id)
+  if (!m) throw new ModelError('Modele introuvable.', 404)
+  db.prepare('UPDATE models SET in_library = 1 WHERE id = ?').run(id)
+  return getModel(db, userId, id)!
+}
+
+const removeFiles = (ids: string[]) => { for (const id of ids) { rmSync(glbOf(id), { force: true }); rmSync(thumbOf(id), { force: true }) } }
+
+/** Les brouillons (modeles jamais valides) de ces taches : supprimes avec le chat. Les modeles de la bibliotheque restent. */
+export function deleteDraftsOfJobs(db: Db, jobIds: number[]): number {
+  if (!jobIds.length) return 0
+  const rows = db.prepare(`SELECT id FROM models WHERE in_library = 0 AND job_id IN (${jobIds.map(() => '?').join(',')})`).all(...jobIds) as unknown as { id: string }[]
+  removeFiles(rows.map((r) => r.id))
+  if (rows.length) db.prepare(`DELETE FROM models WHERE id IN (${rows.map(() => '?').join(',')})`).run(...rows.map((r) => r.id))
+  return rows.length
+}
+
+export const DRAFT_TTL_MS = 30 * 24 * 3600_000
+/** Brouillons jamais valides depuis 30 jours : supprimes. */
+export function sweepDrafts(db: Db, now = Date.now()): number {
+  const rows = db.prepare('SELECT id FROM models WHERE in_library = 0 AND created_at < ?').all(now - DRAFT_TTL_MS) as unknown as { id: string }[]
+  removeFiles(rows.map((r) => r.id))
+  if (rows.length) db.prepare(`DELETE FROM models WHERE id IN (${rows.map(() => '?').join(',')})`).run(...rows.map((r) => r.id))
+  return rows.length
 }

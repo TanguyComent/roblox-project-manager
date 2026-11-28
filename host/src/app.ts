@@ -146,6 +146,7 @@ export function createApp(db: Db, opts: { githubFor?: GithubFactory; roblox?: Ro
   app.get('/static/chat.js', asset('chat.js', 'text/javascript'))
   app.get('/static/library.js', asset('library.js', 'text/javascript'))
   app.get('/static/models.js', asset('models.js', 'text/javascript'))
+  app.get('/static/model-modal.js', asset('model-modal.js', 'text/javascript'))
   app.get('/static/model-viewer.js', asset('model-viewer.js', 'text/javascript'))
   app.get('/healthz', (c) => c.json({ ok: true }))
 

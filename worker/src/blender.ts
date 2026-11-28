@@ -8,7 +8,8 @@ export const RUNNER = join(WORKER_DIR, 'blender', 'runner.py')
 export const VIEWS = ['iso', 'face', 'cote'] as const
 
 export interface ModelStats { objects: number; vertices: number; triangles: number; size: number[]; materials: number }
-export interface BuildReport { ok: boolean; error: string | null; stats: ModelStats | null; files: Record<string, string>; blender: string | null; seconds?: number }
+export interface ModelAnimation { name: string; duration: number; channels: number }
+export interface BuildReport { ok: boolean; error: string | null; stats: ModelStats | null; files: Record<string, string>; blender: string | null; seconds?: number; animations?: ModelAnimation[]; strips?: string[]; /** part des pixels qui bougent, par animation (planches de rendu) */ motion?: Record<string, number> }
 export interface BuildResult extends BuildReport { dir: string }
 
 /** Chemin de l'executable Blender de cette machine (PATH, puis les installations habituelles), ou null. */

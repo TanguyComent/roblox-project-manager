@@ -103,3 +103,79 @@ test('annulation et executable introuvable', async () => {
   const missing = await buildModel({ blender: join(tmp(), 'absent.exe'), script: 'pass', dir: tmp(), signal: new AbortController().signal })
   assert.match(missing.error!, /introuvable/)
 })
+
+const MOULIN = `
+import bpy
+bpy.ops.mesh.primitive_cube_add(size=1, location=(0, 0, 1))
+tour = bpy.context.active_object
+tour.scale = (0.6, 0.6, 1.0)
+bpy.ops.mesh.primitive_cube_add(size=1, location=(0, -0.7, 2.1))
+pale = bpy.context.active_object
+pale.scale = (2.0, 0.05, 0.2)
+
+tourne = animation('Tourne', fps=24, interpolation='LINEAR')
+tourne.key(pale, 1, rotation=(0, 0, 0))
+tourne.key(pale, 25, rotation=(0, 180, 0))
+tourne.key(pale, 49, rotation=(0, 360, 0))
+
+leve = animation('Leve', fps=24)
+leve.key(tour, 1, location=(0, 0, 1))
+leve.key(tour, 13, location=(0, 0, 1.5))
+leve.key(tour, 25, location=(0, 0, 1))
+leve.key(pale, 1, rotation=(0, 0, 0))
+leve.key(pale, 25, rotation=(0, 90, 0))
+`
+
+test('animations : plusieurs animations nommees, exportees dans le GLB avec leur duree, plus des planches de rendu', { skip, timeout: 180_000 }, async () => {
+  const r = await build(MOULIN)
+  assert.equal(r.ok, true, String(r.error))
+  const raw = readFileSync(join(r.dir, r.files.glb))
+  const json = JSON.parse(raw.subarray(20, 20 + raw.readUInt32LE(12)).toString('utf8')) as { animations?: { name: string; channels: unknown[] }[] }
+  const names = (json.animations ?? []).map((a) => a.name).sort()
+  assert.deepEqual(names, ['Leve', 'Tourne'], 'une animation glTF par animation declaree')
+  const report = (r as unknown as { animations: { name: string; duration: number; channels: number }[] }).animations
+  const tourne = report.find((a) => a.name === 'Tourne')!
+  assert.ok(tourne.duration > 1.9 && tourne.duration < 2.2, `Tourne dure ~2 s (48 images a 24/s) : ${tourne.duration}`)
+  const leve = report.find((a) => a.name === 'Leve')!
+  assert.ok(leve.duration > 0.9 && leve.duration < 1.1, `Leve dure ~1 s : ${leve.duration}`)
+  assert.ok(leve.channels >= 2, 'deux objets animes')
+  for (const k of ['anim_0', 'anim_1']) {
+    const png = readFileSync(join(r.dir, r.files[k]))
+    assert.deepEqual([...png.subarray(0, 4)], [0x89, 0x50, 0x4e, 0x47], k)
+    assert.equal(png.readUInt32BE(16), 1024, 'planche de 4 instants de 256 px')
+    assert.equal(png.readUInt32BE(20), 256)
+  }
+  const motion = (r as unknown as { motion: Record<string, number> }).motion
+  assert.ok(motion.Tourne > 0.0005 && motion.Leve > 0.0005, `mouvement visible dans les deux animations meme quand leurs pistes se superposent : ${JSON.stringify(motion)}`)
+  // les objets retrouvent leur pose : le rendu statique et les statistiques ne sont pas deformes
+  assert.equal(r.stats!.objects, 2)
+})
+
+test('animations : erreurs claires (nom en double, interpolation, fps, objet invalide)', { skip, timeout: 120_000 }, async () => {
+  const base = 'import bpy\nbpy.ops.mesh.primitive_cube_add()\no = bpy.context.active_object\n'
+  const dup = await build(`${base}animation('A')\nanimation('A')`)
+  assert.match(dup.error!, /deja le nom/)
+  const interp = await build(`${base}animation('A', interpolation='MAGIE')`)
+  assert.match(interp.error!, /interpolation/)
+  const fps = await build(`${base}animation('A', fps=500)`)
+  assert.match(fps.error!, /fps/)
+  const obj = await build(`${base}a = animation('A')\na.key(None, 1)`)
+  assert.match(obj.error!, /attend un objet Blender/)
+  const none = await build(`${base}a = animation('A')`)
+  assert.equal(none.ok, true, 'une animation sans cle est ignoree')
+})
+
+const IMMOBILE = `
+import bpy
+bpy.ops.mesh.primitive_cube_add()
+o = bpy.context.active_object
+a = animation('Immobile')
+a.key(o, 1, location=(0, 0, 0))
+a.key(o, 25, location=(0, 0, 0))
+`
+
+test('animations : un mouvement nul est mesure (planche sans changement)', { skip, timeout: 120_000 }, async () => {
+  const r = await build(IMMOBILE)
+  assert.equal(r.ok, true, String(r.error))
+  assert.ok((r as unknown as { motion: Record<string, number> }).motion.Immobile < 0.0005)
+})

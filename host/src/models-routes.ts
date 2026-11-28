@@ -2,7 +2,7 @@
 import type { Context, Hono } from 'hono'
 import type { Env } from './app.ts'
 import type { Db } from './db.ts'
-import { ModelError, type ModelRow, addModel, addUpload, deleteModel, editModel, getModel, isModelId, listModels, readModel, readThumb } from './models.ts'
+import { ModelError, type ModelRow, addModel, addToLibrary, addUpload, deleteModel, editModel, getModel, isModelId, listModels, readModel, readThumb } from './models.ts'
 import { modelEmbedHtml, modelInfoHtml, modelsPage } from './models-views.ts'
 import { findWorkerByToken } from './workers.ts'
 
@@ -87,7 +87,7 @@ export function modelsRoutes(app: Hono<Env>, ctx: Ctx) {
   app.get('/models/:id{[0-9a-f]{32}}/embed', (c) => {
     const o = owned(c)
     if (o instanceof Response) return o
-    return c.html(modelEmbedHtml(o.m), 200, {
+    return c.html(modelEmbedHtml(o.m, c.req.query('controls') === '1'), 200, {
       'Content-Security-Policy': EMBED_CSP, 'X-Frame-Options': 'SAMEORIGIN', 'X-Content-Type-Options': 'nosniff', 'Referrer-Policy': 'no-referrer', 'Cache-Control': 'no-store',
     })
   })
@@ -111,6 +111,17 @@ export function modelsRoutes(app: Hono<Env>, ctx: Ctx) {
     const p = await post(c)
     if ('res' in p) return p.res
     try { editModel(db, p.a.user.id, c.req.param('id'), { title: p.f.s('title'), description: p.f.s('description'), tags: p.f.s('tags') }) } catch (e) {
+      if (e instanceof ModelError) return c.json({ error: e.message }, e.status)
+      throw e
+    }
+    return wantsJson(c) ? c.json({ ok: true }) : c.redirect('/models', 303)
+  })
+
+  // L'utilisateur valide un modele montre dans un chat : il entre dans sa bibliotheque.
+  app.post('/models/:id{[0-9a-f]{32}}/add', async (c) => {
+    const p = await post(c)
+    if ('res' in p) return p.res
+    try { addToLibrary(db, p.a.user.id, c.req.param('id')) } catch (e) {
       if (e instanceof ModelError) return c.json({ error: e.message }, e.status)
       throw e
     }

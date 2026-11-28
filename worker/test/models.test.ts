@@ -105,3 +105,39 @@ test('client d envoi : adresse, jeton, erreur du Host', async () => {
   assert.equal(seen, '/api/worker/models rpmw_t'.replace('rpmw_t', 'Bearer rpmw_t') + ' 7')
   await assert.rejects(uploadModel('http://h', 't', 1, m, (async () => Response.json({ error: 'Modele trop gros' }, { status: 413 })) as unknown as typeof fetch), /Modele trop gros/)
 })
+
+test('model_build : animations signalees a l IA avec leurs planches de rendu, et gardees dans les metadonnees', async () => {
+  const atelier = tmp()
+  const build = async (o: { script: string; dir: string }): Promise<BuildResult> => {
+    writeFileSync(join(o.dir, 'model.glb'), GLB)
+    for (const v of ['iso', 'face', 'cote', 'anim_0', 'anim_1']) writeFileSync(join(o.dir, `${v}.png`), PNG)
+    return {
+      ok: true, error: null, stats: STATS, blender: '5.3.0', seconds: 4, dir: o.dir, strips: ['Tourne', 'Leve'],
+      files: { glb: 'model.glb', iso: 'iso.png', face: 'face.png', cote: 'cote.png', anim_0: 'anim_0.png', anim_1: 'anim_1.png' },
+      animations: [{ name: 'Tourne', duration: 2, channels: 3 }, { name: 'Leve', duration: 1, channels: 6 }],
+    }
+  }
+  const [tool] = modelTools({ ctx: { signal: new AbortController().signal, event: () => {} }, atelier, build, blender: async () => 'blender' })
+  const r = await tool.run({ name: 'moulin', script: "animation('Tourne')" }, new AbortController().signal)
+  assert.ok(!r.isError)
+  assert.match(textOf(r), /Animations : Tourne \(2 s\), Leve \(1 s\)/)
+  assert.match(textOf(r), /2 planche\(s\) de 4 instants \(Tourne, Leve\)/)
+  assert.equal(r.content.filter((c) => c.type === 'image').length, 5, 'trois vues + deux planches')
+  assert.deepEqual(JSON.parse(readFileSync(modelPaths(atelier, 'moulin').json, 'utf8')).animations, [{ name: 'Tourne', duration: 2, channels: 3 }, { name: 'Leve', duration: 1, channels: 6 }])
+  const plain = await modelTools({ ctx: { signal: new AbortController().signal, event: () => {} }, atelier: tmp(), build: async (o) => { writeFileSync(join(o.dir, 'model.glb'), GLB); writeFileSync(join(o.dir, 'iso.png'), PNG); return { ok: true, error: null, stats: STATS, blender: '5.3.0', dir: o.dir, files: { glb: 'model.glb', iso: 'iso.png' } } }, blender: async () => 'blender' })[0].run({ name: 'cube', script: 'pass' }, new AbortController().signal)
+  assert.match(textOf(plain), /Aucune animation/)
+})
+
+test('model_build : un mouvement invisible est signale a l IA', async () => {
+  const [tool] = modelTools({
+    ctx: { signal: new AbortController().signal, event: () => {} }, atelier: tmp(), blender: async () => 'blender',
+    build: async (o) => {
+      writeFileSync(join(o.dir, 'model.glb'), GLB)
+      for (const v of ['iso', 'anim_0', 'anim_1']) writeFileSync(join(o.dir, `${v}.png`), PNG)
+      return { ok: true, error: null, stats: STATS, blender: '5.3.0', dir: o.dir, files: { glb: 'model.glb', iso: 'iso.png', anim_0: 'anim_0.png', anim_1: 'anim_1.png' }, strips: ['Bouge', 'Immobile'], animations: [{ name: 'Bouge', duration: 1, channels: 1 }, { name: 'Immobile', duration: 1, channels: 1 }], motion: { Bouge: 0.2, Immobile: 0 } }
+    },
+  })
+  const r = await tool.run({ name: 'x', script: 'pass' }, new AbortController().signal)
+  assert.match(textOf(r), /ATTENTION : aucun mouvement visible dans « Immobile »/)
+  assert.doesNotMatch(textOf(r), /« Bouge »/)
+})
