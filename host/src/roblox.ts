@@ -28,11 +28,15 @@ export class RobloxError extends Error {
 
 /** Etat d'une operation d'envoi d'asset : tant que `done` est faux, Roblox travaille ; ensuite `assetId` et le resultat de la moderation (asynchrone). */
 export interface AssetOperation { done: boolean; assetId: string | null; moderation: 'approved' | 'rejected' | 'reviewing' | 'unknown'; error: string | null }
+/** Un fichier envoye comme asset : image (PNG, JPEG), modele (FBX, GLB) ou animation (FBX). */
+export interface AssetUpload { type: 'Image' | 'Model' | 'Animation'; name: string; description: string; creator: { userId: string } | { groupId: string }; data: Buffer; contentType: string; fileName: string }
 export interface ImageUpload { name: string; description: string; creator: { userId: string } | { groupId: string }; data: Buffer; contentType: 'image/png' | 'image/jpeg' }
 
 export interface RobloxClient {
   /** Envoie une image comme asset de type Image (API Assets : permission asset:write). Renvoie l'identifiant de l'operation a interroger. */
   createImageAsset(apiKey: string, up: ImageUpload): Promise<{ operationId: string }>
+  /** Envoie un fichier comme asset du type donne (API Assets : permission asset:write). Renvoie l'identifiant de l'operation a interroger. */
+  createAsset(apiKey: string, up: AssetUpload): Promise<{ operationId: string }>
   getAssetOperation(apiKey: string, operationId: string): Promise<AssetOperation>
   /** Informations sur une cle (valide ? expiree ? a qui ? quelles permissions ?). Leve RobloxError si Roblox ne la reconnait pas. */
   introspectKey(apiKey: string): Promise<KeyInfo>
@@ -92,18 +96,22 @@ export function createRobloxClient(opts: Options = {}): RobloxClient {
       }
     },
 
-    async createImageAsset(apiKey, up) {
+    async createAsset(apiKey, up) {
       const creator = 'userId' in up.creator ? { userId: up.creator.userId } : { groupId: up.creator.groupId }
-      const request = { assetType: 'Image', displayName: up.name.slice(0, 50), description: up.description.slice(0, 1000), creationContext: { creator } }
+      const request = { assetType: up.type, displayName: up.name.slice(0, 50), description: up.description.slice(0, 1000), creationContext: { creator } }
       const form = new FormData()
       form.append('request', JSON.stringify(request))
-      form.append('fileContent', new Blob([new Uint8Array(up.data)], { type: up.contentType }), `image.${up.contentType === 'image/png' ? 'png' : 'jpg'}`)
-      const res = await doFetch(`${BASE}/assets/v1/assets`, { method: 'POST', headers: { 'x-api-key': apiKey, accept: 'application/json' }, body: form, signal: AbortSignal.timeout(60_000) })
+      form.append('fileContent', new Blob([new Uint8Array(up.data)], { type: up.contentType }), up.fileName)
+      const res = await doFetch(`${BASE}/assets/v1/assets`, { method: 'POST', headers: { 'x-api-key': apiKey, accept: 'application/json' }, body: form, signal: AbortSignal.timeout(120_000) })
       if (!res.ok) throw await failure(res)
       const j = (await res.json()) as { path?: string; operationId?: string }
       const id = /operations\/([\w-]+)/.exec(j.path ?? '')?.[1] ?? (typeof j.operationId === 'string' ? j.operationId : '')
       if (!id) throw new RobloxError("Roblox n'a pas renvoye d'operation pour cet envoi.", 502)
       return { operationId: id }
+    },
+
+    createImageAsset(apiKey, up) {
+      return this.createAsset(apiKey, { type: 'Image', name: up.name, description: up.description, creator: up.creator, data: up.data, contentType: up.contentType, fileName: `image.${up.contentType === 'image/png' ? 'png' : 'jpg'}` })
     },
 
     async getAssetOperation(apiKey, operationId) {

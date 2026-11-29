@@ -1,9 +1,11 @@
 // Fenetre d'un modele 3D, partagee par la page « Modeles 3D » (clic sur une vignette) et le chat (bouton « Agrandir » sous un modele) :
-// visionneuse agrandie avec les animations, informations, ajout a la bibliotheque, modification, suppression.
+// visionneuse agrandie avec les animations, informations, ajout a la bibliotheque, import sur Roblox (maillage, puis l'animation JOUEE), modification, suppression.
 (() => {
   const isLibraryPage = !!document.getElementById('models')
   let dialog = null
   let changed = false
+  let currentAnim = null // animation jouee dans la visionneuse (null : pas encore connue, '' : pose de depart)
+  let pollTimer = null
 
   const ensureDialog = () => {
     if (dialog) return dialog
@@ -16,34 +18,103 @@
     dialog.querySelector('.modal-close').addEventListener('click', () => dialog.close())
     dialog.addEventListener('click', (e) => { if (e.target === dialog) dialog.close() })
     // fermer vide le contenu : la visionneuse (WebGL) s'arrete
-    dialog.addEventListener('close', () => { dialog.querySelector('.modal-content').textContent = ''; if (changed && isLibraryPage) location.reload() })
+    dialog.addEventListener('close', () => { stopPolling(); currentAnim = null; dialog.querySelector('.modal-content').textContent = ''; if (changed && isLibraryPage) location.reload() })
     dialog.addEventListener('submit', onSubmit)
     return dialog
   }
 
   const inlineBlock = (id) => document.querySelector('.model-block[data-mid="' + id + '"]')
+  const stopPolling = () => { if (pollTimer) { clearInterval(pollTimer); pollTimer = null } }
+
+  // --- import sur Roblox : le bouton d'animation suit l'animation jouee dans la visionneuse ---
+  function syncAnimButton() {
+    const box = dialog && dialog.querySelector('.rbx-anim')
+    if (!box) return
+    let list = []
+    try { list = JSON.parse(box.getAttribute('data-anims') || '[]') } catch { list = [] }
+    const btn = box.querySelector('.rbx-anim-btn')
+    const state = box.querySelector('.rbx-anim-state')
+    const label = box.querySelector('.rbx-anim-name')
+    const e = currentAnim === null ? list[0] : list.find((a) => a.name === currentAnim)
+    state.textContent = ''
+    btn.hidden = false
+    btn.value = ''
+    if (!e) { label.textContent = 'Animation'; btn.disabled = true; btn.textContent = "Choisis une animation dans la visionneuse"; return }
+    label.textContent = 'Animation « ' + e.name + ' »'
+    if (!e.has) { btn.disabled = true; btn.textContent = 'Pas de fichier pour Roblox'; return }
+    if (e.status === 'published' && e.reference) {
+      btn.hidden = true
+      const code = document.createElement('code')
+      code.textContent = e.reference
+      const copy = document.createElement('button')
+      copy.type = 'button'; copy.className = 'ghost'; copy.setAttribute('data-copy', e.reference); copy.textContent = 'Copier'
+      state.append('✓ Importee : ', code, ' ', copy)
+      return
+    }
+    if (e.status === 'publishing') { btn.disabled = true; btn.textContent = 'Import en cours…'; return }
+    if (e.status === 'failed' && e.error) state.textContent = 'Echec : ' + e.error + ' '
+    btn.disabled = false
+    btn.value = e.name
+    btn.textContent = e.status === 'failed' ? 'Reessayer' : "Importer « " + e.name + " » sur Roblox"
+  }
+
+  async function refreshRbx(id) {
+    const r = await fetch('/models/' + id + '/info', { headers: { Accept: 'application/json' }, credentials: 'same-origin', cache: 'no-store' })
+    if (!r.ok || !dialog || !dialog.open) return
+    const j = await r.json()
+    const doc = new DOMParser().parseFromString(j.html, 'text/html')
+    const fresh = doc.querySelector('.rbx-box')
+    const old = dialog.querySelector('.rbx-box')
+    if (fresh && old) { old.replaceWith(document.importNode(fresh, true)); syncAnimButton() }
+    return !!(fresh && /rbx-state wait/.test(fresh.innerHTML))
+  }
+
+  function poll(id) {
+    stopPolling()
+    let tries = 0
+    pollTimer = setInterval(async () => {
+      tries++
+      let waiting = false
+      try { waiting = await refreshRbx(id) } catch { /* reessaie */ }
+      if (!waiting || tries >= 20) stopPolling()
+    }, 4000)
+  }
 
   async function onSubmit(e) {
     const f = e.target
     if (!(f instanceof HTMLFormElement)) return
-    const kind = f.classList.contains('modal-edit') ? 'edit' : f.classList.contains('modal-delete') ? 'delete' : f.classList.contains('modal-add') ? 'add' : null
+    const kind = f.classList.contains('modal-edit') ? 'edit' : f.classList.contains('modal-delete') ? 'delete' : f.classList.contains('modal-add') ? 'add' : f.classList.contains('modal-rbx') ? 'rbx' : null
     if (!kind) return
     e.preventDefault()
     const id = /\/models\/([0-9a-f]{32})\//.exec(f.getAttribute('action') || '')?.[1]
     if (kind === 'delete' && !confirm('Supprimer ce modele ? Cette action est definitive.')) return
-    const btn = f.querySelector('button[type=submit]')
+    const btn = e.submitter instanceof HTMLButtonElement ? e.submitter : f.querySelector('button[type=submit]')
+    const body = new URLSearchParams(new FormData(f, e.submitter instanceof HTMLButtonElement ? e.submitter : undefined)) // avant de desactiver le bouton : un bouton desactive n'est pas envoye
     btn.disabled = true
+    const msg = f.querySelector('.rbx-msg')
+    if (kind === 'rbx' && msg) msg.textContent = 'Envoi a Roblox…'
     try {
-      const r = await fetch(f.getAttribute('action'), { method: 'POST', headers: { Accept: 'application/json', 'Content-Type': 'application/x-www-form-urlencoded' }, credentials: 'same-origin', body: new URLSearchParams(new FormData(f)) })
+      const r = await fetch(f.getAttribute('action'), { method: 'POST', headers: { Accept: 'application/json', 'Content-Type': 'application/x-www-form-urlencoded' }, credentials: 'same-origin', body })
       const j = await r.json().catch(() => ({}))
       if (!r.ok) {
         btn.disabled = false
+        if (kind === 'rbx' && msg) { msg.textContent = j.error || 'Import impossible.'; return }
         let p = f.querySelector('.alert')
         if (!p) { p = document.createElement('p'); p.className = 'alert error'; p.setAttribute('role', 'alert'); f.prepend(p) }
         p.textContent = j.error || 'Operation impossible.'
         return
       }
       changed = true
+      if (kind === 'rbx') {
+        const results = Array.isArray(j.results) ? j.results : []
+        const waiting = results.some((x) => x.status === 'publishing')
+        const bad = results.find((x) => x.status === 'failed')
+        await refreshRbx(id)
+        const m2 = dialog.querySelector('.rbx-msg')
+        if (m2) m2.textContent = bad ? 'Echec : ' + (bad.error || 'erreur') : waiting ? 'Envoye : Roblox examine le fichier, la fenetre se met a jour toute seule.' : 'Importe sur Roblox.'
+        if (waiting) poll(id)
+        return
+      }
       const block = id ? inlineBlock(id) : null
       if (kind === 'delete') {
         if (block) block.innerHTML = '<p class="muted small">Modele supprime.</p>'
@@ -66,22 +137,38 @@
       const j = await r.json()
       if (!r.ok) { box.textContent = j.error || 'Modele introuvable.'; return }
       box.innerHTML = j.html
+      syncAnimButton()
+      if (/rbx-state wait/.test(j.html)) poll(id)
     } catch { box.textContent = 'Connexion impossible : reessaie.' }
   }
 
   function open(id) {
     if (typeof HTMLDialogElement === 'undefined') return false
     const d = ensureDialog()
+    currentAnim = null
     d.querySelector('.modal-content').textContent = 'Chargement…'
     if (!d.open) d.showModal()
     showInfo(id)
     return true
   }
 
+  // la visionneuse (cadre du meme site) annonce l'animation qu'elle joue
+  window.addEventListener('message', (e) => {
+    if (e.origin !== location.origin || !e.data || e.data.type !== 'rpm-model-anim' || typeof e.data.name !== 'string') return
+    currentAnim = e.data.name
+    syncAnimButton()
+  })
+
   document.addEventListener('click', (e) => {
     if (e.defaultPrevented || e.button !== 0 || e.ctrlKey || e.metaKey || e.shiftKey || e.altKey) return
     const t = e.target instanceof Element ? e.target : null
     if (!t) return
+    const copy = t.closest('[data-copy]')
+    if (copy && dialog && dialog.contains(copy)) {
+      const v = copy.getAttribute('data-copy') || ''
+      if (navigator.clipboard) navigator.clipboard.writeText(v).then(() => { copy.textContent = 'Copie' }).catch(() => {})
+      return
+    }
     const expand = t.closest('[data-model-expand]')
     if (expand) { e.preventDefault(); open(expand.getAttribute('data-model-expand')); return }
     const a = t.closest('a.lib-thumb')

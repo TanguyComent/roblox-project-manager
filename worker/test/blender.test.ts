@@ -119,9 +119,9 @@ tourne.key(pale, 25, rotation=(0, 180, 0))
 tourne.key(pale, 49, rotation=(0, 360, 0))
 
 leve = animation('Leve', fps=24)
-leve.key(tour, 1, location=(0, 0, 1))
-leve.key(tour, 13, location=(0, 0, 1.5))
-leve.key(tour, 25, location=(0, 0, 1))
+leve.key(tour, 1, location=(0, 0, 0))
+leve.key(tour, 13, location=(0, 0, 0.5))
+leve.key(tour, 25, location=(0, 0, 0))
 leve.key(pale, 1, rotation=(0, 0, 0))
 leve.key(pale, 25, rotation=(0, 90, 0))
 `
@@ -147,8 +147,10 @@ test('animations : plusieurs animations nommees, exportees dans le GLB avec leur
   }
   const motion = (r as unknown as { motion: Record<string, number> }).motion
   assert.ok(motion.Tourne > 0.0005 && motion.Leve > 0.0005, `mouvement visible dans les deux animations meme quand leurs pistes se superposent : ${JSON.stringify(motion)}`)
-  // les objets retrouvent leur pose : le rendu statique et les statistiques ne sont pas deformes
-  assert.equal(r.stats!.objects, 2)
+  // les pieces sont fusionnees en UN maillage skinne ; les statistiques ne sont pas deformees par l'animation
+  assert.equal(r.stats!.objects, 1)
+  assert.equal(r.stats!.triangles, 24)
+  assert.deepEqual(r.rig!.bones.map((b) => b.name), ['Root', 'Cube', 'Cube_001'])
 })
 
 test('animations : erreurs claires (nom en double, interpolation, fps, objet invalide)', { skip, timeout: 120_000 }, async () => {
@@ -162,7 +164,11 @@ test('animations : erreurs claires (nom en double, interpolation, fps, objet inv
   const obj = await build(`${base}a = animation('A')\na.key(None, 1)`)
   assert.match(obj.error!, /attend un objet Blender/)
   const none = await build(`${base}a = animation('A')`)
-  assert.equal(none.ok, true, 'une animation sans cle est ignoree')
+  assert.match(none.error!, /aucune cle/)
+  const scale = await build(`${base}a = animation('A')\na.key(o, 1, scale=(2, 2, 2))`)
+  assert.match(scale.error!, /scale n'est pas pris en charge/)
+  const foreign = await build(`${base}a = animation('A')\nbpy.ops.object.empty_add()\ne = bpy.context.active_object\ne.hide_set(True)\na.key(e, 1, rotation=(0, 0, 10))`)
+  assert.match(foreign.error!, /pas une piece visible/)
 })
 
 const IMMOBILE = `
@@ -178,4 +184,74 @@ test('animations : un mouvement nul est mesure (planche sans changement)', { ski
   const r = await build(IMMOBILE)
   assert.equal(r.ok, true, String(r.error))
   assert.ok((r as unknown as { motion: Record<string, number> }).motion.Immobile < 0.0005)
+})
+
+const ROBOT = `
+import bpy
+def piece(nom, loc, scale, pivot, parent=None):
+    bpy.ops.mesh.primitive_cube_add(size=1, location=loc)
+    o = bpy.context.active_object
+    o.name = nom
+    o.scale = scale
+    bpy.ops.object.transform_apply(scale=True)
+    bpy.context.scene.cursor.location = pivot
+    o.select_set(True)
+    bpy.ops.object.origin_set(type='ORIGIN_CURSOR')
+    o.select_set(False)
+    if parent is not None:
+        o.parent = parent
+    return o
+torso = piece('Torso', (0, 0, 1.3), (1.0, 0.7, 1.4), (0, 0, 0.6))
+head = piece('Head', (0, 0, 2.5), (0.9, 0.9, 0.9), (0, 0, 2.0), torso)
+armr = piece('ArmR', (1.0, 0, 1.8), (1.1, 0.4, 0.4), (0.5, 0, 1.8), torso)
+wave = animation('Wave', fps=24)
+for f, a in ((1, 0), (7, 80), (13, 50), (19, 80), (25, 0)):
+    wave.key(armr, f, rotation=(0, -a, 0))
+idle = animation('Idle', fps=24)
+idle.key(torso, 5, rotation=(0, 0, 0))
+idle.key(torso, 29, rotation=(3, 0, 0))
+idle.key(torso, 53, rotation=(0, 0, 0))
+`
+
+const asciiOf = (f: string) => readFileSync(f).toString('latin1')
+
+test('squelette : un os par piece (pivot, parente), un maillage skinne, un FBX du maillage et un FBX par animation', { skip, timeout: 240_000 }, async () => {
+  const r = await build(ROBOT, { name: 'robot-test' } as never)
+  assert.equal(r.ok, true, String(r.error))
+  assert.deepEqual(r.rig!.bones, [{ name: 'Root', parent: null }, { name: 'Torso', parent: 'Root' }, { name: 'Head', parent: 'Torso' }, { name: 'ArmR', parent: 'Torso' }])
+  assert.equal(r.rig!.mesh, 'RobotTest')
+  assert.equal(r.rig!.armature, 'RobotTestRig')
+  assert.equal(r.stats!.objects, 1, 'un seul maillage skinne')
+  assert.equal(r.stats!.triangles, 36)
+  // GLB : un squelette (skin) et les deux animations
+  const raw = readFileSync(join(r.dir, r.files.glb))
+  const gj = JSON.parse(raw.subarray(20, 20 + raw.readUInt32LE(12)).toString('utf8')) as { skins?: { joints: number[] }[]; animations?: { name: string }[] }
+  assert.equal(gj.skins?.length, 1)
+  assert.ok((gj.skins?.[0]?.joints.length ?? 0) >= 4)
+  assert.deepEqual((gj.animations ?? []).map((a) => a.name).sort(), ['Idle', 'Wave'])
+  // FBX : le maillage sans animation ; un fichier par animation, avec sa duree depuis la PREMIERE cle (Idle commence a l'image 5 mais dure 2 s)
+  assert.ok(asciiOf(join(r.dir, r.files.fbx)).startsWith('Kaydara FBX Binary'))
+  assert.ok(!asciiOf(join(r.dir, r.files.fbx)).includes('AnimationStack'), 'maillage seul : aucune animation')
+  const by = Object.fromEntries(r.animations!.map((a) => [a.name, a]))
+  assert.deepEqual([by.Wave.duration, by.Idle.duration, by.Wave.fps], [1, 2, 24])
+  for (const n of ['Wave', 'Idle']) {
+    const f = asciiOf(join(r.dir, by[n].fbx!))
+    assert.ok(f.startsWith('Kaydara FBX Binary'))
+    assert.ok(f.includes('AnimationStack'), n)
+    assert.ok(f.includes('ArmR') && f.includes('Torso'), 'le squelette est dans chaque fichier')
+  }
+  assert.ok(!asciiOf(join(r.dir, by.Wave.fbx!)).includes('Idle'), 'une seule action par fichier')
+})
+
+test('squelette : rig() sans animation (modele pret a animer) ; sans rig ni animation : FBX du maillage seul', { skip, timeout: 180_000 }, async () => {
+  const rigged = await build('import bpy\nrig()\nbpy.ops.mesh.primitive_cube_add()\nbpy.context.active_object.name = "Corps"')
+  assert.equal(rigged.ok, true, String(rigged.error))
+  assert.deepEqual(rigged.rig!.bones.map((b) => b.name), ['Root', 'Corps'])
+  assert.deepEqual(rigged.animations, [])
+  assert.ok(asciiOf(join(rigged.dir, rigged.files.fbx)).startsWith('Kaydara FBX Binary'))
+  const plain = await build(EPEE)
+  assert.equal(plain.rig ?? null, null)
+  assert.deepEqual(plain.animations, [])
+  assert.ok(asciiOf(join(plain.dir, plain.files.fbx)).startsWith('Kaydara FBX Binary'))
+  assert.equal(plain.stats!.objects, 2, 'sans squelette, les objets restent separes')
 })

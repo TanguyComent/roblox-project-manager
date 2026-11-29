@@ -176,6 +176,17 @@ export function createGit(o: GitOptions): Git {
     return path
   }
 
+  // Exclusion mutuelle par projet : plusieurs taches d'un meme Worker tournent en parallele, mais les operations qui modifient le clone principal
+  // (fetch, worktree add, checkout de la reference, pull/push) ne doivent jamais se chevaucher. Differente de `withProject`, qui s'imbrique.
+  const locks = new Map<string, Promise<unknown>>()
+  const exclusive = <T>(project: string, fn: () => Promise<T>): Promise<T> => {
+    const run = (locks.get(project) ?? Promise.resolve()).catch(() => {}).then(fn)
+    const tail = run.catch(() => {})
+    locks.set(project, tail)
+    void tail.then(() => { if (locks.get(project) === tail) locks.delete(project) })
+    return run
+  }
+
   const withProject = async <T>(project: string, fn: () => Promise<T>): Promise<T> => {
     busy.set(project, (busy.get(project) ?? 0) + 1)
     try { return await fn() } finally {
@@ -242,7 +253,7 @@ export function createGit(o: GitOptions): Git {
       const branch = branchName(ctx.payload, 'branch')!
       const base = branchName(ctx.payload, 'base', false)
       const token = optToken(ctx.payload)
-      return withProject(project, async () => {
+      return withProject(project, () => exclusive(project, async () => {
         const { ws, pdir, repo, cloned } = await ensureRepo(project, url, ctx, token)
         const def = await defaultBranch(repo, ctx)
         if (isProtected(branch, def)) fail(`Les taches ne travaillent jamais directement sur « ${branch} » (branche principale) : utilise une branche dediee.`)
@@ -278,14 +289,14 @@ export function createGit(o: GitOptions): Git {
         p.branches[branch] = { lastUsed: now() }
         saveRegistry(ws, after)
         return { project, path: `${project}/branches/${encodeBranch(branch)}`, cloned, created, newBranch, ...(await summary(path, ctx)) }
-      })
+      }))
     },
 
     async 'git.pull'(ctx) { // fast-forward uniquement : jamais de fusion automatique ni de conflit laisse en plan
       const project = projectName(ctx.payload)
       const branch = branchName(ctx.payload, 'branch')!
       const token = optToken(ctx.payload)
-      return withProject(project, async () => {
+      return withProject(project, () => exclusive(project, async () => {
         const ws = workspaceOf()
         const cwd = worktree(ws, project, branch)
         let pulled = true
@@ -293,7 +304,7 @@ export function createGit(o: GitOptions): Git {
         else pulled = false // branche pas encore poussee : rien a recuperer
         touch(ws, project, branch)
         return { project, pulled, ...(await summary(cwd, ctx)) }
-      })
+      }))
     },
 
     async 'git.push'(ctx) { // jamais de push force, jamais sur la branche principale
@@ -301,7 +312,7 @@ export function createGit(o: GitOptions): Git {
       const branch = branchName(ctx.payload, 'branch')!
       const token = optToken(ctx.payload)
       if (branch === 'main' || branch === 'master') fail(`Push refuse sur la branche principale (« ${branch} ») : passe par une branche dediee.`)
-      return withProject(project, async () => {
+      return withProject(project, () => exclusive(project, async () => {
         const ws = workspaceOf()
         const cwd = worktree(ws, project, branch)
         const def = await defaultBranch(join(ws, project, 'repo'), ctx)
@@ -309,7 +320,7 @@ export function createGit(o: GitOptions): Git {
         await run(['push', '--set-upstream', 'origin', branch], { cwd, ctx, token, timeoutMs: 600_000 })
         touch(ws, project, branch)
         return { project, pushed: branch, ...(await summary(cwd, ctx)) }
-      })
+      }))
     },
 
     async 'git.status'(ctx) {
@@ -406,14 +417,14 @@ export function createGit(o: GitOptions): Git {
      */
     async reference(project, url, ctx, token = null) {
       if (url.startsWith('-') || !allow(url)) fail("Adresse de depot refusee (https ou ssh uniquement, sans identifiants dans l'URL).")
-      return withProject(project, async () => {
+      return withProject(project, () => exclusive(project, async () => {
         const { ws, repo, cloned } = await ensureRepo(project, url, ctx, token)
         const def = await defaultBranch(repo, ctx)
         await run(['checkout', '-f', '--detach', `origin/${def}`], { cwd: repo, ctx })
         await run(['clean', '-fdq'], { cwd: repo, ctx })
         registerProject(ws, project, url)
         return { path: repo, defaultBranch: def, cloned }
-      })
+      }))
     },
 
     /** Remet la copie de reference dans son etat d'origine (apres un tour de l'IA) ; renvoie le nombre de fichiers qui avaient ete touches. */

@@ -2,14 +2,18 @@
 import type { Context, Hono } from 'hono'
 import type { Env } from './app.ts'
 import type { Db } from './db.ts'
-import { ModelError, type ModelRow, addModel, addToLibrary, addUpload, deleteModel, editModel, getModel, isModelId, listModels, readModel, readThumb } from './models.ts'
-import { modelEmbedHtml, modelInfoHtml, modelsPage } from './models-views.ts'
+import { ModelError, type ModelRow, addAnimation, addModel, addToLibrary, addUpload, bonesOf, deleteModel, editModel, getAnimationRow, getModel, isModelId, listAnimationRows, listModels, readAnimation, readFbx, readModel, readThumb, showModel, updateModel } from './models.ts'
+import { modelEmbedHtml, modelInfoHtml, modelsPage, matchesModel } from './models-views.ts'
+import { autoPublishOf, publishTargets, resolveTarget, targetForProject } from './library-publish.ts'
+import { publishModelParts, syncModelPublishing, type PartResult } from './models-publish.ts'
+import type { RobloxClient } from './roblox.ts'
 import { findWorkerByToken } from './workers.ts'
 
 type Auth = NonNullable<Context<Env>['var']['auth']>
 
 interface Ctx {
   db: Db
+  roblox: RobloxClient
   html: (c: Context, body: string, status?: 200 | 400 | 403 | 404 | 409) => Response
   form: (c: Context) => Promise<{ s: (k: string) => string }>
   csrfOk: (c: Context, given: string) => boolean
@@ -24,7 +28,7 @@ const pageOf = (c: Context) => Math.max(1, Math.min(100000, Number.parseInt(c.re
 const EMBED_CSP = "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data: blob:; connect-src 'self' blob: data:; frame-ancestors 'self'; base-uri 'none'; form-action 'none'"
 
 export function modelsRoutes(app: Hono<Env>, ctx: Ctx) {
-  const { db, html, form, csrfOk, requireFull } = ctx
+  const { db, roblox, html, form, csrfOk, requireFull } = ctx
   const viewer = (a: Auth) => ({ email: a.user.email, csrf: a.session.csrf })
 
   app.get('/models', (c) => {
@@ -72,6 +76,25 @@ export function modelsRoutes(app: Hono<Env>, ctx: Ctx) {
     })
   })
 
+  const download = (c: Context, data: Buffer | null, name: string) => data
+    ? c.body(new Uint8Array(data), 200, {
+      'Content-Type': 'application/octet-stream', 'Content-Disposition': `attachment; filename="${asciiName(name) || 'modele'}.fbx"`, 'Content-Security-Policy': "default-src 'none'; sandbox",
+      'X-Content-Type-Options': 'nosniff', 'Cross-Origin-Resource-Policy': 'same-origin', 'Cache-Control': 'private, no-store',
+    })
+    : c.text('Introuvable', 404)
+
+  // Le FBX du maillage (pour Roblox) et le FBX de chaque animation.
+  app.get('/models/:id{[0-9a-f]{32}}/fbx', (c) => {
+    const o = owned(c)
+    return o instanceof Response ? o : download(c, o.m.fbx_size > 0 ? readFbx(o.m.id) : null, o.m.title)
+  })
+  app.get('/models/:id{[0-9a-f]{32}}/animations/:aid{[0-9a-f]{32}}/file', (c) => {
+    const o = owned(c)
+    if (o instanceof Response) return o
+    const a = getAnimationRow(db, o.a.user.id, o.m.id, c.req.param('aid') ?? '')
+    return download(c, a ? readAnimation(a.id) : null, `${o.m.title} - ${a?.name ?? ''}`)
+  })
+
   app.get('/models/:id{[0-9a-f]{32}}/thumb', (c) => {
     const o = owned(c)
     if (o instanceof Response) return o
@@ -92,11 +115,13 @@ export function modelsRoutes(app: Hono<Env>, ctx: Ctx) {
     })
   })
 
-  app.get('/models/:id{[0-9a-f]{32}}/info', (c) => {
+  app.get('/models/:id{[0-9a-f]{32}}/info', async (c) => {
     const o = owned(c)
     if (o instanceof Response) return o
     c.header('Cache-Control', 'no-store')
-    return c.json({ html: modelInfoHtml(o.m, o.a.session.csrf) })
+    await syncModelPublishing(db, roblox, o.a.user.id, o.m.id).catch(() => 0) // les imports restes « en cours » avancent a l'ouverture de la fenetre
+    const m = getModel(db, o.a.user.id, o.m.id) ?? o.m
+    return c.json({ html: modelInfoHtml(m, o.a.session.csrf, { targets: publishTargets(db, o.a.user.id), rows: listAnimationRows(db, m.id) }) })
   })
 
   const post = async (c: Context) => {
@@ -128,6 +153,23 @@ export function modelsRoutes(app: Hono<Env>, ctx: Ctx) {
     return wantsJson(c) ? c.json({ ok: true }) : c.redirect('/models', 303)
   })
 
+  // Import manuel sur Roblox : le maillage (champ mesh) ou UNE animation (champ anim), sur le compte ou le groupe choisi.
+  app.post('/models/:id{[0-9a-f]{32}}/publish', async (c) => {
+    const p = await post(c)
+    if ('res' in p) return p.res
+    const id = c.req.param('id')
+    const m = getModel(db, p.a.user.id, id)
+    if (!m) return c.json({ error: 'Modele introuvable.' }, 404)
+    const target = resolveTarget(db, p.a.user.id, p.f.s('target'))
+    if ('error' in target) return c.json({ error: target.error }, 400)
+    const anim = p.f.s('anim')
+    const want = anim ? { mesh: false, animations: [anim] } : { mesh: p.f.s('mesh') === '1', animations: [] as string[] }
+    if (!want.mesh && !want.animations.length) return c.json({ error: 'Choisis ce qu\'il faut importer.' }, 400)
+    const results = await publishModelParts(db, roblox, p.a.user.id, id, want, target, 'manuel').catch((e: unknown): PartResult[] => [{ kind: anim ? 'animation' : 'mesh', name: anim, id, status: 'failed', reference: null, error: e instanceof Error ? e.message : 'Envoi impossible.' }])
+    if (wantsJson(c)) return c.json({ results })
+    return c.redirect('/models', 303)
+  })
+
   app.post('/models/:id{[0-9a-f]{32}}/delete', async (c) => {
     const p = await post(c)
     if ('res' in p) return p.res
@@ -135,33 +177,130 @@ export function modelsRoutes(app: Hono<Env>, ctx: Ctx) {
     return wantsJson(c) ? c.json({ ok: true }) : c.redirect('/models', 303)
   })
 
-  // Depot par un Worker : un modele construit par l'IA d'un chat. Jeton du Worker (Authorization: Bearer), tache EN COURS de ce Worker, meme utilisateur.
-  app.post('/api/worker/models', async (c) => {
+  // --- appels d'un Worker (jeton du Worker en Authorization: Bearer) ----------------------------------------------------------------------------
+  const workerOf = (c: Context) => {
     const token = /^Bearer\s+(\S+)$/.exec(c.req.header('authorization') ?? '')?.[1]
-    const worker = token ? findWorkerByToken(db, token) : undefined
-    if (!worker) return c.json({ error: 'Jeton invalide.' }, 403)
+    return token ? findWorkerByToken(db, token) : undefined
+  }
+  const b64 = (v: unknown) => (typeof v === 'string' && /^[A-Za-z0-9+/]+={0,2}$/.test(v) ? Buffer.from(v, 'base64') : null)
+  /** Corps JSON + tache EN COURS de ce Worker pour ce meme utilisateur (un Worker n'agit que pendant une tache qu'on lui a confiee). */
+  const workerJob = async (c: Context) => {
+    const worker = workerOf(c)
+    if (!worker) return { res: c.json({ error: 'Jeton invalide.' }, 403) } as const
     let b: Record<string, unknown>
-    try { b = (await c.req.json()) as Record<string, unknown> } catch { return c.json({ error: 'Corps JSON invalide.' }, 400) }
-    if (!b || typeof b !== 'object') return c.json({ error: 'Corps JSON invalide.' }, 400)
+    try { b = (await c.req.json()) as Record<string, unknown> } catch { return { res: c.json({ error: 'Corps JSON invalide.' }, 400) } as const }
+    if (!b || typeof b !== 'object') return { res: c.json({ error: 'Corps JSON invalide.' }, 400) } as const
     const jobId = typeof b.jobId === 'number' && Number.isInteger(b.jobId) ? b.jobId : 0
-    const job = db.prepare("SELECT 1 FROM jobs WHERE id = ? AND worker_id = ? AND user_id = ? AND status = 'running'").get(jobId, worker.id, worker.user_id)
-    if (!job) return c.json({ error: 'Aucune tache en cours de ce Worker.' }, 403)
-    const n = typeof b.n === 'number' && Number.isInteger(b.n) && b.n >= 0 && b.n < 100 ? b.n : null
-    if (n === null || typeof b.glb !== 'string') return c.json({ error: 'Modele invalide.' }, 400)
-    const b64 = (v: unknown) => (typeof v === 'string' && /^[A-Za-z0-9+/]+={0,2}$/.test(v) ? Buffer.from(v, 'base64') : null)
+    if (!db.prepare("SELECT 1 FROM jobs WHERE id = ? AND worker_id = ? AND user_id = ? AND status = 'running'").get(jobId, worker.id, worker.user_id)) return { res: c.json({ error: 'Aucune tache en cours de ce Worker.' }, 403) } as const
+    return { worker, b, jobId } as const
+  }
+  const rank = (v: unknown) => (typeof v === 'number' && Number.isInteger(v) && v >= 0 && v < 100 ? v : null)
+  const failure = (c: Context, e: unknown) => {
+    if (e instanceof ModelError) return c.json({ error: e.message }, e.status)
+    throw e
+  }
+
+  // Depot d'un modele construit par l'IA d'un chat : un NOUVEAU modele, ou (modelId) une nouvelle version d'un modele existant. n : rang du bloc rpm-model qui le montre.
+  app.post('/api/worker/models', async (c) => {
+    const w = await workerJob(c)
+    if ('res' in w) return w.res
+    const { worker, b, jobId } = w
+    const n = b.n === null || b.n === undefined ? null : rank(b.n)
+    if ((b.n !== null && b.n !== undefined && n === null) || typeof b.glb !== 'string') return c.json({ error: 'Modele invalide.' }, 400)
     const glb = b64(b.glb)
     if (!glb) return c.json({ error: 'Fichier GLB invalide.' }, 400)
     const thumb = b.thumb === null || b.thumb === undefined ? null : b64(b.thumb)
     if (b.thumb && !thumb) return c.json({ error: 'Vignette invalide.' }, 400)
+    const fbx = b.fbx === null || b.fbx === undefined ? null : b64(b.fbx)
+    if (b.fbx && !fbx) return c.json({ error: 'Fichier FBX invalide.' }, 400)
+    const modelId = typeof b.modelId === 'string' ? b.modelId : null
+    if (modelId !== null && !isModelId(modelId)) return c.json({ error: 'Identifiant de modele invalide.' }, 400)
+    const common = { glb, thumb, fbx, rig: b.rig, script: b.script, blender: b.blender, stats: b.stats && typeof b.stats === 'object' ? (b.stats as Record<string, unknown>) : null }
     try {
-      const m = addModel(db, worker.user_id, {
-        title: b.title, description: b.description, tags: b.tags, glb, thumb, source: 'ai', blender: b.blender, jobId, n, stats: b.stats && typeof b.stats === 'object' ? (b.stats as Record<string, unknown>) : null,
-      })
+      const m = modelId
+        ? updateModel(db, worker.user_id, modelId, { ...common, title: b.title, source: 'ai' })
+        : addModel(db, worker.user_id, { ...common, title: b.title, description: b.description, tags: b.tags, source: 'ai', jobId, n })
+      if (n !== null) showModel(db, jobId, n, m.id)
       return c.json({ id: m.id })
-    } catch (e) {
-      if (e instanceof ModelError) return c.json({ error: e.message }, e.status)
-      throw e
+    } catch (e) { return failure(c, e) }
+  })
+
+  // Montre un modele deja envoye (par l'outil model_publish) dans le bloc de rang n de cette reponse.
+  app.post('/api/worker/models/attach', async (c) => {
+    const w = await workerJob(c)
+    if ('res' in w) return w.res
+    const n = rank(w.b.n)
+    const id = typeof w.b.modelId === 'string' ? w.b.modelId : ''
+    if (n === null || !isModelId(id) || !getModel(db, w.worker.user_id, id)) return c.json({ error: 'Modele introuvable.' }, 404)
+    showModel(db, w.jobId, n, id)
+    return c.json({ ok: true })
+  })
+
+  // Une animation (FBX) d'un modele : ajoutee, remplacee, ou conservee telle quelle si elle est deja importee sur Roblox.
+  app.post('/api/worker/models/animations', async (c) => {
+    const w = await workerJob(c)
+    if ('res' in w) return w.res
+    const id = typeof w.b.modelId === 'string' ? w.b.modelId : ''
+    const fbx = b64(w.b.fbx)
+    if (!isModelId(id) || !fbx) return c.json({ error: 'Animation invalide.' }, 400)
+    try { return c.json({ status: addAnimation(db, w.worker.user_id, id, { name: w.b.name, duration: w.b.duration, fps: w.b.fps, fbx }) }) } catch (e) { return failure(c, e) }
+  })
+
+  const assetJson = (status: string, id: string | null, error: string | null) => ({ status, reference: status === 'published' && id ? 'rbxassetid://' + id : null, error })
+  const modelJson = (m: ModelRow, withScript: boolean) => ({
+    id: m.id, title: m.title, description: m.description, tags: m.tags ? m.tags.split(',') : [], in_library: m.in_library === 1, rigged: !!m.rig, bones: bonesOf(m).map((x) => x.name), triangles: m.triangles,
+    mesh: assetJson(m.roblox_status, m.roblox_asset_id, m.roblox_error),
+    animations: listAnimationRows(db, m.id).map((a) => ({ name: a.name, duration: a.duration, ...assetJson(a.roblox_status, a.roblox_asset_id, a.roblox_error) })),
+    ...(withScript ? { script: m.script } : {}),
+  })
+
+  // Recherche parmi les modeles de l'utilisateur du Worker (bibliotheque et brouillons), pour un Worker qui execute un chat.
+  app.get('/api/worker/model-search', (c) => {
+    const worker = workerOf(c)
+    if (!worker) return c.json({ error: 'Jeton invalide.' }, 403)
+    if (!db.prepare("SELECT 1 FROM jobs WHERE worker_id = ? AND status = 'running' AND kind = 'ai.chat'").get(worker.id)) return c.json({ error: 'Aucune conversation en cours sur ce Worker.' }, 403)
+    const id = c.req.query('id')
+    if (id) {
+      const m = isModelId(id) ? getModel(db, worker.user_id, id) : undefined
+      return c.json({ models: m ? [modelJson(m, true)] : [] })
     }
+    const q = (c.req.query('q') ?? '').slice(0, 200)
+    const rows = db.prepare('SELECT id FROM models WHERE user_id = ? ORDER BY created_at DESC LIMIT 300').all(worker.user_id) as unknown as { id: string }[]
+    const out: ModelRow[] = []
+    for (const r of rows) { const m = getModel(db, worker.user_id, r.id)!; if (!q || matchesModel(m, q)) out.push(m); if (out.length >= 20) break }
+    return c.json({ models: out.map((m) => modelJson(m, false)) })
+  })
+
+  // Import sur Roblox demande par l'IA d'un chat. Le Host publie : la cle Roblox ne va jamais au Worker. Garde-fous comme pour les images : un chat de CE Worker est en cours, il
+  // appartient a un projet de l'utilisateur (qui fixe le compte et le proprietaire), le modele est le sien, et le reglage « publication automatique » est actif (sinon l'utilisateur confirme).
+  app.post('/api/worker/model-publish', async (c) => {
+    const worker = workerOf(c)
+    if (!worker) return c.json({ error: 'Jeton invalide.' }, 403)
+    let b: { modelId?: unknown; mesh?: unknown; animations?: unknown }
+    try { b = (await c.req.json()) as typeof b } catch { return c.json({ error: 'Corps JSON invalide.' }, 400) }
+    const modelId = typeof b.modelId === 'string' ? b.modelId : ''
+    if (!isModelId(modelId) || !getModel(db, worker.user_id, modelId)) return c.json({ error: 'Modele introuvable.' }, 404)
+    const animations = Array.isArray(b.animations) ? b.animations.filter((x): x is string => typeof x === 'string').map((x) => x.slice(0, 40)).slice(0, 12) : []
+    const want = { mesh: b.mesh === true, animations }
+    if (!want.mesh && !want.animations.length) return c.json({ error: 'Rien a importer.' }, 400)
+    const jobs = db.prepare("SELECT payload_json FROM jobs WHERE worker_id = ? AND status = 'running' AND kind = 'ai.chat'").all(worker.id) as unknown as { payload_json: string }[]
+    let chat: { id: number; project_id: number } | undefined
+    for (const j of jobs) {
+      try {
+        const chatId = (JSON.parse(j.payload_json) as { chatId?: unknown }).chatId
+        const row = typeof chatId === 'number' ? db.prepare('SELECT c.id, c.project_id FROM chats c JOIN projects p ON p.id = c.project_id WHERE c.id = ? AND p.owner_id = ?').get(chatId, worker.user_id) as { id: number; project_id: number } | undefined : undefined
+        if (row) { chat = row; break }
+      } catch { /* charge illisible */ }
+    }
+    if (!chat) return c.json({ error: 'Aucune conversation en cours sur ce Worker.' }, 403)
+    const target = targetForProject(db, worker.user_id, chat.project_id)
+    if ('error' in target) return c.json({ error: target.error }, 409)
+    if (!autoPublishOf(db, worker.user_id)) {
+      const names = want.animations.includes('*') ? listAnimationRows(db, modelId).map((a) => a.name) : want.animations
+      return c.json({ results: [...(want.mesh ? [{ kind: 'mesh', name: '', id: modelId, status: 'needs-confirmation', reference: null, error: null }] : []), ...names.map((name) => ({ kind: 'animation', name, id: '', status: 'needs-confirmation', reference: null, error: null }))] })
+    }
+    const results = await publishModelParts(db, roblox, worker.user_id, modelId, want, target, 'chat ' + chat.id).catch((e: unknown): PartResult[] => [{ kind: 'mesh', name: '', id: modelId, status: 'failed', reference: null, error: e instanceof Error ? e.message : 'Envoi impossible.' }])
+    return c.json({ results })
   })
 
   void isModelId

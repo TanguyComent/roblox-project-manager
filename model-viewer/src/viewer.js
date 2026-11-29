@@ -114,9 +114,12 @@ function start() {
     root.append(bar)
 
     let action = null
+    // la fenetre qui contient la visionneuse (import sur Roblox de l'animation jouee) est prevenue de l'animation choisie
+    const announce = (i) => { try { window.parent.postMessage({ type: 'rpm-model-anim', name: i === '' ? '' : (clips[Number(i)].name || 'Animation ' + (Number(i) + 1)) }, window.location.origin) } catch (e) { /* hors d'un cadre */ } }
     const stop = () => { if (action) { action.stop(); action = null } mixer.stopAllAction(); mixer.setTime(0) }
     const start = (i) => {
       stop()
+      announce(i)
       if (i === '') { play.disabled = true; play.textContent = '▶'; time.textContent = ''; return }
       action = mixer.clipAction(clips[Number(i)])
       action.setLoop(loop.checked ? THREE.LoopRepeat : THREE.LoopOnce, Infinity)

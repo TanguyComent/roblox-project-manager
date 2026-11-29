@@ -1,5 +1,6 @@
 // Page « Modeles 3D » (bibliotheque de l'utilisateur), fenetre d'un modele (visionneuse 3D, informations, modification) et bloc d'un modele dans le chat.
-import { animationsOf, type ModelRow } from './models.ts'
+import type { TargetOption } from './library-publish.ts'
+import { animationsOf, bonesOf, type AnimationRow, type ModelRow } from './models.ts'
 import { alert, appPage, csrfField, esc, type Viewer } from './views.ts'
 
 export const MODEL_PAGE_SIZE = 48
@@ -67,8 +68,44 @@ export function modelsPage(o: Viewer & ModelsPageData) {
 </div>`, { scripts: ['models.js', 'model-modal.js'] })
 }
 
-/** Contenu de la fenetre d'un modele : visionneuse 3D, informations, modification, suppression. */
-export function modelInfoHtml(m: ModelRow, csrf: string): string {
+export interface RbxExtra { targets: TargetOption[]; rows: AnimationRow[] }
+
+const ref = (id: string | null) => (id ? `rbxassetid://${id}` : '')
+const copyBtn = (v: string) => `<button type="button" class="ghost" data-copy="${esc(v)}">Copier</button>`
+const stateLine = (status: string, assetId: string | null, error: string | null) =>
+  status === 'published' && assetId ? `<span class="rbx-state ok">✓ Importe : <code>${esc(ref(assetId))}</code> ${copyBtn(ref(assetId))}</span>`
+    : status === 'publishing' ? '<span class="rbx-state wait">Import en cours : Roblox examine le fichier (moderation)…</span>'
+      : status === 'failed' ? `<span class="rbx-state err">Echec : ${esc(error ?? 'erreur')}</span>`
+        : '<span class="muted small">Pas encore importe sur Roblox</span>'
+
+/**
+ * Import sur Roblox : le maillage (avec son squelette) et les animations, chacune avec son propre identifiant. Un seul bouton d'animation, pour CELLE QUI EST JOUEE dans la visionneuse
+ * (le script de la fenetre le met a jour : data-anims liste les animations et leur etat).
+ */
+export function rbxBoxHtml(m: ModelRow, csrf: string, x: RbxExtra): string {
+  const anims = animationsOf(m)
+  const rows = new Map(x.rows.map((r) => [r.name, r]))
+  const entries = anims.map((a) => {
+    const r = rows.get(a.name)
+    return { name: a.name, duration: a.duration, has: !!r, status: r?.roblox_status ?? 'unpublished', reference: r?.roblox_asset_id ? ref(r.roblox_asset_id) : null, error: r?.roblox_error ?? null }
+  })
+  const rigged = bonesOf(m).length > 0
+  const canMesh = m.fbx_size > 0 || m.source === 'upload'
+  const form = !x.targets.length
+    ? '<p class="muted small">Pour importer sur Roblox, lie d\'abord un compte Roblox a un projet (<a href="/account">page Compte</a>).</p>'
+    : `<form method="post" action="/models/${m.id}/publish" class="rbx-form modal-rbx">${csrfField(csrf)}
+      <label class="small">Importer sur <select name="target">${x.targets.map((t) => `<option value="${esc(t.value)}">${esc(t.label)}</option>`).join('')}</select></label>
+      <div class="rbx-line"><strong>Maillage</strong> ${stateLine(m.roblox_status, m.roblox_asset_id, m.roblox_error)}${m.roblox_status === 'published' || m.roblox_status === 'publishing' || !canMesh ? '' : `<button type="submit" name="mesh" value="1" class="primary">${rigged ? 'Importer le maillage avec son rig' : 'Importer le maillage'}</button>`}</div>
+      ${anims.length ? `<div class="rbx-anim" data-anims="${esc(JSON.stringify(entries))}"><div class="rbx-line"><strong class="rbx-anim-name">Animation</strong> <span class="rbx-anim-state"></span><button type="submit" name="anim" value="" class="primary rbx-anim-btn" disabled>Importer l'animation jouee</button></div></div>` : '<p class="muted small">Ce modele n\'a pas d\'animation.</p>'}
+      <p class="rbx-msg small" role="status"></p>
+    </form>`
+  const rowId = (name: string) => x.rows.find((r) => r.name === name)?.id
+  const list = entries.length ? `<ul class="rbx-list small">${entries.map((e) => `<li><span>${esc(e.name)}</span> ${e.has ? stateLine(e.status, e.reference ? e.reference.replace('rbxassetid://', '') : null, e.error) : '<span class="muted">pas de fichier pour Roblox</span>'}${e.has ? ` <a href="/models/${m.id}/animations/${rowId(e.name)}/file" download>FBX</a>` : ''}</li>`).join('')}</ul>` : ''
+  return `<div class="rbx-box"><h3>Roblox</h3>${form}${list}${m.fbx_size > 0 ? `<p class="small"><a href="/models/${m.id}/fbx" download>Telecharger le maillage (.fbx)</a></p>` : ''}</div>`
+}
+
+/** Contenu de la fenetre d'un modele : visionneuse 3D, informations, import sur Roblox, modification, suppression. */
+export function modelInfoHtml(m: ModelRow, csrf: string, x: RbxExtra = { targets: [], rows: [] }): string {
   const row = (label: string, value: string) => (value ? `<dt>${label}</dt><dd>${value}</dd>` : '')
   const dims = m.dims ? m.dims.split(',').map((x) => Number(x).toLocaleString('fr-FR')).join(' × ') : ''
   const anims = animationsOf(m)
@@ -79,9 +116,10 @@ export function modelInfoHtml(m: ModelRow, csrf: string): string {
     <h2 id="lib-modal-title">${esc(m.title)}</h2>
     ${m.description ? `<p class="lib-desc">${esc(m.description)}</p>` : ''}
     ${draft ? `<form method="post" action="/models/${m.id}/add" class="modal-add">${csrfField(csrf)}<p class="muted small">Ce modele n'est pas encore dans ta bibliotheque.</p><button type="submit" class="primary">Ajouter a la bibliotheque</button></form>` : '<p class="model-state ok small">✓ Dans ta bibliotheque</p>'}
+    ${rbxBoxHtml(m, csrf, x)}
     <dl class="info-list">
       ${row('Animations', anims.length ? `<div class="tags">${anims.map((a) => `<span class="tag">${esc(a.name)} · ${a.duration.toLocaleString('fr-FR')} s</span>`).join('')}</div>` : '')}${row('Mots-cles', m.tags ? `<div class="tags">${chips(m.tags)}</div>` : '')}${row('Triangles', m.triangles ? fmtNum(m.triangles) : '')}${row('Sommets', m.vertices ? fmtNum(m.vertices) : '')}${row('Objets', m.objects ? fmtNum(m.objects) : '')}${row('Materiaux', m.materials ? String(m.materials) : '')}
-      ${row('Dimensions', dims ? `${dims} <span class="muted small">(unites du modele)</span>` : '')}${row('Fichier', `GLB · ${fmtSize(m.size)}`)}${row('Origine', m.source === 'ai' ? `construit par une IA${m.blender ? ` (Blender ${esc(m.blender)})` : ''}` : 'ajoute par toi')}${row('Ajoute le', day(m.created_at))}
+      ${row('Dimensions', dims ? `${dims} <span class="muted small">(unites du modele)</span>` : '')}${row('Fichier', `GLB · ${fmtSize(m.size)}${m.fbx_size > 0 ? ` · FBX ${fmtSize(m.fbx_size)}` : ''}`)}${row('Squelette', bonesOf(m).length ? `${bonesOf(m).length} os (${bonesOf(m).slice(0, 12).map((b) => esc(b.name)).join(', ')}${bonesOf(m).length > 12 ? '…' : ''})` : '')}${row('Origine', m.source === 'ai' ? `construit par une IA${m.blender ? ` (Blender ${esc(m.blender)})` : ''}` : 'ajoute par toi')}${row('Ajoute le', day(m.created_at))}
     </dl>
     <p><a class="button" href="/models/${m.id}/file?download=1" download>Telecharger le .glb</a></p>
     <details class="modal-manage"><summary>Modifier les informations</summary>

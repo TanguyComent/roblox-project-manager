@@ -33,6 +33,8 @@ export const config = {
   // Bibliotheque de modeles 3D (voir models.ts).
   models: {
     maxFile: Number(env.MODELS_MAX_FILE_MB ?? 40) * 1048576,
+    /** Un fichier FBX envoye a Roblox (maillage ou animation) : Roblox refuse plus de 20 Mo. */
+    maxFbx: Number(env.MODELS_MAX_FBX_MB ?? 20) * 1048576,
     maxModels: Number(env.MODELS_MAX_COUNT ?? 500),
     userQuota: Number(env.MODELS_QUOTA_MB ?? 1024) * 1048576,
   },

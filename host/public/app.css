@@ -542,3 +542,27 @@ body.embed-model #viewer canvas { display: block; touch-action: none; }
 .mv-controls label { display: inline-flex; align-items: center; gap: 4px; color: var(--text2); }
 .mv-time { margin-left: auto; color: var(--muted); font-variant-numeric: tabular-nums; }
 @media (max-width: 900px) { #lib-modal.big .model-info { grid-template-columns: 1fr; } }
+.rbx-box { margin: 14px 0; padding: 12px; background: var(--surface3); border-radius: 10px; }
+.rbx-box h3 { margin: 0 0 8px; font-size: 14px; }
+.rbx-box .rbx-form { display: grid; gap: 8px; }
+.rbx-line { display: flex; flex-wrap: wrap; gap: 6px 10px; align-items: center; }
+.rbx-line .primary { margin-left: auto; }
+
+
+.rbx-list { margin: 10px 0 0; padding: 0; list-style: none; display: grid; gap: 4px; }
+.rbx-list li { display: flex; flex-wrap: wrap; gap: 4px 10px; align-items: center; }
+.rbx-list li > span:first-child { font-weight: 600; }
+.rbx-msg:empty { display: none; }
+.rbx-state { font-size: 12.5px; }
+.rbx-state.ok code { color: #7fe3b0; }
+.rbx-state.wait { color: var(--accent); }
+.rbx-state.err { color: #ff8a8a; }
+.rbx-line { justify-content: flex-start; }
+.rbx-line .primary { margin-left: 0; }
+.rbx-anim-state { font-size: 12.5px; }
+.rbx-anim-state code { color: #7fe3b0; }
+.rbx-box [hidden] { display: none !important; }
+.rbx-box button { width: auto; display: inline-flex; align-items: center; }
+.rbx-state, .rbx-anim-state { display: inline-flex; flex-wrap: wrap; gap: 4px 8px; align-items: center; }
+.rbx-box .ghost { min-height: 24px; padding: 0 8px; font-size: 12px; }
+.rbx-box code { word-break: break-all; }
