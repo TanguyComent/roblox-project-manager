@@ -4,6 +4,8 @@
 import { isInline, type Attachment } from './attachments.ts'
 import { DEFAULT_TITLE, EFFORTS, MAX_PROMPT, MAX_TITLE, MODELS, type Chat, type ChatMessage, type ChatState } from './chats.ts'
 import { renderMarkdown } from './markdown.ts'
+import { generatedGalleryHtml } from './generated-views.ts'
+import type { GeneratedRow } from './generated.ts'
 import { modelBlockHtml } from './models-views.ts'
 import type { ModelRow } from './models.ts'
 import type { PreviewRow } from './previews.ts'
@@ -47,7 +49,7 @@ export function chatListHtml(o: { project: Project; chats: Chat[]; activeId: num
     </li>`).join('')
   return `
   <div class="chat-list-head">
-    <div class="proj"><a href="/projects/${p.id}" title="Retour au projet">${esc(p.name)}</a><small>${o.chats.length} chat${o.chats.length > 1 ? 's' : ''}</small></div>
+    <div class="proj"><a href="/projects/${p.id}" title="Retour au projet">${esc(p.name)}</a><small>${o.chats.length} chat${o.chats.length > 1 ? 's' : ''} · <a href="/projects/${p.id}/context">Contexte</a></small></div>
     <form method="post" action="/projects/${p.id}/chats">${csrfField(o.csrf)}<button class="primary" type="submit">+ Nouveau chat</button></form>
   </div>
   ${o.chats.length ? `<ul class="chat-items">${items}</ul>` : '<p class="chat-empty">Aucun chat pour ce projet.</p>'}`
@@ -71,12 +73,26 @@ function activityHtml(m: ChatMessage, events: JobEvent[]) {
   const last = steps[steps.length - 1]
   if (!pending && last?.kind === 'text' && m.content.startsWith(last.text.slice(0, 80))) steps = steps.slice(0, -1)
   if (!steps.length) return ''
-  const list = steps.map((e) => `<li class="step ${e.kind}">${e.kind === 'thinking' ? I.think : e.kind === 'tool' ? I.tool : e.kind === 'text' ? I.text : I.info}<div class="st">${esc(e.text)}</div></li>`).join('')
-  const thinking = steps.filter((e) => e.kind === 'thinking').length
-  const label = pending
-    ? `${dot(m.job_status === 'running' ? 'running' : 'queued')} <span>Activite · ${steps.length} etape${steps.length > 1 ? 's' : ''}</span>`
-    : `<span>Activite · ${steps.length} etape${steps.length > 1 ? 's' : ''}${thinking ? ' · pensee' : ''}</span>`
-  return `<details class="activity" data-k="a${m.id}"${pending ? ' open' : ''}><summary>${label}</summary><ul class="steps-list">${list}</ul></details>`
+  // Les textes intermediaires de l'agent s'affichent hors cadre, dans l'ordre ; les outils, commandes et pensees restent dans des encadres repliables.
+  const parts: string[] = []
+  let run: JobEvent[] = []
+  let n = 0
+  const flush = (isLast: boolean) => {
+    if (!run.length) return
+    const list = run.map((e) => `<li class="step ${e.kind}">${e.kind === 'thinking' ? I.think : e.kind === 'tool' ? I.tool : I.info}<div class="st">${esc(e.text)}</div></li>`).join('')
+    const thinking = run.filter((e) => e.kind === 'thinking').length
+    const count = `Activite · ${run.length} etape${run.length > 1 ? 's' : ''}`
+    const label = pending && isLast
+      ? `${dot(m.job_status === 'running' ? 'running' : 'queued')} <span>${count}</span>`
+      : `<span>${count}${thinking ? ' · pensee' : ''}</span>`
+    parts.push(`<details class="activity" data-k="a${m.id}-${n++}"${pending ? ' open' : ''}><summary>${label}</summary><ul class="steps-list">${list}</ul></details>`)
+    run = []
+  }
+  steps.forEach((e) => {
+    if (e.kind === 'text') { flush(false); parts.push(`<div class="agent-note">${esc(e.text)}</div>`) } else run.push(e)
+  })
+  flush(true)
+  return parts.join('')
 }
 
 const VP_CLASS: Record<string, string> = { 'UI Labs': 'vp-uilabs', Desktop: 'vp-desktop', Tablette: 'vp-tablet', Telephone: 'vp-phone' }
@@ -102,7 +118,7 @@ export function uiBlockHtml(n: number, rows: PreviewRow[] | undefined): string {
   </div>`
 }
 
-function assistantHtml(m: ChatMessage, events: JobEvent[], previews: PreviewRow[] | undefined, models: ModelRow[] | undefined) {
+function assistantHtml(m: ChatMessage, events: JobEvent[], previews: PreviewRow[] | undefined, models: ModelRow[] | undefined, generated: GeneratedRow[] | undefined) {
   const activity = activityHtml(m, events)
   let body = ''
   if (m.status === 'pending') {
@@ -124,7 +140,7 @@ function assistantHtml(m: ChatMessage, events: JobEvent[], previews: PreviewRow[
   } else {
     body = alert(m.status === 'cancelled' ? 'Reponse annulee.' : m.content)
   }
-  return `<div class="msg assistant" id="m${m.id}"><div class="avatar" aria-hidden="true">C</div><div class="content-col">${activity}${body}</div></div>`
+  return `<div class="msg assistant" id="m${m.id}"><div class="avatar" aria-hidden="true">C</div><div class="content-col">${activity}${generatedGalleryHtml(generated)}${body}</div></div>`
 }
 
 const fmtSize = (n: number) => (n < 1024 ? `${n} o` : n < 1048576 ? `${Math.round(n / 1024)} Ko` : `${(n / 1048576).toFixed(1)} Mo`)
@@ -146,7 +162,7 @@ function stagedHtml(files: Attachment[], chatUrl: string) {
 }
 
 /** Fil de la conversation (renvoye tel quel par l'endpoint live). */
-export function threadHtml(o: { files: Map<number, Attachment[]>; chatUrl: string; messages: ChatMessage[]; events: Map<number, JobEvent[]>; previews: Map<number, PreviewRow[]>; models: Map<number, ModelRow[]>; noWorker: boolean; workerName: string | null }) {
+export function threadHtml(o: { files: Map<number, Attachment[]>; chatUrl: string; messages: ChatMessage[]; events: Map<number, JobEvent[]>; previews: Map<number, PreviewRow[]>; models: Map<number, ModelRow[]>; generated?: Map<number, GeneratedRow[]>; noWorker: boolean; workerName: string | null }) {
   const parts: string[] = []
   if (o.noWorker) parts.push(alert(`Aucun Worker connecte${o.workerName ? ` (« ${o.workerName} »)` : ''} ne dispose de Git et de Claude Code : la demande attend. Lance un Worker, ou verifie ses outils sur la page Workers.`))
   if (!o.messages.length) {
@@ -156,13 +172,13 @@ export function threadHtml(o: { files: Map<number, Attachment[]>; chatUrl: strin
   for (const m of o.messages) {
     parts.push(m.role === 'user'
       ? `<div class="msg user" id="m${m.id}"><div class="bubble">${filesHtml(o.files.get(m.id), o.chatUrl)}${esc(m.content)}</div></div>`
-      : assistantHtml(m, m.job_id ? (o.events.get(m.job_id) ?? []) : [], m.job_id ? o.previews.get(m.job_id) : undefined, m.job_id ? o.models.get(m.job_id) : undefined))
+      : assistantHtml(m, m.job_id ? (o.events.get(m.job_id) ?? []) : [], m.job_id ? o.previews.get(m.job_id) : undefined, m.job_id ? o.models.get(m.job_id) : undefined, m.job_id ? o.generated?.get(m.job_id) : undefined))
   }
   return `<div class="thread">${parts.join('\n')}</div>`
 }
 
 export interface ChatPageData {
-  project: Project; chats: Chat[]; chat: Chat | null; files: Map<number, Attachment[]>; staged: Attachment[]; messages: ChatMessage[]; events: Map<number, JobEvent[]>; previews: Map<number, PreviewRow[]>; models: Map<number, ModelRow[]>
+  project: Project; chats: Chat[]; chat: Chat | null; files: Map<number, Attachment[]>; staged: Attachment[]; messages: ChatMessage[]; events: Map<number, JobEvent[]>; previews: Map<number, PreviewRow[]>; models: Map<number, ModelRow[]>; generated: Map<number, GeneratedRow[]>
   hasProjectRepo: boolean; noWorker: boolean; pending: boolean; error?: string
 }
 
@@ -206,7 +222,7 @@ export function chatPage(o: Viewer & ChatPageData) {
           </details>
         </div>
       </header>
-      <div class="messages" id="messages">${threadHtml({ files: o.files, chatUrl: base, messages: o.messages, events: o.events, previews: o.previews, models: o.models, noWorker: o.noWorker, workerName: c.worker_name })}</div>
+      <div class="messages" id="messages">${threadHtml({ files: o.files, chatUrl: base, messages: o.messages, events: o.events, previews: o.previews, models: o.models, generated: o.generated, noWorker: o.noWorker, workerName: c.worker_name })}</div>
       <div class="composer-wrap">
         <div class="composer-error" id="composer-error">${alert(o.error)}</div>
         <form class="composer" id="composer" method="post" action="${base}/messages" autocomplete="off" data-attach="${base}/attachments" data-csrf="${esc(o.csrf)}">
@@ -234,5 +250,5 @@ export function chatPage(o: Viewer & ChatPageData) {
 <div class="chat-app" id="chat-app" data-live="${c ? `/projects/${p.id}/chats/${c.id}/live` : ''}" data-pending="${o.pending}">
   <aside class="chat-list" id="chat-list" aria-label="Chats du projet">${list}</aside>
   ${main}
-</div>`, { full: true, scripts: ['chat.js', 'model-modal.js'] })
+</div>`, { full: true, scripts: ['chat.js', 'model-modal.js', 'image-modal.js'] })
 }

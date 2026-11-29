@@ -518,12 +518,14 @@ test("activite de l'IA affichee (pensee, outils, texte), echappee, et conservee 
     await t.settle(chat.id)
     const html = await t.page(chat.id)
     assert.match(html, /class="activity"/)
-    assert.match(html, /Activite · 4 etapes · pensee/)
+    assert.match(html, /Activite · 3 etapes · pensee/)
     assert.match(html, /step thinking/)
     assert.match(html, /Je dois &lt;b&gt;reflechir&lt;\/b&gt; au probleme/)
     assert.ok(!html.includes('<b>reflechir</b>'), "la pensee n'est jamais interpretee comme du HTML")
     assert.match(html, /step tool[^]*Lecture de a\.txt/)
-    assert.match(html, /step text[^]*Je commence par regarder\./)
+    // le texte intermediaire de l'agent est hors de l'encadre des outils
+    assert.match(html, /<\/ul><\/details><div class="agent-note">Je commence par regarder\.<\/div>/)
+    assert.ok(!html.includes('step text'))
     assert.match(html, /Claude demarre/)
   } finally { await t.close() }
 })

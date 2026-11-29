@@ -13,6 +13,7 @@ import {
 import { config } from './config.ts'
 import { uiTemplateOf } from './github-connection.ts'
 import type { Db } from './db.ts'
+import { deleteGeneratedOfChat, generatedForJobs } from './generated.ts'
 import { deleteDraftsOfJobs, modelsForJobs } from './models.ts'
 import { deletePreviewsOfJobs, previewsForJobs } from './previews.ts'
 import { getProject, type Project } from './projects.ts'
@@ -80,10 +81,11 @@ export function chatRoutes(app: Hono<Env>, ctx: Ctx) {
     const events = activityByJob(db, jobIds)
     const previews = previewsForJobs(db, jobIds)
     const models = modelsForJobs(db, jobIds)
+    const generated = generatedForJobs(db, jobIds)
     const pendingMsg = messages.find((m) => m.status === 'pending')
     const pending = !!pendingMsg
     const noWorker = !!pendingMsg && pendingMsg.job_status === 'queued' && !!chat && !hub.hasCapable(a.user.id, CHAT_REQUIRES, chat.worker_id)
-    return { chats, chat, messages, files, staged, events, models, previews, pending, noWorker, hasProjectRepo: !!project.github_repo }
+    return { chats, chat, messages, files, staged, events, models, generated, previews, pending, noWorker, hasProjectRepo: !!project.github_repo }
   }
 
   const renderPage = (c: Context, a: Auth, project: Project, activeId: number | null, error?: string, status: Status = 200) => {
@@ -124,7 +126,7 @@ export function chatRoutes(app: Hono<Env>, ctx: Ctx) {
     c.header('Cache-Control', 'no-store')
     return c.json({
       list: chatListHtml({ project: g.project, chats: s.chats, activeId: g.chat!.id, csrf: g.a.session.csrf }),
-      thread: threadHtml({ files: s.files, chatUrl: `/projects/${g.project.id}/chats/${g.chat!.id}`, messages: s.messages, events: s.events, previews: s.previews, models: s.models, noWorker: s.noWorker, workerName: s.chat?.worker_name ?? null }),
+      thread: threadHtml({ files: s.files, chatUrl: `/projects/${g.project.id}/chats/${g.chat!.id}`, messages: s.messages, events: s.events, previews: s.previews, models: s.models, generated: s.generated, noWorker: s.noWorker, workerName: s.chat?.worker_name ?? null }),
       pending: s.pending,
       busy: s.chats.some((x) => x.state === 'running' || x.state === 'queued'),
       unread: s.chats.filter((x) => x.state === 'unread').length,
@@ -242,6 +244,7 @@ export function chatRoutes(app: Hono<Env>, ctx: Ctx) {
     for (const jobId of pendingJobIds(db, g.chat!.id)) hub.cancel(g.a.user.id, jobId) // une reponse en cours est arretee
     deletePreviewsOfJobs(db, allJobIds(db, g.chat!.id)) // paquets d'apercu : lignes et fichiers
     deleteDraftsOfJobs(db, allJobIds(db, g.chat!.id)) // modeles 3D jamais valides (ceux de la bibliotheque restent)
+    deleteGeneratedOfChat(db, g.chat!.id) // images generees (celles ajoutees a la bibliotheque y restent)
     deleteChatAttachments(db, g.chat!.id)
     deleteChat(db, g.project.id, g.chat!.id)
     return c.redirect(`/projects/${g.project.id}/chats`, 303)

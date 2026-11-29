@@ -19,6 +19,10 @@ export interface JobContext {
   modelSink?: import('./models.ts').ModelSink
   /** Recherche des modeles de l'utilisateur et publication sur Roblox (outils model_search, model_get, model_publish). */
   modelsApi?: import('./model-publish-tools.ts').ModelsApi
+  /** Contexte du projet (vault) : outils vault_search, vault_read, vault_write et fin de tour. */
+  vaultApi?: import('./vault-tools.ts').VaultApi
+  /** Images generees par Codex : depot au Host, images validees par l'utilisateur (outils image_generate, image_reference). */
+  imageApi?: import('./image-tools.ts').ImageApi
   uploadPreview?(dir: string | null, meta: import('./preview.ts').PreviewMeta): Promise<string>
 }
 export type JobHandler = (ctx: JobContext) => Promise<unknown>

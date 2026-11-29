@@ -361,6 +361,60 @@ export const MIGRATIONS = [
      PRIMARY KEY (job_id, block_n)
    );
    INSERT INTO model_shows (job_id, block_n, model_id) SELECT job_id, block_n, id FROM models WHERE job_id IS NOT NULL AND block_n IS NOT NULL;`,
+  // 23 : contexte du projet (« vault ») : notes de mecaniques, d'art, de technique et de suivi, partagees par tous les chats du projet. key_files : JSON [{path, stale?}] ;
+  // locked : modifiee a la main (l'IA n'y ajoute que des lignes datees) ; system : note automatique (journal).
+  `CREATE TABLE project_notes (
+     id INTEGER PRIMARY KEY AUTOINCREMENT,
+     project_id INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+     kind TEXT NOT NULL CHECK (kind IN ('mechanic', 'art', 'tech', 'tracking')),
+     title TEXT NOT NULL,
+     aliases TEXT NOT NULL DEFAULT '',
+     summary TEXT NOT NULL DEFAULT '',
+     body TEXT NOT NULL DEFAULT '',
+     key_files TEXT NOT NULL DEFAULT '[]',
+     locked INTEGER NOT NULL DEFAULT 0,
+     system INTEGER NOT NULL DEFAULT 0,
+     created_at INTEGER NOT NULL,
+     updated_at INTEGER NOT NULL,
+     updated_by TEXT NOT NULL DEFAULT ''
+   );
+   CREATE UNIQUE INDEX project_notes_title ON project_notes(project_id, lower(title));
+   CREATE INDEX project_notes_kind ON project_notes(project_id, kind);`,
+  // 24 : images des notes (image triee de la bibliotheque, ou rendu d'un modele valide) ; supprimees avec leur element.
+  `CREATE TABLE note_images (
+     id INTEGER PRIMARY KEY AUTOINCREMENT,
+     note_id INTEGER NOT NULL REFERENCES project_notes(id) ON DELETE CASCADE,
+     source TEXT NOT NULL CHECK (source IN ('library', 'model')),
+     ref_id TEXT NOT NULL,
+     caption TEXT NOT NULL DEFAULT '',
+     position INTEGER NOT NULL DEFAULT 0,
+     added_by TEXT NOT NULL DEFAULT '',
+     created_at INTEGER NOT NULL,
+     UNIQUE (note_id, source, ref_id)
+   );
+   CREATE INDEX note_images_note ON note_images(note_id, position);
+   CREATE TRIGGER note_images_library_gone AFTER DELETE ON library_images BEGIN DELETE FROM note_images WHERE source = 'library' AND ref_id = OLD.id; END;
+   CREATE TRIGGER note_images_model_gone AFTER DELETE ON models BEGIN DELETE FROM note_images WHERE source = 'model' AND ref_id = OLD.id; END;`,
+  // 25 : notes epinglees (l'utilisateur les choisit) : leur texte entier est toujours dans le contexte des chats du projet (budget borne).
+  `ALTER TABLE project_notes ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0;`,
+  // 26 : images generees par une IA (Codex) dans un chat : montrees sous la reponse, ajoutees a la bibliotheque ou validees comme reference par l'utilisateur.
+  `CREATE TABLE generated_images (
+     id TEXT PRIMARY KEY,
+     user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+     job_id INTEGER,
+     chat_id INTEGER REFERENCES chats(id) ON DELETE CASCADE,
+     prompt TEXT NOT NULL DEFAULT '',
+     mime TEXT NOT NULL,
+     size INTEGER NOT NULL,
+     width INTEGER NOT NULL DEFAULT 0,
+     height INTEGER NOT NULL DEFAULT 0,
+     sha256 TEXT NOT NULL,
+     approved INTEGER NOT NULL DEFAULT 0,
+     library_id TEXT,
+     created_at INTEGER NOT NULL
+   );
+   CREATE INDEX generated_images_job ON generated_images(job_id);
+   CREATE INDEX generated_images_chat ON generated_images(chat_id, created_at);`,
 ]
 
 export function openDb(file?: string): Db {

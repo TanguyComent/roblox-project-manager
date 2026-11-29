@@ -12,10 +12,13 @@ import type { Git } from './git.ts'
 import { GitError } from './git.ts'
 import { JobCancelled, type JobContext, type JobHandler } from './jobs.ts'
 import { attachmentList, attachmentsBlock, deliverAttachments, type Delivered } from './attachments.ts'
+import { resolveCodex, type CodexCli } from './codex.ts'
+import { imageTools } from './image-tools.ts'
 import { libraryTools } from './library-tools.ts'
 import { modelTools } from './model-tools.ts'
 import { ModelSync, uploadModels, type ModelResult } from './models.ts'
 import { modelPublishTools } from './model-publish-tools.ts'
+import { vaultContext, vaultTools } from './vault-tools.ts'
 import { chatTools, type ChatToolsState } from './chat-tools.ts'
 import { buildPreviews, fixRequest, type PreviewResult } from './preview.ts'
 import { ToolServer } from './tools.ts'
@@ -32,8 +35,10 @@ export interface AiOptions {
   toolServer?: ToolServer
   /** Commande du CLI (par defaut `claude`). Les tests y mettent un faux CLI. */
   claude?: { cmd: string; args: string[] }
+  /** CLI Codex (par defaut `codex`) pour la generation d'images ; false : desactivee. Les tests y mettent un faux CLI. */
+  codex?: CodexCli | false
   timeoutMs?: number
-  /** Plafonds PAR MESSAGE (une invocation du CLI) : nombre de tours et cout estime en dollars ; 0 = pas de plafond. Defaut : variables AI_MAX_TURNS (60) et AI_MAX_BUDGET_USD (2). */
+  /** Plafonds PAR MESSAGE (une invocation du CLI) : nombre de tours et cout estime en dollars ; 0 = pas de plafond. Defaut : variables AI_MAX_TURNS (60) et AI_MAX_BUDGET_USD (20 : un filet de securite contre un bug, pas une limite de travail). */
   maxTurns?: number
   maxBudgetUsd?: number
   /** Outils autorises pour l'IA (regles de permissions Claude Code). */
@@ -46,7 +51,7 @@ export interface AiOptions {
 export const DEFAULT_ALLOW = ['Read', 'Edit', 'Write', 'Glob', 'Grep', 'Bash(git *)']
 export const DEFAULT_DENY = ['Bash(git push *)', 'Bash(git push)', 'Bash(git * push *)', 'Bash(git * push)', 'Bash(git remote *)', 'Bash(git * remote *)', 'WebFetch', 'WebSearch']
 /** Nos outils (serveur « rpm », voir chat-tools.ts) : les seuls outils MCP autorises. */
-export const TOOL_ALLOW = ['mcp__rpm__ui_preview', 'mcp__rpm__project', 'mcp__rpm__library_search', 'mcp__rpm__library_get', 'mcp__rpm__library_publish', 'mcp__rpm__model_build', 'mcp__rpm__model_search', 'mcp__rpm__model_get', 'mcp__rpm__model_publish']
+export const TOOL_ALLOW = ['mcp__rpm__ui_preview', 'mcp__rpm__project', 'mcp__rpm__library_search', 'mcp__rpm__library_get', 'mcp__rpm__library_publish', 'mcp__rpm__model_build', 'mcp__rpm__model_search', 'mcp__rpm__model_get', 'mcp__rpm__model_publish', 'mcp__rpm__vault_search', 'mcp__rpm__vault_read', 'mcp__rpm__vault_write', 'mcp__rpm__vault_attach', 'mcp__rpm__image_generate', 'mcp__rpm__image_reference']
 
 const MAX_PROMPT = 20_000
 const MAX_DIFF = 30_000
@@ -81,6 +86,8 @@ function toolSummary(name: string, input: Record<string, unknown>, cwd: string):
     case 'TodoWrite': return 'Mise a jour de la liste de taches'
     case 'mcp__rpm__ui_preview': return `Capture de ${String(input.file ?? '')}${input.root === 'sandbox' ? ' (atelier)' : ''}`
     case 'mcp__rpm__project': return input.action === 'open_branch' ? 'Ouverture de la branche de travail du projet' : 'Lecture du projet'
+    case 'mcp__rpm__image_generate': return `Generation d'image : ${clip(String(input.prompt ?? ''), 120)}`
+    case 'mcp__rpm__image_reference': return input.id ? "Lecture d'une image validee" : "Images validees par l'utilisateur"
     default: return name
   }
 }
@@ -180,7 +187,10 @@ export function runClaude(cmd: string, args: string[], cwd: string, prompt: stri
     child.on('error', (e: NodeJS.ErrnoException) => finish(() => reject(new GitError(e.code === 'ENOENT' ? "Le CLI « claude » est introuvable sur cette machine." : `Impossible de lancer Claude : ${e.message}`))))
     child.on('close', (code) => finish(() => {
       handleLine(pendingLine)
-      if (code === 0) return resolve(lastResult || out)
+      // un plafond (tours, budget) atteint : le CLI reel sort avec le code 1 mais ecrit un resultat « error_max_* » ; ce n'est pas un echec (voir parseClaudeOutput)
+      if (code === 0 || /"subtype":"error_max_(turns|budget_usd)"/.test(lastResult)) return resolve(lastResult || out)
+      // sinon, l'erreur la plus utile : le resultat final du CLI, et non le debut de son flux
+      if (lastResult && !err.trim()) { try { const j = JSON.parse(lastResult) as { result?: unknown; subtype?: unknown; errors?: unknown }; const m = typeof j.result === 'string' && j.result ? j.result : Array.isArray(j.errors) ? j.errors.join(' | ') : String(j.subtype ?? ''); if (m) return reject(new GitError(`Claude s'est arrete avec le code ${code} : ${m.slice(0, 600)}`)) } catch { /* illisible */ } }
       // Claude ecrit parfois son erreur en JSON sur stdout : on la lit pour un message utile.
       let detail = err.trim() || out.trim()
       try { const j = JSON.parse(out.trim()) as { result?: unknown }; if (typeof j.result === 'string') detail = j.result } catch { /* texte brut */ }
@@ -223,7 +233,13 @@ function chatPayload(p: unknown): ChatPayload {
   return { chatId, project, atelier }
 }
 
-const contextBlock = (o: { atelier: string; project: ChatPayload['project']; reference: string | null; worktree: string | null; open: boolean }) => `[Contexte automatique]
+/** Consignes d'usage de la generation d'images (Codex) : ajoutees au contexte seulement si ce Worker sait generer des images. */
+export const IMAGE_GEN_CONTEXT = `IMAGES GENEREES (Codex) : image_generate cree des images que l'utilisateur voit sous ta reponse (il peut les agrandir, les ajouter a sa bibliotheque ou les valider) ; chaque generation prend environ une minute et use ses limites d'abonnement : n'en genere pas a la legere.
+- INTERFACE : si un ecran a besoin d'une illustration, d'une icone ou d'un fond absent de la bibliotheque (library_search d'abord), genere-le (sujet seul, fond transparent si c'est un element, aucun texte dans l'image), vois-le, puis utilise sa reference provisoire rbxlib://<id> dans l'apercu. Dis a l'utilisateur d'ajouter l'image a sa bibliotheque pour qu'elle puisse etre publiee sur Roblox a l'integration.
+- MODELE 3D : si l'utilisateur veut un modele 3D et n'a pas d'image, PROPOSE d'abord d'en generer une (image_generate : personnage ou objet entier, trois quarts, fond uni), puis attends qu'il la valide (bouton « Valider comme reference »). Ne lance model_build qu'apres cette validation : appelle image_reference pour recuperer l'image validee, observe-la et modelise d'apres elle. S'il demande directement un modele sans image, construis-le sans en generer.
+`
+
+const contextBlock = (o: { atelier: string; project: ChatPayload['project']; reference: string | null; worktree: string | null; open: boolean; vault?: { index: string; count: number; pinned?: string } | null; images?: boolean }) => `[Contexte automatique]
 Ton dossier de travail est l'ATELIER de ce chat : ${o.atelier}
 C'est un espace libre (copie du kit de composants du studio quand il y en a un), jamais pousse sur GitHub : ideal pour discuter et imaginer des interfaces avec de FAUSSES donnees.
 ${o.project ? `Le projet « ${o.project.slug} » (depot GitHub) est accessible par l'outil project :
@@ -239,8 +255,8 @@ Regles de travail :
 Tu n'as pas de shell general (seul git est autorise) : lis avec Read / Glob / Grep, ecris avec Write / Edit (Write cree les dossiers manquants : inutile de faire mkdir ou ls).
 MODELES 3D : si l'utilisateur te demande un modele 3D, construis-le avec model_build (script Blender ; tu vois trois rendus, corrige jusqu'a ce que ce soit bon) puis montre-le avec un bloc \`\`\`rpm-model {"file": "_models/<nom>.glb", "title": "..."}\`\`\` : il est alors ajoute a sa bibliotheque de modeles. Le skill rpm-3d detaille la methode.
 ANIMATIONS 3D ET ROBLOX : un modele = un MAILLAGE (rigge ou non) + des ANIMATIONS (un fichier chacune). Tu SAIS animer (cette consigne remplace toute ancienne indication disant le contraire) : construis des pieces SEPAREES et NOMMEES (Head, Torso, ArmL, ArmR, LegL, LegR, Sword...) avec leur pivot aux articulations ; chaque piece devient un os, et animation(nom, fps) puis a.key(piece, image, rotation=en degres, location=decalage) declarent des animations nommees (Idle, Walk, Attack...), jouables dans la visionneuse. rig() demande le squelette sans animation. Pour AJOUTER une animation a un modele existant : model_search puis model_get (il te donne son script), puis model_build avec ce script complete (meme name) : le maillage n'est pas reimporte. Pour IMPORTER sur Roblox (maillage et/ou animations, chacune avec son identifiant) : model_publish, de toi-meme des que l'utilisateur le demande ou que le jeu en a besoin.
-IMAGES : l'utilisateur a une bibliotheque d'images (icones, fonds...). Des qu'une interface a besoin d'une image, appelle library_search AVANT d'en inventer une ; si une image convient, library_get la recupere (tu la vois) et te donne la reference EXACTE a mettre dans la propriete Image : recopie-la telle quelle. Quand tu INTEGRES un concept valide dans le projet (branche ouverte), appelle library_publish : il publie sur Roblox les images utilisees et remplace les references provisoires rbxlib:// par les vrais rbxassetid:// dans le code ; n'ecris jamais un rbxassetid:// toi-meme.
-Pour MONTRER une interface a l'utilisateur, termine ta reponse par un bloc \`\`\`rpm-ui contenant {"file": "<story depuis la racine du depot>", "root": "sandbox|project", "viewport": "UI Labs|Desktop|Tablette|Telephone", "title": "<titre>"}. Le skill rpm-ui detaille tout : utilise-le.
+${vaultContext(o.vault ?? null)}IMAGES : l'utilisateur a une bibliotheque d'images (icones, fonds...). Des qu'une interface a besoin d'une image, appelle library_search AVANT d'en inventer une ; si une image convient, library_get la recupere (tu la vois) et te donne la reference EXACTE a mettre dans la propriete Image : recopie-la telle quelle. Quand tu INTEGRES un concept valide dans le projet (branche ouverte), appelle library_publish : il publie sur Roblox les images utilisees et remplace les references provisoires rbxlib:// par les vrais rbxassetid:// dans le code ; n'ecris jamais un rbxassetid:// toi-meme.
+${o.images ? IMAGE_GEN_CONTEXT : ''}Pour MONTRER une interface a l'utilisateur, termine ta reponse par un bloc \`\`\`rpm-ui contenant {"file": "<story depuis la racine du depot>", "root": "sandbox|project", "viewport": "UI Labs|Desktop|Tablette|Telephone", "title": "<titre>"}. Le skill rpm-ui detaille tout : utilise-le.
 A la fin, resume en quelques phrases ce que tu as fait.
 
 [Demande]
@@ -264,7 +280,7 @@ export function aiHandlers(o: AiOptions): Record<string, JobHandler> {
       if (model !== undefined && model !== null && model !== '' && (typeof model !== 'string' || !MODEL.test(model))) throw new GitError('Modele invalide.')
       const push = field(ctx.payload, 'push') !== false
       const maxTurns = o.maxTurns ?? envNum('AI_MAX_TURNS', 60)
-      const maxBudget = o.maxBudgetUsd ?? envNum('AI_MAX_BUDGET_USD', 2)
+      const maxBudget = o.maxBudgetUsd ?? envNum('AI_MAX_BUDGET_USD', 20)
       const p = chatPayload(ctx.payload)
 
       const work = async () => {
@@ -308,8 +324,16 @@ export function aiHandlers(o: AiOptions): Record<string, JobHandler> {
         // 3. Claude, avec des droits limites et NOS outils (capture d'UI, acces au projet) a l'exclusion de tout autre serveur d'outils de la machine
         const dir = mkdtempSync(join(tmpdir(), 'rpm-claude-'))
         const pluginDir = o.pluginDir ?? join(WORKER_DIR, '..', 'ui-framework', 'plugin')
+        // contexte du projet (vault) : les titres vont dans le bloc de contexte, les notes se lisent a la demande ; seulement pour un chat rattache a un projet
+        const vaultInfo = ctx.vaultApi && p.project ? await ctx.vaultApi.index().catch((e: unknown) => { ctx.event('warn', `Contexte du projet indisponible : ${e instanceof Error ? e.message.slice(0, 120) : 'erreur'}`); return null }) : null
+        const vault = ctx.vaultApi && p.project && vaultInfo ? vaultTools({ ctx, api: ctx.vaultApi, projectDir: () => (paths ? (state.branchOpen ? paths.worktree : state.referenceReady ? paths.repo : null) : null) }) : null
+        // generation d'images : seulement si Codex est installe sur ce Worker
+        const codexCli = o.codex === false ? null : (o.codex ?? { cmd: 'codex', args: [] })
+        const codexFound = codexCli && ctx.imageApi ? await resolveCodex(codexCli) : null
+        const imagesOn = !!codexFound
+        if (codexCli && ctx.imageApi && !codexFound) ctx.event('warn', "Generation d'images indisponible : le CLI « codex » ne repond pas sur ce Worker (installe-le, connecte-toi avec « codex login », puis relance le Worker).")
         const modelSync = ctx.modelSink ? new ModelSync(cwd, ctx.modelSink, ctx.event) : undefined
-        const session = await toolServer.register([...chatTools(state), ...modelTools({ ctx, atelier: cwd }), ...modelPublishTools({ ctx, api: ctx.modelsApi, sync: modelSync }), ...libraryTools({ ctx, atelier: cwd, project: () => ({ open: state.branchOpen, dir: paths && state.branchOpen ? paths.worktree : null }) })], ctx.signal)
+        const session = await toolServer.register([...chatTools(state), ...modelTools({ ctx, atelier: cwd }), ...modelPublishTools({ ctx, api: ctx.modelsApi, sync: modelSync }), ...(vault ? vault.tools : []), ...(imagesOn ? imageTools({ ctx, atelier: cwd, codex: codexFound!.cli }) : []), ...libraryTools({ ctx, atelier: cwd, project: () => ({ open: state.branchOpen, dir: paths && state.branchOpen ? paths.worktree : null }) })], ctx.signal)
         let result: ClaudeResult
         let contextHash = ''
         let contextSent = true
@@ -336,7 +360,7 @@ export function aiHandlers(o: AiOptions): Record<string, JobHandler> {
             if (parsed.limit && !parsed.text) parsed.text = lastText // un plafond ne laisse pas de resultat final : on garde ce que l'IA avait deja ecrit
             return parsed
           }
-          const context = () => contextBlock({ atelier: cwd, project: p.project, reference: paths?.repo ?? null, worktree: paths?.worktree ?? null, open: state.branchOpen })
+          const context = () => contextBlock({ atelier: cwd, project: p.project, reference: paths?.repo ?? null, worktree: paths?.worktree ?? null, open: state.branchOpen, vault: vaultInfo, images: imagesOn })
           const build = (text: string) => {
             if (!ctx.uploadPreview) return Promise.resolve([] as PreviewResult[])
             const roots = { project: paths ? (state.branchOpen ? paths.worktree : state.referenceReady ? paths.repo : undefined) : undefined, sandbox: cwd }
@@ -350,7 +374,8 @@ export function aiHandlers(o: AiOptions): Record<string, JobHandler> {
           const previousHash = field(ctx.payload, 'contextHash')
           const age = field(ctx.payload, 'contextAge')
           contextSent = !sessionId || previousHash !== contextHash || typeof age !== 'number' || age >= CONTEXT_REFRESH
-          result = await turn((contextSent ? contextText : '[Demande]\n') + attachmentsBlock(delivered) + prompt, sessionId as string | null)
+          const stateBlock = !sessionId && vaultInfo?.state ? `[Etat du suivi du projet]\n${vaultInfo.state}\n\n` : ''
+          result = await turn((contextSent ? contextText : '[Demande]\n') + stateBlock + attachmentsBlock(delivered) + prompt, sessionId as string | null)
           if (result.limit) result.text = `${result.text ? `${result.text}\n\n` : ''}⚠️ ${result.limit === 'turns' ? `Limite de ${maxTurns} tours atteinte` : `Plafond de ${maxBudget} $ atteint`} : je me suis arrete ici pour controler la consommation. Ecris « continue » pour poursuivre (le travail deja fait est conserve).`
           previews = await build(result.text)
           if (modelSync) models = await uploadModels(result.text, modelSync, ctx.event)
@@ -373,6 +398,7 @@ export function aiHandlers(o: AiOptions): Record<string, JobHandler> {
         let commits: string[] = []
         let diffStat = ''
         let diff = ''
+        let changedFiles: string[] = []
         let leftover = 0
         let pushed = false
         let pushError: string | null = null
@@ -394,10 +420,19 @@ export function aiHandlers(o: AiOptions): Record<string, JobHandler> {
           commits = changed ? (await git(['log', '--format=%h %s', '-n', '30', range])).split('\n').filter(Boolean) : []
           diffStat = changed ? (await git(['diff', '--stat', range])).trim().slice(0, 4000) : ''
           diff = changed ? (await git(['diff', range])).slice(0, MAX_DIFF) : ''
+          changedFiles = changed ? (await git(['diff', '--name-only', range])).split('\n').map((x) => x.trim()).filter(Boolean).slice(0, 40) : []
           leftover = (await git(['status', '--porcelain'])).split('\n').filter(Boolean).length
           if (push && changed) {
             try { await o.git.handlers['git.push']({ ...ctx, payload: { project: slug, branch, token: field(ctx.payload, 'token') } }); pushed = true }
             catch (e) { if (e instanceof JobCancelled) throw e; pushError = e instanceof Error ? e.message.slice(0, 400) : String(e) }
+          }
+        }
+        // contexte du projet : fichiers modifies rattaches aux notes utilisees, fichiers cles disparus, ligne du journal (sans travail pour l'IA)
+        if (vault && ctx.vaultApi) {
+          const t = vault.turn
+          const summary = commits.length || t.wrote.size ? result.text.replace(/```[\s\S]*?```/g, ' ').replace(/[#*_`>|]/g, '').replace(/\s+/g, ' ').trim().slice(0, 280) : ''
+          if (summary || (changedFiles.length && t.touched.size) || t.missing.size) {
+            await ctx.vaultApi.touch({ noteIds: [...t.touched], files: changedFiles, summary, missing: [...t.missing].map(([id, paths]) => ({ id, paths })) }).catch((e: unknown) => ctx.event('warn', `Contexte du projet : mise a jour impossible (${e instanceof Error ? e.message.slice(0, 120) : 'erreur'})`))
           }
         }
         return {

@@ -43,7 +43,8 @@ const cliFiles = (name: string) => (d: Deps): string[] => {
 export const TOOLS: Tool[] = [
   { id: 'git', label: 'Git', commands: ['git --version'] },
   { id: 'claude', label: 'Claude Code', commands: ['claude --version'], files: cliFiles('claude'), version: true },
-  { id: 'codex', label: 'Codex (OpenAI)', commands: ['codex --version'], files: cliFiles('codex'), version: true },
+  // Codex : l'installeur Windows le met dans %LOCALAPPDATA%\Programs\OpenAI\Codex\bin, pas toujours dans le PATH d'un Worker lance au demarrage de session.
+  { id: 'codex', label: 'Codex (OpenAI)', commands: ['codex --version'], files: (d) => [...(d.platform === 'win32' ? [join(d.env.LOCALAPPDATA ?? join(d.env.USERPROFILE ?? d.env.HOME ?? '', 'AppData', 'Local'), 'Programs', 'OpenAI', 'Codex', 'bin', 'codex.exe')] : []), ...cliFiles('codex')(d)], version: true },
   { id: 'gemini', label: 'Gemini CLI', commands: ['gemini --version'], files: cliFiles('gemini'), version: true },
   {
     id: 'blender', label: 'Blender', commands: ['blender --version'], version: true,

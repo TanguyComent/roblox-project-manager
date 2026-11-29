@@ -194,7 +194,7 @@ export function projectPage(o: Viewer & { project: Project; experiences: Experie
     .map((k) => `<option value="${k}"${(k === 'release' || k === 'dev') && has(k) ? ' disabled' : ''}>${KIND_LABEL[k]}${(k === 'release' || k === 'dev') && has(k) ? ' (deja ajoutee)' : ''}</option>`).join('')
   return appPage(p.name, o, 'projects', `
 <p class="crumbs"><a href="/projects">Projets</a> <span aria-hidden="true">/</span> ${esc(p.name)}</p>
-<nav class="tabs" aria-label="Sections du projet"><a href="/projects/${p.id}" class="active" aria-current="page">Apercu</a><a href="/projects/${p.id}/chats">Chats IA</a></nav>
+<nav class="tabs" aria-label="Sections du projet"><a href="/projects/${p.id}" class="active" aria-current="page">Apercu</a><a href="/projects/${p.id}/chats">Chats IA</a><a href="/projects/${p.id}/context">Contexte</a></nav>
 <section class="card">
   <div class="card-head">
     <div><h1>${esc(p.name)}</h1><p class="muted">${groupText(p)}</p></div>
