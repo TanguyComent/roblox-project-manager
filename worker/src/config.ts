@@ -45,6 +45,17 @@ export function uiPort(path = DEFAULT_ENV_PATH): number {
   return Number.isInteger(n) && n >= 1024 && n <= 65535 ? n : 4180
 }
 
+export type ResourceName = 'blender' | 'studio'
+const LIMIT_DEFAULT: Record<ResourceName, number> = { blender: 2, studio: 1 }
+const LIMIT_KEY: Record<ResourceName, string> = { blender: 'RPM_MAX_BLENDER', studio: 'RPM_MAX_STUDIO' }
+
+/** Instances simultanees d'une ressource lourde sur cette machine (RPM_MAX_BLENDER, RPM_MAX_STUDIO : 1 a 64). Relu a chaque demande. */
+export function readLimit(resource: ResourceName, path = DEFAULT_ENV_PATH): number {
+  const env = existsSync(path) ? parseEnv(readFileSync(path, 'utf8')) : {}
+  const n = Number(env[LIMIT_KEY[resource]] ?? process.env[LIMIT_KEY[resource]] ?? LIMIT_DEFAULT[resource])
+  return Number.isInteger(n) && n >= 1 && n <= 64 ? n : LIMIT_DEFAULT[resource]
+}
+
 /** Espace de travail : dossier ou les depots git sont clones (RPM_WORKSPACE_DIR). Relu a chaque tache. */
 export function readWorkspace(path = DEFAULT_ENV_PATH): string | null {
   const env = existsSync(path) ? parseEnv(readFileSync(path, 'utf8')) : {}

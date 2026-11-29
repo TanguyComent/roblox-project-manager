@@ -5,6 +5,7 @@ import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js'
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js'
 
 const root = document.getElementById('viewer')
+const withControls = !!root && root.dataset.controls === '1'
 const note = document.getElementById('viewer-note')
 const say = (t) => { if (note) { note.textContent = t; note.hidden = !t } }
 
@@ -49,6 +50,8 @@ function start() {
   new ResizeObserver(resize).observe(root)
   resize()
 
+  const clock = new THREE.Clock()
+  let mixer = null
   say('Chargement du modele…')
   new GLTFLoader().load(
     src,
@@ -70,12 +73,83 @@ function start() {
       controls.maxDistance = dist * 4
       controls.update()
       say('')
+      if (gltf.animations && gltf.animations.length) {
+        mixer = new THREE.AnimationMixer(model)
+        if (withControls) buildControls(gltf.animations)
+      }
     },
     undefined,
     () => say("Ce modele n'a pas pu etre charge (fichier illisible ?)."),
   )
 
-  renderer.setAnimationLoop(() => { controls.update(); renderer.render(scene, camera) })
+  // --- animations : liste, lecture / pause, boucle (version agrandie seulement) ---
+  function buildControls(clips) {
+    const bar = document.createElement('div')
+    bar.className = 'mv-controls'
+    const select = document.createElement('select')
+    select.setAttribute('aria-label', 'Animation')
+    const none = document.createElement('option')
+    none.value = ''
+    none.textContent = 'Pose de depart (sans animation)'
+    select.append(none)
+    clips.forEach((c, i) => {
+      const o = document.createElement('option')
+      o.value = String(i)
+      o.textContent = (c.name || 'Animation ' + (i + 1)) + ' · ' + c.duration.toFixed(1) + ' s'
+      select.append(o)
+    })
+    const play = document.createElement('button')
+    play.type = 'button'
+    play.className = 'mv-play'
+    play.textContent = '❚❚'
+    play.setAttribute('aria-label', 'Lecture / pause')
+    const loopLabel = document.createElement('label')
+    const loop = document.createElement('input')
+    loop.type = 'checkbox'
+    loop.checked = true
+    loopLabel.append(loop, document.createTextNode(' Boucle'))
+    const time = document.createElement('span')
+    time.className = 'mv-time'
+    bar.append(select, play, loopLabel, time)
+    root.append(bar)
+
+    let action = null
+    // la fenetre qui contient la visionneuse (import sur Roblox de l'animation jouee) est prevenue de l'animation choisie
+    const announce = (i) => { try { window.parent.postMessage({ type: 'rpm-model-anim', name: i === '' ? '' : (clips[Number(i)].name || 'Animation ' + (Number(i) + 1)) }, window.location.origin) } catch (e) { /* hors d'un cadre */ } }
+    const stop = () => { if (action) { action.stop(); action = null } mixer.stopAllAction(); mixer.setTime(0) }
+    const start = (i) => {
+      stop()
+      announce(i)
+      if (i === '') { play.disabled = true; play.textContent = '▶'; time.textContent = ''; return }
+      action = mixer.clipAction(clips[Number(i)])
+      action.setLoop(loop.checked ? THREE.LoopRepeat : THREE.LoopOnce, Infinity)
+      action.clampWhenFinished = true
+      action.reset().play()
+      controls.autoRotate = false
+      play.disabled = false
+      play.textContent = '❚❚'
+    }
+    select.addEventListener('change', () => start(select.value))
+    loop.addEventListener('change', () => { if (action) { action.setLoop(loop.checked ? THREE.LoopRepeat : THREE.LoopOnce, Infinity); if (loop.checked && !action.isRunning()) action.reset().play() } })
+    play.addEventListener('click', () => {
+      if (!action) return
+      if (!loop.checked && action.time >= action.getClip().duration - 0.001) { action.reset().play(); play.textContent = '❚❚'; return }
+      action.paused = !action.paused
+      play.textContent = action.paused ? '▶' : '❚❚'
+    })
+    timeUpdate = () => { if (action) time.textContent = action.time.toFixed(1) + ' / ' + action.getClip().duration.toFixed(1) + ' s' }
+    select.value = '0'
+    start('0') // la premiere animation joue des l'ouverture
+  }
+  let timeUpdate = null
+
+  renderer.setAnimationLoop(() => {
+    const dt = clock.getDelta()
+    if (mixer) mixer.update(dt)
+    if (timeUpdate) timeUpdate()
+    controls.update()
+    renderer.render(scene, camera)
+  })
 }
 
 start()

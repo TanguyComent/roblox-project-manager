@@ -1,5 +1,5 @@
 // Hub des Workers : accepte leurs connexions WebSocket, suit leur presence et leur distribue les taches (file d'attente comprise).
-// Regle : un Worker n'execute que les taches de SON proprietaire, une a la fois.
+// Regle : un Worker n'execute que les taches de SON proprietaire, autant qu'il en recoit en parallele. Les limites (instances de Blender, de Studio) sont appliquees par le Worker, selon la machine.
 import type { Server } from 'node:http'
 import type { Duplex } from 'node:stream'
 import { WebSocketServer, type WebSocket } from 'ws'
@@ -15,7 +15,7 @@ const PING_MS = 20_000
 const HELLO_TIMEOUT_MS = 10_000
 const MAX_PAYLOAD = 1024 * 1024
 
-interface Conn { ws: WebSocket; workerId: number; userId: number; poolId: number | null; name: string; busyJobId: number | null; alive: boolean; caps: string[] }
+interface Conn { ws: WebSocket; workerId: number; userId: number; poolId: number | null; name: string; busy: Set<number>; alive: boolean; caps: string[] }
 
 export type WorkerStatus = 'offline' | 'idle' | 'busy'
 export interface Target { workerId?: number | null; poolId?: number | null; requires?: string[] }
@@ -75,7 +75,7 @@ export class WorkerHub {
     }
     const previous = this.conns.get(w.id)
     if (previous) { this.conns.delete(w.id); previous.ws.close(CLOSE.replaced, 'remplace par une nouvelle connexion'); this.interrupt(previous, 'Connexion remplacee') }
-    const conn: Conn = { ws, workerId: w.id, userId: w.user_id, poolId: w.pool_id, name: w.name, busyJobId: null, alive: true, caps: sanitizeCapabilities(msg.capabilities).map((c) => c.id) }
+    const conn: Conn = { ws, workerId: w.id, userId: w.user_id, poolId: w.pool_id, name: w.name, busy: new Set(), alive: true, caps: sanitizeCapabilities(msg.capabilities).map((c) => c.id) }
     this.conns.set(w.id, conn)
     const info = { ...(typeof msg.info === 'object' && msg.info ? msg.info : {}), version: String(msg.version ?? '').slice(0, 40), connectedAt: Date.now(), capabilities: sanitizeCapabilities(msg.capabilities) }
     touchWorker(this.db, w.id, info)
@@ -103,18 +103,17 @@ export class WorkerHub {
       if (msg.cancelled) finishJob(this.db, msg.jobId, 'cancelled', msg.output, msg.error)
       else if (msg.ok) finishJob(this.db, msg.jobId, 'succeeded', msg.output)
       else finishJob(this.db, msg.jobId, 'failed', msg.output, msg.error ?? 'La tache a echoue.')
-      conn.busyJobId = null
+      conn.busy.delete(msg.jobId)
       this.dispatch(conn.userId)
     }
   }
 
   // Seul le Worker auquel la tache a ete confiee peut en parler.
-  private owns(conn: Conn, jobId: number) { return typeof jobId === 'number' && conn.busyJobId === jobId }
+  private owns(conn: Conn, jobId: number) { return typeof jobId === 'number' && conn.busy.has(jobId) }
 
   private interrupt(conn: Conn, reason: string) {
-    if (conn.busyJobId === null) return
-    finishJob(this.db, conn.busyJobId, 'failed', undefined, `${reason} pendant l'execution de la tache.`)
-    conn.busyJobId = null
+    for (const jobId of conn.busy) finishJob(this.db, jobId, 'failed', undefined, `${reason} pendant l'execution de la tache.`)
+    conn.busy.clear()
   }
 
   private drop(conn: Conn) {
@@ -136,7 +135,7 @@ export class WorkerHub {
   // --- etat ----------------------------------------------------------------------------------------------------------------------
   status(workerId: number): WorkerStatus {
     const c = this.conns.get(workerId)
-    return !c ? 'offline' : c.busyJobId === null ? 'idle' : 'busy'
+    return !c ? 'offline' : c.busy.size === 0 ? 'idle' : 'busy'
   }
 
   /** Coupe la connexion d'un Worker (jeton regenere ou Worker supprime). */
@@ -164,7 +163,7 @@ export class WorkerHub {
     if (job.status === 'queued') { finishJob(this.db, jobId, 'cancelled', undefined, 'Annulee avant son execution.'); return true }
     if (job.status === 'running' && job.worker_id !== null) {
       const c = this.conns.get(job.worker_id)
-      if (c && c.busyJobId === jobId) { this.send(c.ws, { type: 'cancel', jobId }); return true }
+      if (c && c.busy.has(jobId)) { this.send(c.ws, { type: 'cancel', jobId }); return true }
       finishJob(this.db, jobId, 'cancelled', undefined, 'Annulee (Worker injoignable).')
       return true
     }
@@ -177,7 +176,7 @@ export class WorkerHub {
   }
 
   private accepts(c: Conn, job: Job) {
-    if (c.userId !== job.user_id || c.busyJobId !== null) return false
+    if (c.userId !== job.user_id) return false
     if (!job.requires.every((r) => c.caps.includes(r))) return false
     if (job.target_worker_id !== null) return c.workerId === job.target_worker_id
     if (job.target_pool_id !== null) return c.poolId === job.target_pool_id
@@ -187,7 +186,8 @@ export class WorkerHub {
   /** Donne a chaque Worker libre la plus ancienne tache en attente qu'il peut prendre. */
   dispatch(userId: number) {
     for (const job of queuedJobs(this.db, userId)) {
-      const target = [...this.conns.values()].find((c) => this.accepts(c, job))
+      // parmi les Workers qui peuvent la prendre, le moins charge (a egalite : le premier connecte)
+      const target = [...this.conns.values()].filter((c) => this.accepts(c, job)).sort((a, b) => a.busy.size - b.busy.size)[0]
       if (!target) continue
       // le pool d'un Worker a pu changer depuis sa connexion : on relit la base
       const fresh = getWorker(this.db, userId, target.workerId)
@@ -195,7 +195,7 @@ export class WorkerHub {
       target.poolId = fresh.pool_id
       if (!this.accepts(target, job)) continue
       markJobRunning(this.db, job.id, target.workerId)
-      target.busyJobId = job.id
+      target.busy.add(job.id)
       this.send(target.ws, { type: 'job', jobId: job.id, kind: job.kind, payload: job.payload })
     }
   }

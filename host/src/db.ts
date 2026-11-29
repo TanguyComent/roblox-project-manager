@@ -317,6 +317,50 @@ export const MIGRATIONS = [
    );
    CREATE INDEX models_user ON models(user_id, created_at DESC);
    CREATE INDEX models_job ON models(job_id, block_n);`,
+  // 21 : un modele montre dans un chat n'entre dans la bibliotheque que valide par l'utilisateur (in_library) ; animations : [{name, duration}] lues dans le GLB.
+  `ALTER TABLE models ADD COLUMN in_library INTEGER NOT NULL DEFAULT 1;
+   ALTER TABLE models ADD COLUMN animations TEXT NOT NULL DEFAULT '[]';`,
+  // 22 : un modele = un maillage (FBX pour Roblox, squelette, script Blender) + des animations (un FBX chacune), chacun importe sur Roblox separement ; model_shows : quel modele
+  // un bloc rpm-model d'une reponse montre (un modele peut etre montre par plusieurs reponses : mise a jour, nouvelle animation).
+  `ALTER TABLE models ADD COLUMN rig TEXT NOT NULL DEFAULT '';
+   ALTER TABLE models ADD COLUMN script TEXT NOT NULL DEFAULT '';
+   ALTER TABLE models ADD COLUMN fbx_size INTEGER NOT NULL DEFAULT 0;
+   ALTER TABLE models ADD COLUMN roblox_status TEXT NOT NULL DEFAULT 'unpublished';
+   ALTER TABLE models ADD COLUMN roblox_asset_id TEXT;
+   ALTER TABLE models ADD COLUMN roblox_op TEXT;
+   ALTER TABLE models ADD COLUMN roblox_error TEXT;
+   ALTER TABLE models ADD COLUMN roblox_owner TEXT;
+   ALTER TABLE models ADD COLUMN roblox_account_id INTEGER;
+   ALTER TABLE models ADD COLUMN published_by TEXT;
+   ALTER TABLE models ADD COLUMN published_at INTEGER;
+   CREATE TABLE model_animations (
+     id TEXT PRIMARY KEY,
+     model_id TEXT NOT NULL REFERENCES models(id) ON DELETE CASCADE,
+     user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+     name TEXT NOT NULL,
+     duration REAL NOT NULL DEFAULT 0,
+     fps INTEGER NOT NULL DEFAULT 24,
+     size INTEGER NOT NULL,
+     sha256 TEXT NOT NULL,
+     created_at INTEGER NOT NULL,
+     roblox_status TEXT NOT NULL DEFAULT 'unpublished',
+     roblox_asset_id TEXT,
+     roblox_op TEXT,
+     roblox_error TEXT,
+     roblox_owner TEXT,
+     roblox_account_id INTEGER,
+     published_by TEXT,
+     published_at INTEGER,
+     UNIQUE (model_id, name)
+   );
+   CREATE INDEX model_animations_user ON model_animations(user_id);
+   CREATE TABLE model_shows (
+     job_id INTEGER NOT NULL,
+     block_n INTEGER NOT NULL,
+     model_id TEXT NOT NULL REFERENCES models(id) ON DELETE CASCADE,
+     PRIMARY KEY (job_id, block_n)
+   );
+   INSERT INTO model_shows (job_id, block_n, model_id) SELECT job_id, block_n, id FROM models WHERE job_id IS NOT NULL AND block_n IS NOT NULL;`,
 ]
 
 export function openDb(file?: string): Db {

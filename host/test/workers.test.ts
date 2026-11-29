@@ -166,23 +166,24 @@ test('deux connexions avec le meme jeton : la plus recente remplace l\'autre', a
   } finally { await t.close() }
 })
 
-test('les taches passent une par une, dans l\'ordre', async () => {
+test('un Worker execute plusieurs taches en parallele, sans limite cote Host', async () => {
   const t = await setup()
   try {
     const w = t.addWorker('PC')
     t.connect(w.token)
     await t.online(w.id)
-    const a = t.c.hub.enqueue(t.userId, 'sleep', { ms: 150 }, { workerId: w.id })
-    const b = t.c.hub.enqueue(t.userId, 'sleep', { ms: 10 }, { workerId: w.id })
-    const c2 = t.c.hub.enqueue(t.userId, 'echo', { n: 3 }, { workerId: w.id })
+    const a = t.c.hub.enqueue(t.userId, 'sleep', { ms: 30_000 }, { workerId: w.id })
+    const b = t.c.hub.enqueue(t.userId, 'sleep', { ms: 30_000 }, { workerId: w.id })
+    const c2 = t.c.hub.enqueue(t.userId, 'echo', {}, { workerId: w.id })
     assert.equal(t.status(a), 'running')
-    assert.equal(t.status(b), 'queued')
+    assert.equal(t.status(b), 'running')
+    // pas de limite au niveau du Worker
     assert.equal(t.c.hub.status(w.id), 'busy')
-    await waitFor(() => t.status(c2) === 'succeeded', 'file videe')
-    const at = (id: number) => getJob(t.c.db, t.userId, id)!
-    assert.ok(at(a).finished_at! <= at(b).started_at!, 'b commence apres a')
-    assert.ok(at(b).finished_at! <= at(c2).started_at!, 'c commence apres b')
-    assert.throws(() => t.c.hub.enqueue(t.userId, 'rm-rf', {}), /inconnu/)
+    await waitFor(() => t.status(c2) === 'succeeded', 'troisieme tache executee')
+    t.c.hub.cancel(t.userId, a)
+    assert.equal(t.status(b), 'running')
+    t.c.hub.cancel(t.userId, b)
+    await waitFor(() => t.c.hub.status(w.id) === 'idle', 'Worker libere')
   } finally { await t.close() }
 })
 
@@ -193,7 +194,7 @@ test('annulation : tache en attente, puis tache en cours', async () => {
     t.connect(w.token)
     await t.online(w.id)
     const running = t.c.hub.enqueue(t.userId, 'sleep', { ms: 30_000 }, { workerId: w.id })
-    const queued = t.c.hub.enqueue(t.userId, 'echo', {}, { workerId: w.id })
+    const queued = t.c.hub.enqueue(t.userId, 'echo', {}, { workerId: w.id, requires: ['absent'] }) // aucun Worker ne l'a : elle reste en attente
     assert.equal(t.status(queued), 'queued')
     assert.equal((await t.c.call('POST', `/jobs/${queued}/cancel`, { csrf: t.csrf })).res.status, 303)
     assert.equal(t.status(queued), 'cancelled')
@@ -415,6 +416,7 @@ test('le Host envoie des taches git, le Worker les execute dans son espace de tr
     await t.online(w.id)
 
     const prepare = t.c.hub.enqueue(t.userId, 'git.prepare', { project: 'jeu', url: seed, branch: 'feature/x' }, { workerId: w.id })
+    await waitFor(() => t.status(prepare) === 'succeeded', 'premiere preparation') // les taches sont paralleles : celles-ci dependent de la premiere
     const status = t.c.hub.enqueue(t.userId, 'git.status', { project: 'jeu', branch: 'feature/x' }, { workerId: w.id })
     const again = t.c.hub.enqueue(t.userId, 'git.prepare', { project: 'jeu', url: seed, branch: 'feature/x' }, { workerId: w.id })
     const bad = t.c.hub.enqueue(t.userId, 'git.prepare', { project: '../evil', url: seed, branch: 'feature/x' }, { workerId: w.id })

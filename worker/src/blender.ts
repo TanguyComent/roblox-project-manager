@@ -8,7 +8,9 @@ export const RUNNER = join(WORKER_DIR, 'blender', 'runner.py')
 export const VIEWS = ['iso', 'face', 'cote'] as const
 
 export interface ModelStats { objects: number; vertices: number; triangles: number; size: number[]; materials: number }
-export interface BuildReport { ok: boolean; error: string | null; stats: ModelStats | null; files: Record<string, string>; blender: string | null; seconds?: number }
+export interface ModelAnimation { name: string; duration: number; channels: number; fps?: number; /** fichier FBX de cette animation (maillage + squelette + une seule action) */ fbx?: string }
+export interface RigInfo { bones: { name: string; parent: string | null }[]; armature: string; mesh: string }
+export interface BuildReport { ok: boolean; error: string | null; stats: ModelStats | null; files: Record<string, string>; blender: string | null; seconds?: number; animations?: ModelAnimation[]; /** squelette construit par le runner (null : modele sans os) */ rig?: RigInfo | null; strips?: string[]; /** part des pixels qui bougent, par animation (planches de rendu) */ motion?: Record<string, number> }
 export interface BuildResult extends BuildReport { dir: string }
 
 /** Chemin de l'executable Blender de cette machine (PATH, puis les installations habituelles), ou null. */
@@ -42,12 +44,12 @@ function killTree(pid: number | undefined) {
  * Execute le script dans Blender (un processus par modele, dossier de travail dedie) et lit son rapport. Ne leve jamais pour une erreur du script : elle est dans `error`.
  * Le script est ecrit tel quel dans le dossier ; c'est runner.py qui l'analyse avant de l'executer.
  */
-export function buildModel(o: { blender: string; script: string; dir: string; signal: AbortSignal; timeoutMs?: number; maxTriangles?: number; runner?: string }): Promise<BuildResult> {
+export function buildModel(o: { blender: string; script: string; dir: string; signal: AbortSignal; timeoutMs?: number; maxTriangles?: number; runner?: string; name?: string }): Promise<BuildResult> {
   mkdirSync(o.dir, { recursive: true })
   const scriptFile = join(o.dir, 'script.py')
   const argsFile = join(o.dir, 'args.json')
   writeFileSync(scriptFile, o.script, 'utf8')
-  writeFileSync(argsFile, JSON.stringify({ script: scriptFile, out: o.dir, maxTriangles: o.maxTriangles ?? 200_000 }))
+  writeFileSync(argsFile, JSON.stringify({ script: scriptFile, out: o.dir, maxTriangles: o.maxTriangles ?? 200_000, name: o.name ?? 'model' }))
   const empty = (error: string): BuildResult => ({ ok: false, error, stats: null, files: {}, blender: null, dir: o.dir })
   return new Promise((resolve) => {
     if (o.signal.aborted) return resolve(empty('Annule.'))

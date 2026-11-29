@@ -58,7 +58,7 @@ export function createApp(db: Db, opts: { githubFor?: GithubFactory; roblox?: Ro
   // --- en-tetes de securite -------------------------------------------------------------------------------------------------
   app.use('*', async (c, next) => {
     await next()
-    if (/^\/(projects\/\d+\/chats\/\d+\/attachments|library|models)\/[0-9a-f]{32}(\/(file|thumb|embed))?$/.test(c.req.path) && c.res.headers.has('Content-Security-Policy')) return // fichier joint : politique propre (sandbox), voir chat-routes.ts
+    if (/^\/(projects\/\d+\/chats\/\d+\/attachments|library|models)\/[0-9a-f]{32}(\/(file|thumb|embed|fbx|animations\/[0-9a-f]{32}\/file))?$/.test(c.req.path) && c.res.headers.has('Content-Security-Policy')) return // fichier joint : politique propre (sandbox), voir chat-routes.ts
     if (c.req.path.startsWith('/preview/')) return // les apercus d'interface portent leur propre politique (voir preview-routes.ts)
     c.header('Content-Security-Policy', "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; frame-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'")
     c.header('X-Content-Type-Options', 'nosniff')
@@ -75,9 +75,10 @@ export function createApp(db: Db, opts: { githubFor?: GithubFactory; roblox?: Ro
   const libraryBody = bodyLimit({ maxSize: config.library.maxFile + 64 * 1024, onError: (c) => c.json({ error: `Image trop grosse (${Math.round(config.library.maxFile / 1048576)} Mo maximum).` }, 413) })
   const zipBody = bodyLimit({ maxSize: config.library.maxZip, onError: (c) => c.json({ error: `Archive trop grosse (${Math.round(config.library.maxZip / 1048576)} Mo maximum).` }, 413) })
   const modelBody = bodyLimit({ maxSize: config.models.maxFile + 64 * 1024, onError: (c) => c.json({ error: `Modele trop gros (${Math.round(config.models.maxFile / 1048576)} Mo maximum).` }, 413) })
-  const workerModelBody = bodyLimit({ maxSize: Math.ceil(config.models.maxFile * 1.4) + 4 * 1048576, onError: (c) => c.json({ error: 'Modele trop gros.' }, 413) }) // GLB + vignette en base64
+  const workerModelBody = bodyLimit({ maxSize: Math.ceil((config.models.maxFile + config.models.maxFbx) * 1.4) + 4 * 1048576, onError: (c) => c.json({ error: 'Modele trop gros.' }, 413) }) // GLB + FBX + vignette en base64
+  const workerAnimBody = bodyLimit({ maxSize: Math.ceil(config.models.maxFbx * 1.4) + 64 * 1024, onError: (c) => c.json({ error: 'Animation trop grosse.' }, 413) }) // un FBX en base64
   const uploadBody = bodyLimit({ maxSize: config.attach.maxFile + 64 * 1024, onError: (c) => c.json({ error: `Fichier trop gros (${Math.round(config.attach.maxFile / 1048576)} Mo maximum).` }, 413) })
-  app.use('*', (c, next) => (/^\/projects\/\d+\/chats\/\d+\/messages$/.test(c.req.path) ? chatBody(c, next) : /^\/projects\/\d+\/chats\/\d+\/attachments$/.test(c.req.path) ? uploadBody(c, next) : c.req.path === '/models/upload' ? modelBody(c, next) : c.req.path === '/api/worker/models' ? workerModelBody(c, next) : c.req.path === '/library/upload-zip' ? zipBody(c, next) : c.req.path === '/library/upload' ? libraryBody(c, next) : c.req.path === '/api/worker/previews' ? previewBody(c, next) : smallBody(c, next)))
+  app.use('*', (c, next) => (/^\/projects\/\d+\/chats\/\d+\/messages$/.test(c.req.path) ? chatBody(c, next) : /^\/projects\/\d+\/chats\/\d+\/attachments$/.test(c.req.path) ? uploadBody(c, next) : c.req.path === '/models/upload' ? modelBody(c, next) : c.req.path === '/api/worker/models' ? workerModelBody(c, next) : c.req.path === '/api/worker/models/animations' ? workerAnimBody(c, next) : c.req.path === '/library/upload-zip' ? zipBody(c, next) : c.req.path === '/library/upload' ? libraryBody(c, next) : c.req.path === '/api/worker/previews' ? previewBody(c, next) : smallBody(c, next)))
 
   // --- controle d'origine : toute requete qui modifie l'etat doit venir de ce site ----------------------------------------------
   app.use('*', async (c, next) => {
@@ -146,6 +147,7 @@ export function createApp(db: Db, opts: { githubFor?: GithubFactory; roblox?: Ro
   app.get('/static/chat.js', asset('chat.js', 'text/javascript'))
   app.get('/static/library.js', asset('library.js', 'text/javascript'))
   app.get('/static/models.js', asset('models.js', 'text/javascript'))
+  app.get('/static/model-modal.js', asset('model-modal.js', 'text/javascript'))
   app.get('/static/model-viewer.js', asset('model-viewer.js', 'text/javascript'))
   app.get('/healthz', (c) => c.json({ ok: true }))
 
@@ -175,7 +177,7 @@ export function createApp(db: Db, opts: { githubFor?: GithubFactory; roblox?: Ro
   const hub = opts.hub ?? new WorkerHub(db)
   workerRoutes(app, { db, hub, html, form, csrfOk, requireFull: shared.requireFull })
   chatRoutes(app, { db, hub, html, form, csrfOk, requireFull: shared.requireFull })
-  modelsRoutes(app, { db, html, form, csrfOk, requireFull: shared.requireFull })
+  modelsRoutes(app, { db, roblox, html, form, csrfOk, requireFull: shared.requireFull })
   libraryRoutes(app, { db, hub, roblox, html, form, csrfOk, requireFull: shared.requireFull })
   previewRoutes(app, { db })
   attachmentRoutes(app, { db, roblox })

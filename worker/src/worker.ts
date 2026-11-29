@@ -2,7 +2,7 @@
 import { defaultHandlers, JobCancelled, type JobHandler } from './jobs.ts'
 import { downloadAttachment } from './attachments.ts'
 import { downloadLibraryImage, publishLibrary, searchLibrary } from './library.ts'
-import { uploadModel, uploadPreview } from './upload.ts'
+import { hostModelSink, hostModelsApi, uploadPreview } from './upload.ts'
 import { CLOSE, PROTOCOL_VERSION, WORKER_WS_PATH, type Capability, type HostMessage, type WorkerMessage } from './protocol.ts'
 
 export type WorkerState = 'connecting' | 'connected' | 'waiting' | 'stopped' | 'rejected'
@@ -50,7 +50,7 @@ export function startWorker(opts: WorkerOptions): RunningWorker {
   let retry = 0
   let retryTimer: NodeJS.Timeout | undefined
   let heartbeat: NodeJS.Timeout | undefined
-  let current: { jobId: number; abort: AbortController } | null = null
+  const running = new Map<number, AbortController>()
   let finish: () => void = () => {}
   const done = new Promise<void>((resolve) => { finish = resolve })
 
@@ -59,7 +59,7 @@ export function startWorker(opts: WorkerOptions): RunningWorker {
 
   async function runJob(jobId: number, kind: string, payload: unknown) {
     const abort = new AbortController()
-    current = { jobId, abort }
+    running.set(jobId, abort)
     const handler = handlers[kind]
     try {
       if (!handler) throw new Error(`Type de tache non pris en charge par ce Worker : ${kind}`)
@@ -71,7 +71,8 @@ export function startWorker(opts: WorkerOptions): RunningWorker {
         downloadAttachment: (id) => downloadAttachment(opts.hostUrl, opts.token, id),
         downloadLibraryImage: (id) => downloadLibraryImage(opts.hostUrl, opts.token, id),
         searchLibrary: (q) => searchLibrary(opts.hostUrl, opts.token, q),
-        uploadModel: (m) => uploadModel(opts.hostUrl, opts.token, jobId, m),
+        modelSink: hostModelSink(opts.hostUrl, opts.token, jobId),
+        modelsApi: hostModelsApi(opts.hostUrl, opts.token),
         publishLibrary: (ids) => publishLibrary(opts.hostUrl, opts.token, ids),
       })
       send({ type: 'result', jobId, ok: true, output })
@@ -86,7 +87,7 @@ export function startWorker(opts: WorkerOptions): RunningWorker {
         log(`tache ${jobId} : echec (${message})`)
       }
     } finally {
-      if (current?.jobId === jobId) current = null
+      running.delete(jobId)
     }
   }
 
@@ -107,12 +108,12 @@ export function startWorker(opts: WorkerOptions): RunningWorker {
         retry = 0
         setState('connected', msg.name)
         log(`connecte au Host en tant que « ${msg.name} »`)
-        heartbeat = setInterval(() => send({ type: 'heartbeat', busyJobId: current?.jobId ?? null }), msg.heartbeatMs)
+        heartbeat = setInterval(() => send({ type: 'heartbeat', busyJobId: running.keys().next().value ?? null }), msg.heartbeatMs)
         heartbeat.unref?.()
       } else if (msg.type === 'job') {
         void runJob(msg.jobId, msg.kind, msg.payload)
       } else if (msg.type === 'cancel') {
-        if (current?.jobId === msg.jobId) current.abort.abort()
+        running.get(msg.jobId)?.abort()
       } else if (msg.type === 'error') {
         log(`Host : ${msg.message}`)
       }
@@ -121,7 +122,7 @@ export function startWorker(opts: WorkerOptions): RunningWorker {
     socket.addEventListener('close', (ev) => {
       if (heartbeat) clearInterval(heartbeat)
       heartbeat = undefined
-      current?.abort.abort() // le Host a deja considere la tache comme perdue : inutile de la poursuivre
+      for (const a of running.values()) a.abort() // le Host a deja considere la tache comme perdue : inutile de la poursuivre
       if (stopped) { setState('stopped'); finish(); return }
       if (ev.code === CLOSE.badToken || ev.code === CLOSE.revoked || ev.code === CLOSE.replaced || ev.code === CLOSE.badHello) {
         const why = ev.code === CLOSE.replaced ? 'un autre Worker utilise le meme jeton' : ev.code === CLOSE.revoked ? 'jeton revoque ou Worker supprime' : ev.code === CLOSE.badToken ? 'jeton invalide' : 'message refuse par le Host'
@@ -150,7 +151,7 @@ export function startWorker(opts: WorkerOptions): RunningWorker {
       if (stopped && state !== 'connected') { return }
       stopped = true
       if (retryTimer) clearTimeout(retryTimer)
-      current?.abort.abort()
+      for (const a of running.values()) a.abort()
       if (ws && ws.readyState <= WebSocket.OPEN) { ws.close(1000, 'arret du Worker'); await done } else { setState('stopped'); finish() }
     },
   }
