@@ -149,6 +149,7 @@ ul.hints { margin: 8px 0 0; padding-left: 18px; color: var(--muted); font-size: 
   background: var(--surface2); border: 1px solid var(--line); border-radius: var(--radius-sm); transition: border-color .15s, background .15s; }
 a.row:hover { border-color: var(--line2); background: var(--surface3); }
 .exp { flex-wrap: wrap; }
+.exp-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .exp details.change { flex-basis: 100%; margin-top: 2px; }
 .row-main { display: grid; gap: 2px; min-width: 0; }
 .row-main .muted { font-size: 13px; overflow-wrap: anywhere; }

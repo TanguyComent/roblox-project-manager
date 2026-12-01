@@ -171,7 +171,10 @@ function experienceSection(kind: ExperienceKind, items: Experience[], v: Viewer,
   const rows = items.map((e) => `
     <li class="exp">
       <div class="row-main"><strong>${esc(e.label)}</strong><span class="muted">${placeLink(e)} · univers ${e.universe_id}</span></div>
-      <form method="post" action="/projects/${projectId}/experiences/${e.id}/delete" class="inline">${csrfField(v.csrf)}<button class="ghost danger" type="submit">Retirer</button></form>
+      <div class="exp-actions">
+        <form method="post" action="/projects/${projectId}/experiences/${e.id}/publish" class="inline" data-publish-confirm="${esc(`Publier la derniere version sauvegardee de « ${e.label} » (place ${e.place_id}) ? Elle remplacera la version publiee.`)}">${csrfField(v.csrf)}<button type="submit" title="Recupere la derniere version sauvegardee de la place et la publie">Publish last saved</button></form>
+        <form method="post" action="/projects/${projectId}/experiences/${e.id}/delete" class="inline">${csrfField(v.csrf)}<button class="ghost danger" type="submit">Retirer</button></form>
+      </div>
       <details class="change"><summary>Changer la place</summary>
         <form method="post" action="/projects/${projectId}/experiences/${e.id}/place" autocomplete="off">${csrfField(v.csrf)}
           ${placePicker({ known: 'known', universeId: 'universeId', placeId: 'placeId' }, places, {}, '— Choisir une place —')}

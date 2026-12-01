@@ -1,6 +1,10 @@
 // Client Open Cloud de Roblox construit autour d'UNE cle d'API (celle d'un compte Roblox connecte au site).
 // Documentation : https://create.roblox.com/docs/cloud/auth/api-keys  et  https://create.roblox.com/docs/cloud/reference
+import { gunzipSync, zstdDecompressSync } from 'node:zlib'
+
 const BASE = 'https://apis.roblox.com'
+/** Taille maximale d'un fichier de place accepte au telechargement (Roblox plafonne les places bien en dessous). */
+const MAX_PLACE_BYTES = 200 * 1024 * 1024
 
 export interface KeyScope { name: string; operations: string[]; userIds: string[]; groupIds: string[]; universeIds: string[] }
 export interface KeyInfo {
@@ -30,6 +34,8 @@ export class RobloxError extends Error {
 export interface AssetOperation { done: boolean; assetId: string | null; moderation: 'approved' | 'rejected' | 'reviewing' | 'unknown'; error: string | null }
 /** Un fichier envoye comme asset : image (PNG, JPEG), modele (FBX, GLB) ou animation (FBX). */
 export interface AssetUpload { type: 'Image' | 'Model' | 'Animation'; name: string; description: string; creator: { userId: string } | { groupId: string }; data: Buffer; contentType: string; fileName: string }
+/** Etat d'une operation de publication de place : `version` est le numero de la nouvelle version, `published` dit si Roblox l'a bien publiee (et pas seulement enregistree). */
+export interface PlaceOperation { done: boolean; version: string | null; published: boolean; error: string | null }
 export interface ImageUpload { name: string; description: string; creator: { userId: string } | { groupId: string }; data: Buffer; contentType: 'image/png' | 'image/jpeg' }
 
 export interface RobloxClient {
@@ -38,6 +44,14 @@ export interface RobloxClient {
   /** Envoie un fichier comme asset du type donne (API Assets : permission asset:write). Renvoie l'identifiant de l'operation a interroger. */
   createAsset(apiKey: string, up: AssetUpload): Promise<{ operationId: string }>
   getAssetOperation(apiKey: string, operationId: string): Promise<AssetOperation>
+  /**
+   * Fichier de la DERNIERE VERSION SAUVEGARDEE d'une place (publiee ou non ; ce qui n'est pas sauvegarde dans Studio n'y est pas), decompresse : .rbxl binaire ou .rbxlx.
+   * API Asset Delivery : permission legacy-asset:manage. Leve RobloxError en cas d'echec.
+   */
+  downloadPlace(apiKey: string, placeId: string): Promise<Buffer>
+  /** Envoie un fichier de place et le PUBLIE (API Assets, permission universe:publish). Renvoie l'operation a interroger avec getPlaceOperation. */
+  publishPlace(apiKey: string, placeId: string, data: Buffer): Promise<{ operationId: string }>
+  getPlaceOperation(apiKey: string, operationId: string): Promise<PlaceOperation>
   /** Informations sur une cle (valide ? expiree ? a qui ? quelles permissions ?). Leve RobloxError si Roblox ne la reconnait pas. */
   introspectKey(apiKey: string): Promise<KeyInfo>
   /** Nom d'utilisateur d'un compte Roblox (API publique) ; null si indisponible. */
@@ -123,6 +137,51 @@ export function createRobloxClient(opts: Options = {}): RobloxClient {
       const moderation = state.includes('reject') ? 'rejected' : state.includes('approv') ? 'approved' : state.includes('review') ? 'reviewing' : 'unknown'
       const assetId = j.response?.assetId !== undefined && /^\d{1,20}$/.test(String(j.response.assetId)) ? String(j.response.assetId) : null
       return { done: j.done === true, assetId, moderation, error: j.error?.message ? String(j.error.message).slice(0, 300) : null }
+    },
+
+    // Asset Delivery renvoie un lien signe et temporaire vers le CDN ; le fichier y est en general compresse (zstd), parfois en gzip.
+    async downloadPlace(apiKey, placeId) {
+      if (!/^\d{1,20}$/.test(placeId)) throw new RobloxError('Place invalide.', 400)
+      const res = await get(`${BASE}/asset-delivery-api/v1/assetId/${placeId}`, apiKey)
+      if (!res.ok) throw await failure(res, 'legacy-asset:manage')
+      const j = (await res.json()) as { location?: string; assetTypeId?: number }
+      if (j.assetTypeId !== undefined && j.assetTypeId !== 9) throw new RobloxError(`L'asset ${placeId} n'est pas une place.`, 400)
+      let cdn: URL | null = null
+      try { cdn = new URL(j.location ?? '') } catch { /* lien absent ou invalide */ }
+      if (!cdn || cdn.protocol !== 'https:' || !/(^|\.)(rbxcdn|roblox)\.com$/.test(cdn.hostname)) throw new RobloxError("Roblox n'a pas renvoye de lien de telechargement pour cette place.", 502)
+      const file = await doFetch(cdn.href, { signal: AbortSignal.timeout(120_000) })
+      if (!file.ok) throw new RobloxError(`Telechargement de la place impossible (CDN Roblox : HTTP ${file.status}).`, 502)
+      if (Number(file.headers.get('content-length') ?? 0) > MAX_PLACE_BYTES) throw new RobloxError('Fichier de place trop gros.', 502)
+      let data = Buffer.from(await file.arrayBuffer())
+      // on se fie aux premiers octets plutot qu'a l'en-tete : selon la version de Node, fetch decompresse deja ou non
+      if (data.subarray(0, 4).equals(Buffer.from([0x28, 0xb5, 0x2f, 0xfd]))) data = zstdDecompressSync(data, { maxOutputLength: MAX_PLACE_BYTES })
+      else if (data[0] === 0x1f && data[1] === 0x8b) data = gunzipSync(data, { maxOutputLength: MAX_PLACE_BYTES })
+      if (!data.subarray(0, 7).equals(Buffer.from('<roblox'))) throw new RobloxError("Le fichier recu de Roblox n'est pas un fichier de place.", 502)
+      return data
+    },
+
+    // « Update Asset » de l'API Assets : `published: true` publie ; sans lui, Roblox enregistrerait seulement une nouvelle version.
+    async publishPlace(apiKey, placeId, data) {
+      if (!/^\d{1,20}$/.test(placeId)) throw new RobloxError('Place invalide.', 400)
+      const xml = data.subarray(0, 8).toString('latin1') !== '<roblox!'
+      const form = new FormData()
+      form.append('request', `{"assetId":${placeId},"assetType":"Place","published":true}`) // ecrit a la main : un identifiant de place peut depasser la precision d'un nombre JS
+      form.append('fileContent', new Blob([new Uint8Array(data)], { type: xml ? 'application/xml' : 'application/octet-stream' }), xml ? 'place.rbxlx' : 'place.rbxl')
+      const res = await doFetch(`${BASE}/assets/v1/assets/${placeId}`, { method: 'PATCH', headers: { 'x-api-key': apiKey, accept: 'application/json' }, body: form, signal: AbortSignal.timeout(300_000) })
+      if (!res.ok) throw await failure(res, 'universe:publish')
+      const j = (await res.json()) as { path?: string; operationId?: string }
+      const id = /operations\/([\w-]+)/.exec(j.path ?? '')?.[1] ?? (typeof j.operationId === 'string' ? j.operationId : '')
+      if (!id) throw new RobloxError("Roblox n'a pas renvoye d'operation pour cette publication.", 502)
+      return { operationId: id }
+    },
+
+    async getPlaceOperation(apiKey, operationId) {
+      if (!/^[\w-]{1,100}$/.test(operationId)) throw new RobloxError('Operation invalide.', 400)
+      const res = await doFetch(`${BASE}/assets/v1/operations/${operationId}`, { headers: { 'x-api-key': apiKey, accept: 'application/json' }, signal: AbortSignal.timeout(15_000) })
+      if (!res.ok) throw await failure(res)
+      const j = (await res.json()) as { done?: boolean; error?: { message?: string }; response?: { revisionId?: string | number; isPublished?: boolean } }
+      const version = j.response?.revisionId !== undefined && /^\d{1,12}$/.test(String(j.response.revisionId)) ? String(j.response.revisionId) : null
+      return { done: j.done === true, version, published: j.response?.isPublished === true, error: j.error?.message ? String(j.error.message).slice(0, 300) : null }
     },
 
     async getUsername(userId) {
@@ -238,12 +297,16 @@ export function createRobloxClient(opts: Options = {}): RobloxClient {
   }
 }
 
-async function failure(res: Response): Promise<RobloxError> {
+/** `scope` : permission que demande l'appel ; donnee, le message d'un refus (401/403) la nomme, et un 400/404 n'est plus pris pour une cle inconnue. */
+async function failure(res: Response, scope?: string): Promise<RobloxError> {
   let detail = ''
   try {
     const j = (await res.json()) as { error?: string; error_description?: string; message?: string }
     detail = j.message ?? j.error_description ?? j.error ?? ''
   } catch { /* corps non JSON */ }
-  const hint = res.status === 400 || res.status === 404 ? 'cle non reconnue par Roblox' : res.status === 401 ? 'cle refusee par Roblox' : res.status === 403 ? 'acces refuse par Roblox' : res.status === 429 ? 'trop de requetes vers Roblox' : 'erreur Roblox'
+  const hint = scope
+    ? res.status === 401 || res.status === 403 ? `acces refuse par Roblox : la cle du compte doit avoir la permission « ${scope} » sur cette experience`
+      : res.status === 404 ? 'place introuvable pour Roblox' : res.status === 429 ? 'trop de requetes vers Roblox' : `erreur Roblox (HTTP ${res.status})`
+    : res.status === 400 || res.status === 404 ? 'cle non reconnue par Roblox' : res.status === 401 ? 'cle refusee par Roblox' : res.status === 403 ? 'acces refuse par Roblox' : res.status === 429 ? 'trop de requetes vers Roblox' : 'erreur Roblox'
   return new RobloxError(`${hint}${detail ? ` (${detail})` : ''}`, res.status)
 }

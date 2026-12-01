@@ -9,7 +9,8 @@ import {
   slugify, updateExperiencePlace, updateProject, type ExperienceKind, type Project,
 } from './projects.ts'
 import { resolvePlace } from './place-choice.ts'
-import { checkGroupAccess, getAccount, listAccounts, listAuthorizedGroups, listKnownPlaces, manageableGroups, ownerKey, type RobloxAccount } from './roblox-accounts.ts'
+import { publishLastSaved } from './place-publish.ts'
+import { checkGroupAccess, getAccount, listAccounts, listAuthorizedGroups, listKnownPlaces, manageableGroups, ownerKey, usableKey, type RobloxAccount } from './roblox-accounts.ts'
 import type { RobloxClient } from './roblox.ts'
 import { messagePage } from './views.ts'
 
@@ -30,7 +31,11 @@ const GROUP_UNVERIFIED = "Projet cree. L'acces du compte au groupe n'a pas pu et
 
 const NOTICES: Record<string, string> = {
   created: 'Projet cree.', updated: 'Projet mis a jour.', added: 'Experience ajoutee.', placechanged: 'Place mise a jour.', removed: 'Experience retiree.', deleted: 'Projet supprime.',
+  publishing: "Publication envoyee a Roblox, encore en cours de traitement : verifie l'historique des versions de la place dans quelques instants.",
 }
+/** Message apres « Publish last saved » : ?n=published&p=<place>&v=<version> (valeurs verifiees : chiffres seulement). */
+const publishedNotice = (place: string | undefined, version: string | undefined) =>
+  `Derniere version sauvegardee publiee${/^\d{1,20}$/.test(place ?? '') ? ` sur la place ${place}` : ''}${/^\d{1,12}$/.test(version ?? '') ? ` (version ${version})` : ''}.`
 
 export function projectRoutes(app: Hono<Env>, ctx: Ctx) {
   const { db, githubFor, roblox, html, form, csrfOk, requireFull } = ctx
@@ -180,7 +185,7 @@ export function projectRoutes(app: Hono<Env>, ctx: Ctx) {
   const detail = async (c: Context, a: Auth, project: Project, extra: { error?: string; experienceError?: string; notice?: string } = {}, status: Status = 200) =>
     html(c, projectPage({
       ...viewer(a), project, experiences: listExperiences(db, project.id), accounts: await robloxChoices(a.user.id), places: await placeChoices(a.user.id, project.roblox_account_id ?? -1, project.roblox_group_id ? `group:${project.roblox_group_id}` : 'user'),
-      notice: extra.notice ?? NOTICES[c.req.query('n') ?? ''], error: extra.error ?? takeWarning(project.id), experienceError: extra.experienceError,
+      notice: extra.notice ?? (c.req.query('n') === 'published' ? publishedNotice(c.req.query('p'), c.req.query('v')) : NOTICES[c.req.query('n') ?? '']), error: extra.error ?? takeWarning(project.id), experienceError: extra.experienceError,
     }), status)
 
   app.get('/projects/:id{[0-9]+}', async (c) => {
@@ -254,6 +259,29 @@ export function projectRoutes(app: Hono<Env>, ctx: Ctx) {
     const u = updateExperiencePlace(db, project!.id, eid, r.place.universeId, r.place.placeId)
     if (!u.ok) return detail(c, a, project!, { experienceError: u.error }, 400)
     return c.redirect(`/projects/${project!.id}?n=placechanged`, 303)
+  })
+
+  // « Publish last saved » : la derniere version sauvegardee de la place devient la version publiee (voir place-publish.ts).
+  const publishing = new Set<number>() // experiences en cours de publication : un double clic ne lance pas deux envois
+  app.post('/projects/:id{[0-9]+}/experiences/:eid{[0-9]+}/publish', async (c) => {
+    const g = await guard(c, { post: true, project: true })
+    if ('res' in g) return g.res
+    const { a, project } = g
+    const e = getExperience(db, project!.id, Number(c.req.param('eid')))
+    if (!e) return detail(c, a, project!, { experienceError: 'Experience introuvable.' }, 404)
+    const fail = (msg: string, status: Status = 502) => detail(c, a, project!, { experienceError: `Publication de « ${e.label} » impossible : ${msg}` }, status)
+    const account = accountOf(a, project!)
+    if (!account) return fail('ce projet n\'a pas de compte Roblox rattache.', 400)
+    let key: string
+    try { key = usableKey(db, account) } catch (err) { return fail(err instanceof Error ? err.message : 'cle invalide.', 400) }
+    if (publishing.has(e.id)) return fail('une publication de cette place est deja en cours.', 400)
+    publishing.add(e.id)
+    try {
+      const r = await publishLastSaved(roblox, key, String(e.place_id))
+      if (r.status === 'failed') return fail(r.error)
+      if (r.status === 'publishing') return c.redirect(`/projects/${project!.id}?n=publishing`, 303)
+      return c.redirect(`/projects/${project!.id}?n=published&p=${e.place_id}${r.version ? `&v=${r.version}` : ''}`, 303)
+    } finally { publishing.delete(e.id) }
   })
 
   app.post('/projects/:id{[0-9]+}/experiences/:eid{[0-9]+}/delete', async (c) => {

@@ -43,3 +43,12 @@
     refresh()
   }
 })()
+
+// « Publish last saved » : confirmation, puis le bouton reste grise pendant l'envoi (telechargement + publication prennent quelques secondes).
+document.addEventListener('submit', (e) => {
+  const form = e.target
+  if (!(form instanceof HTMLFormElement) || !form.dataset.publishConfirm) return
+  if (!window.confirm(form.dataset.publishConfirm)) { e.preventDefault(); return }
+  const button = form.querySelector('button[type="submit"]')
+  if (button) setTimeout(() => { button.disabled = true; button.textContent = 'Publication…' })
+})

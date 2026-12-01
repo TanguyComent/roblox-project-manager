@@ -1,0 +1,11 @@
+{
+  "version": "0.0.1",
+  "configurations": [
+    {
+      "name": "host",
+      "runtimeExecutable": "npm",
+      "runtimeArgs": ["--prefix", "host", "start"],
+      "port": 3000
+    }
+  ]
+}
