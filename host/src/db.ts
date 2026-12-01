@@ -415,6 +415,15 @@ export const MIGRATIONS = [
    );
    CREATE INDEX generated_images_job ON generated_images(job_id);
    CREATE INDEX generated_images_chat ON generated_images(chat_id, created_at);`,
+  // 27 : dossiers de chats (un niveau) pour trier la liste ; supprimer un dossier remet ses chats a la racine.
+  `CREATE TABLE chat_folders (
+     id INTEGER PRIMARY KEY,
+     project_id INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+     name TEXT NOT NULL,
+     created_at INTEGER NOT NULL
+   );
+   CREATE INDEX chat_folders_project ON chat_folders(project_id);
+   ALTER TABLE chats ADD COLUMN folder_id INTEGER REFERENCES chat_folders(id) ON DELETE SET NULL;`,
 ]
 
 export function openDb(file?: string): Db {

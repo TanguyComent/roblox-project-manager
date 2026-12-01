@@ -6,7 +6,7 @@ import { serve } from '@hono/node-server'
 import { createUser } from '../src/auth.ts'
 import { saveConnection, updateUiTemplate } from '../src/github-connection.ts'
 import { config } from '../src/config.ts'
-import { createChat, deleteChat, getChat, listChats, listMessages, renameChat } from '../src/chats.ts'
+import { createChat, createFolder, deleteChat, getChat, listChats, listFolders, listMessages, renameChat } from '../src/chats.ts'
 import { createProject } from '../src/projects.ts'
 import { createWorker, deleteWorker, getJob } from '../src/workers.ts'
 import { startWorker, type RunningWorker } from '../../worker/src/worker.ts'
@@ -399,11 +399,12 @@ test('endpoint live : fragments HTML, compteur de non lus, jamais mis en cache',
     const idle = await t.c.call('GET', live, undefined, { accept: 'application/json' })
     assert.equal(idle.res.status, 200)
     assert.match(idle.res.headers.get('cache-control') ?? '', /no-store/)
-    const j0 = JSON.parse(idle.text) as { list: string; thread: string; pending: boolean; unread: number; title: string }
+    const j0 = JSON.parse(idle.text) as { thread: string; pending: boolean; unread: number; title: string }
     assert.equal(j0.pending, false)
     assert.equal(j0.title, 'Direct')
     assert.match(j0.thread, /Que veux-tu faire/)
-    assert.match(j0.list, /Direct/)
+    const side0 = JSON.parse((await t.c.call('GET', `${t.base}/sidebar`, undefined, { accept: 'application/json' })).text) as { list: string; unread: number }
+    assert.match(side0.list, /Direct/)
 
     await t.send(chat.id, 'Bonjour')
     await waitFor(() => listMessages(t.c.db, chat.id)[1].job_status === 'succeeded', 'reponse')
@@ -417,7 +418,9 @@ test('endpoint live : fragments HTML, compteur de non lus, jamais mis en cache',
     await waitFor(() => listMessages(t.c.db, chat.id)[3].job_status === 'succeeded', '2e reponse')
     const fromOther = JSON.parse((await t.c.call('GET', `${t.base}/${other.id}/live`)).text) as typeof j0
     assert.equal(fromOther.unread, 1, "la reponse du premier chat est signalee depuis l'autre")
-    assert.match(fromOther.list, /dot unread/)
+    const sideOther = JSON.parse((await t.c.call('GET', `${t.base}/sidebar`)).text) as { list: string; unread: number }
+    assert.equal(sideOther.unread, 1)
+    assert.match(sideOther.list, /dot unread/)
 
     // pas de fuite : le live d'un chat qui n'est pas a moi
     const intruder = await createUser(t.c.db, 'autre@example.com', 'correct horse battery')
@@ -663,18 +666,104 @@ test('consommation : cout cumule du chat dans l en-tete (et en direct), plafond 
     const w = t.addWorker('PC')
     await t.online(w.id)
     const chat = createChat(t.c.db, t.project.id, 'Cout')
-    assert.match(await t.page(chat.id), /id="chat-cost"[^>]* hidden>/, 'pas de cout avant la premiere reponse')
+    assert.match(await t.page(chat.id), /class="chip chat-cost"[^>]* hidden>/, 'pas de cout avant la premiere reponse')
     await t.send(chat.id, 'Un')
     await t.settle(chat.id)
     await t.send(chat.id, 'Deux')
     await t.settle(chat.id)
     const html = await t.page(chat.id)
-    assert.match(html, /id="chat-cost"[^>]*>≈ 0\.025 \$ · 2 reponses<\/span>/, '2 x 0,0123 $')
+    assert.match(html, /class="chip chat-cost"[^>]*>≈ 0\.025 \$ · 2 reponses<\/span>/, '2 x 0,0123 $')
     const live = JSON.parse((await t.c.call('GET', `${t.base}/${chat.id}/live`, undefined, { accept: 'application/json' })).text) as { cost: string }
     assert.equal(live.cost, '≈ 0.025 $ · 2 reponses')
     assert.doesNotMatch(html, /limite de tours atteinte/)
     await t.send(chat.id, 'Un gros travail LIMITE')
     await t.settle(chat.id)
     assert.match(await t.page(chat.id), /limite de tours atteinte/)
+  } finally { await t.close() }
+})
+
+test('dossiers : creer, ranger un chat, renommer, supprimer (les chats retournent a la racine), refus des doublons et des chats d un autre projet', async () => {
+  const t = await setup()
+  try {
+    const projectId = t.project.id
+    const a = createChat(t.c.db, projectId, 'Alpha')
+    const b = createChat(t.c.db, projectId, 'Beta')
+    const csrf = csrfOf(await t.page(a.id))
+    const post = (path: string, body: Record<string, string>) => t.c.call('POST', path, { csrf, ...body }, { accept: 'application/json' })
+    const base = `/projects/${projectId}`
+
+    const made = await post(`${base}/folders`, { name: 'Interface' })
+    assert.equal(made.res.status, 200)
+    const folderId = (JSON.parse(made.text) as { id: number }).id
+    assert.equal(listFolders(t.c.db, projectId).length, 1)
+    assert.equal((await post(`${base}/folders`, { name: 'interface' })).res.status, 400, 'meme nom (casse comprise) : refuse')
+    assert.equal((await post(`${base}/folders`, { name: '  ' })).res.status, 400)
+    assert.equal((await post(`${base}/folders`, { name: 'x'.repeat(41) })).res.status, 400)
+
+    // ranger : seul le chat vise change, et son rang dans la liste aussi (updated_at intact)
+    const before = getChat(t.c.db, projectId, a.id)!.updated_at
+    assert.equal((await post(`${base}/chats/${a.id}/move`, { folder: String(folderId) })).res.status, 200)
+    assert.equal(getChat(t.c.db, projectId, a.id)!.folder_id, folderId)
+    assert.equal(getChat(t.c.db, projectId, b.id)!.folder_id, null)
+    assert.equal(getChat(t.c.db, projectId, a.id)!.updated_at, before)
+    assert.equal((await post(`${base}/chats/${a.id}/move`, { folder: '99999' })).res.status, 400, 'dossier inconnu')
+    assert.equal((await post(`${base}/chats/${a.id}/move`, { folder: 'abc' })).res.status, 400)
+
+    // la liste montre le dossier et son chat, puis les chats sans dossier a part
+    const side = JSON.parse((await t.c.call('GET', `${base}/chats/sidebar`)).text) as { list: string }
+    assert.match(side.list, new RegExp(String.raw`data-folder="${folderId}"[\s\S]*Alpha[\s\S]*Sans dossier[\s\S]*Beta`))
+
+    // un dossier d'un autre projet ne peut pas recevoir mon chat, ni etre supprime d'ici
+    const otherProject = createProject(t.c.db, t.userId, { name: 'Autre', groupId: null, groupName: null, githubRepo: null, robloxAccountId: null })
+    const foreign = createFolder(t.c.db, otherProject.id, 'Ailleurs')
+    assert.ok(typeof foreign !== 'string')
+    const foreignId = (foreign as { id: number }).id
+    assert.equal((await post(`${base}/chats/${b.id}/move`, { folder: String(foreignId) })).res.status, 400)
+    assert.equal(getChat(t.c.db, projectId, b.id)!.folder_id, null)
+    assert.equal((await post(`${base}/folders/${foreignId}/delete`, {})).res.status, 404)
+    assert.equal(listFolders(t.c.db, otherProject.id).length, 1)
+
+    // creer un chat directement dans un dossier
+    const inside = await post(`${base}/chats`, { folder: String(folderId) })
+    assert.equal(getChat(t.c.db, projectId, (JSON.parse(inside.text) as { id: number }).id)!.folder_id, folderId)
+
+    assert.equal((await post(`${base}/folders/${folderId}/rename`, { name: 'UI' })).res.status, 200)
+    assert.equal(listFolders(t.c.db, projectId)[0].name, 'UI')
+
+    // supprimer le dossier : ses chats ne sont PAS supprimes
+    assert.equal((await post(`${base}/folders/${folderId}/delete`, {})).res.status, 200)
+    assert.equal(listFolders(t.c.db, projectId).length, 0)
+    assert.equal(getChat(t.c.db, projectId, a.id)!.folder_id, null)
+
+    // volet seul : fragment HTML pour la page a volets, et pas de fuite vers un autre compte
+    const pane = JSON.parse((await t.c.call('GET', `${base}/chats/${a.id}/pane`)).text) as { html: string }
+    assert.match(pane.html, /^<section class="chat-pane" data-chat="\d+"/)
+    assert.match(pane.html, /data-live="[^"]*\/live"/)
+    const intruder = await createUser(t.c.db, 'autre2@example.com', 'correct horse battery')
+    const theirs = createChat(t.c.db, createProject(t.c.db, intruder.id, { name: 'X', groupId: null, groupName: null, githubRepo: 'x/y', robloxAccountId: null }).id, 'Prive')
+    assert.equal((await t.c.call('GET', `${base}/chats/${theirs.id}/pane`)).res.status, 404)
+  } finally { await t.close() }
+})
+
+test('changer de chat : les plus recemment crees d abord, 20 au plus, filtre par mot-cle (titre ou messages), limite au projet', async () => {
+  const t = await setup()
+  try {
+    const projectId = t.project.id
+    const made = Array.from({ length: 25 }, (_, i) => createChat(t.c.db, projectId, `Chat ${i}`))
+    const special = createChat(t.c.db, projectId, 'Boutique 100%')
+    const other = createProject(t.c.db, t.userId, { name: 'Autre', groupId: null, groupName: null, githubRepo: null, robloxAccountId: null })
+    createChat(t.c.db, other.id, 'Chat etranger')
+    t.c.db.prepare('UPDATE chats SET created_at = id WHERE project_id = ?').run(projectId) // ordre de creation sans egalite
+    const get = async (q: string) => JSON.parse((await t.c.call('GET', `/projects/${projectId}/chats/search?q=${encodeURIComponent(q)}`)).text) as { chats: { id: number; title: string }[]; limit: number }
+
+    const all = await get('')
+    assert.equal(all.chats.length, 20)
+    assert.equal(all.chats[0].id, special.id, 'le plus recent en premier')
+    assert.ok(all.chats.every((c) => c.title !== 'Chat etranger'))
+    assert.deepEqual((await get('chat 3')).chats.map((c) => c.title).sort(), ['Chat 13', 'Chat 23', 'Chat 3'])
+    assert.deepEqual((await get('100%')).chats.map((c) => c.id), [special.id], '% est cherche tel quel')
+    assert.equal((await get('inexistant')).chats.length, 0)
+    t.c.db.prepare("INSERT INTO chat_messages (chat_id, role, content, status, created_at) VALUES (?, 'user', 'parle moi du dragon', 'done', 1)").run(made[7].id)
+    assert.deepEqual((await get('DRAGON')).chats.map((c) => c.id), [made[7].id], 'le texte des messages compte aussi')
   } finally { await t.close() }
 })

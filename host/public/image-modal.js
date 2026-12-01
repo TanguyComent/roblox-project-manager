@@ -1,8 +1,8 @@
 // Images generees par l'IA dans le chat : agrandissement (fenetre), ajout a la bibliotheque d'images, validation comme image de reference.
 // Amelioration progressive : aucun gestionnaire en ligne (CSP stricte), tout passe par des attributs data-gen-*.
 (() => {
-  const composer = document.getElementById('composer')
-  const csrf = composer ? composer.dataset.csrf || '' : ''
+  const app = document.getElementById('chat-app') // le jeton CSRF vient de la page : plusieurs volets (donc plusieurs zones de saisie) peuvent coexister
+  const csrf = app ? app.dataset.csrf || '' : ''
   let dialog = null
   let current = null // identifiant de l'image affichee en grand
 

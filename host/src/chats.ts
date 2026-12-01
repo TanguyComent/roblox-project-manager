@@ -11,6 +11,8 @@ export interface Chat {
   id: number; project_id: number; title: string; branch: string; session_id: string | null
   worker_id: number | null; worker_name: string | null; created_at: number; updated_at: number; message_count: number
   model: string | null; effort: string | null; seen_message_id: number
+  /** Dossier de la liste (null : a la racine). */
+  folder_id: number | null
   /** La branche de travail du projet a-t-elle ete ouverte ? Tant que non, le chat n'a que son atelier (aucune branche, aucun depot). */
   branch_open: boolean
   state: ChatState
@@ -44,7 +46,7 @@ export const modelOk = (v: string) => MODELS.some((m) => m.value === v)
 export const effortOk = (v: string) => EFFORTS.some((m) => m.value === v)
 
 const CHAT_SELECT = `SELECT c.id, c.project_id, c.title, c.branch, c.session_id, c.worker_id, w.name AS worker_name, c.created_at, c.updated_at,
-  c.model, c.effort, c.seen_message_id, c.branch_open,
+  c.model, c.effort, c.seen_message_id, c.branch_open, c.folder_id,
   (SELECT COUNT(*) FROM chat_messages m WHERE m.chat_id = c.id) AS message_count,
   (SELECT m.id FROM chat_messages m WHERE m.chat_id = c.id AND m.role = 'assistant' AND m.status != 'pending' ORDER BY m.id DESC LIMIT 1) AS last_done_id,
   (SELECT m.status FROM chat_messages m WHERE m.chat_id = c.id AND m.role = 'assistant' AND m.status != 'pending' ORDER BY m.id DESC LIMIT 1) AS last_done_status,
@@ -68,6 +70,23 @@ function toChat(r: ChatRow): Chat {
 
 export const listChats = (db: Db, projectId: number) =>
   (db.prepare(`${CHAT_SELECT} WHERE c.project_id = ? ORDER BY c.updated_at DESC, c.id DESC`).all(projectId) as unknown as ChatRow[]).map(toChat)
+
+export const SEARCH_LIMIT = 20
+export interface ChatHit { id: number; title: string; created_at: number; folder: string | null }
+
+/** Chats d'un projet, les plus recemment crees d'abord ; un mot-cle filtre sur le titre ou le texte des messages. Au plus SEARCH_LIMIT resultats. */
+export function searchChats(db: Db, projectId: number, query: string, limit = SEARCH_LIMIT): ChatHit[] {
+  const words = query.toLowerCase().split(/\s+/).filter(Boolean).slice(0, 6)
+  const where: string[] = ['c.project_id = ?']
+  const args: (string | number)[] = [projectId]
+  for (const w of words) {
+    const like = '%' + w.replace(/[\\%_]/g, (m) => '\\' + m) + '%'
+    where.push("(LOWER(c.title) LIKE ? ESCAPE '\\' OR EXISTS (SELECT 1 FROM chat_messages m WHERE m.chat_id = c.id AND LOWER(m.content) LIKE ? ESCAPE '\\'))")
+    args.push(like, like)
+  }
+  return db.prepare(`SELECT c.id, c.title, c.created_at, f.name AS folder FROM chats c LEFT JOIN chat_folders f ON f.id = c.folder_id
+    WHERE ${where.join(' AND ')} ORDER BY c.created_at DESC, c.id DESC LIMIT ?`).all(...args, limit) as unknown as ChatHit[]
+}
 
 export const getChat = (db: Db, projectId: number, id: number) => {
   const r = db.prepare(`${CHAT_SELECT} WHERE c.id = ? AND c.project_id = ?`).get(id, projectId) as unknown as ChatRow | undefined
@@ -111,6 +130,60 @@ export function setChatPrefs(db: Db, chatId: number, model: string, effort: stri
 /** L'utilisateur a vu tout ce qui est termine dans ce chat : plus de point « non lu ». */
 export function markSeen(db: Db, chatId: number) {
   db.prepare("UPDATE chats SET seen_message_id = (SELECT COALESCE(MAX(id), 0) FROM chat_messages WHERE chat_id = ? AND status != 'pending') WHERE id = ?").run(chatId, chatId)
+}
+
+// --- dossiers : un seul niveau, propres a un projet ---------------------------------------------------------------------------
+export interface ChatFolder { id: number; project_id: number; name: string }
+export const MAX_FOLDER_NAME = 40
+export const MAX_FOLDERS = 50
+
+export const listFolders = (db: Db, projectId: number) =>
+  db.prepare('SELECT id, project_id, name FROM chat_folders WHERE project_id = ? ORDER BY name COLLATE NOCASE, id').all(projectId) as unknown as ChatFolder[]
+
+export const getFolder = (db: Db, projectId: number, id: number) =>
+  db.prepare('SELECT id, project_id, name FROM chat_folders WHERE id = ? AND project_id = ?').get(id, projectId) as unknown as ChatFolder | undefined
+
+export function folderNameProblem(name: string): string | null {
+  if (!name) return 'Donne un nom au dossier.'
+  if (name.length > MAX_FOLDER_NAME) return `Nom trop long (${MAX_FOLDER_NAME} caracteres maximum).`
+  if (/[\u0000-\u001f]/.test(name)) return 'Nom invalide.'
+  return null
+}
+
+/** Cree un dossier ; renvoie une erreur lisible si le nom est refuse (invalide, deja pris, trop de dossiers). */
+export function createFolder(db: Db, projectId: number, name: string): ChatFolder | string {
+  const bad = folderNameProblem(name)
+  if (bad) return bad
+  const all = listFolders(db, projectId)
+  if (all.length >= MAX_FOLDERS) return `Trop de dossiers (${MAX_FOLDERS} maximum).`
+  if (all.some((f) => f.name.toLowerCase() === name.toLowerCase())) return 'Un dossier porte deja ce nom.'
+  const r = db.prepare('INSERT INTO chat_folders (project_id, name, created_at) VALUES (?, ?, ?)').run(projectId, name, Date.now())
+  return { id: Number(r.lastInsertRowid), project_id: projectId, name }
+}
+
+export function renameFolder(db: Db, projectId: number, id: number, name: string): string | null {
+  const bad = folderNameProblem(name)
+  if (bad) return bad
+  if (listFolders(db, projectId).some((f) => f.id !== id && f.name.toLowerCase() === name.toLowerCase())) return 'Un dossier porte deja ce nom.'
+  db.prepare('UPDATE chat_folders SET name = ? WHERE id = ? AND project_id = ?').run(name, id, projectId)
+  return null
+}
+
+/** Supprime le dossier ; ses chats ne sont pas supprimes : ils retournent a la racine. */
+export const deleteFolder = (db: Db, projectId: number, id: number) =>
+  Number(db.prepare('DELETE FROM chat_folders WHERE id = ? AND project_id = ?').run(id, projectId).changes) > 0
+
+/** Range un chat dans un dossier du meme projet (null : a la racine). Ne change pas `updated_at` : le tri de la liste ne bouge pas. */
+export function moveChat(db: Db, projectId: number, chatId: number, folderId: number | null): boolean {
+  if (folderId !== null && !getFolder(db, projectId, folderId)) return false
+  return Number(db.prepare('UPDATE chats SET folder_id = ? WHERE id = ? AND project_id = ?').run(folderId, chatId, projectId).changes) > 0
+}
+
+/** Cree un chat directement dans un dossier. */
+export function createChatIn(db: Db, projectId: number, title: string, folderId: number | null): Chat {
+  const chat = createChat(db, projectId, title)
+  if (folderId !== null && moveChat(db, projectId, chat.id, folderId)) return getChat(db, projectId, chat.id)!
+  return chat
 }
 
 export const deleteChat = (db: Db, projectId: number, id: number) =>

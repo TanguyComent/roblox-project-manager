@@ -1,35 +1,78 @@
-// Interface de chat : mise a jour en direct (liste des chats, fil de la conversation), envoi sans rechargement, saisie confortable.
-// Amelioration progressive : sans ce script, les formulaires fonctionnent par rechargement classique.
+// Interface de chat : plusieurs conversations cote a cote (volets divisibles, comme un editeur de code), dossiers de chats, mise a jour en direct,
+// envoi sans rechargement, saisie confortable. Amelioration progressive : sans ce script, la page affiche un seul chat et les formulaires rechargent la page.
+//
+// Organisation :
+//  - createPane(el, leaf)  : un volet = un chat (fil, saisie, fichiers joints, mise a jour en direct). Aucun etat partage, tout est lu dans `el`.
+//  - l'arbre de volets     : `root` est soit une feuille (un volet), soit une division { dir, ws, kids } ; il est enregistre dans le navigateur par projet.
+//  - applyLayout()         : traduit l'arbre en rectangles. Les volets sont POSES (position absolue) et jamais deplaces dans le DOM : deplacer un <iframe>
+//                            le recharge, et les apercus d'interface perdraient leur etat a chaque division.
+//  - la liste de gauche    : dossiers repliables, glisser-deposer d'un chat vers un volet (ou le bord d'un volet pour le diviser) ou vers un dossier.
 (() => {
   const app = document.getElementById('chat-app')
-  if (!app) return
-
-  const liveUrl = app.dataset.live
+  const panesEl = document.getElementById('chat-panes')
   const list = document.getElementById('chat-list')
-  const messages = document.getElementById('messages')
-  const composer = document.getElementById('composer')
-  const errorBox = document.getElementById('composer-error')
-  const textarea = composer ? composer.querySelector('textarea') : null
-  const baseTitle = document.title
+  if (!app || !panesEl || !list) return
 
-  // --- bascule de la liste des chats (petits ecrans) ---
-  for (const b of document.querySelectorAll('[data-toggle-list]')) b.addEventListener('click', () => app.classList.toggle('show-list'))
+  const pid = app.dataset.project
+  const base = app.dataset.base
+  const csrf = app.dataset.csrf || ''
+  const projectName = app.dataset.pname || ''
+  const MAX_PANES = 6
+  const MIN_PX = 260 // taille minimale d'un volet quand on tire une separation
+  const CHAT_MIME = 'application/x-rpm-chat'
+  const layoutKey = 'rpm.chats.layout.' + pid
+  const foldKey = 'rpm.chats.folds.' + pid
 
-  // --- defilement : on suit le bas du fil, sauf si l'utilisateur est remonte lire plus haut ---
-  const nearBottom = () => !messages || messages.scrollHeight - messages.scrollTop - messages.clientHeight < 90
-  const toBottom = () => { if (messages) messages.scrollTop = messages.scrollHeight }
-  toBottom()
+  const mk = (tag, cls, text) => { const x = document.createElement(tag); if (cls) x.className = cls; if (text !== undefined) x.textContent = text; return x }
+  const store = {
+    get: (k) => { try { return window.localStorage.getItem(k) } catch { return null } },
+    set: (k, v) => { try { window.localStorage.setItem(k, v) } catch { /* stockage indisponible : la disposition ne sera pas retenue */ } },
+  }
+  const isNarrow = () => window.matchMedia('(max-width: 900px)').matches
 
-  // --- details ouverts / fermes : le choix de l'utilisateur survit aux mises a jour ---
+  // --- petite notification (erreurs hors d'un volet : liste, dossiers) ---
+  let toastTimer = 0
+  const notify = (msg) => {
+    let t = app.querySelector('.chat-toast')
+    if (!t) { t = mk('p', 'chat-toast alert error'); t.setAttribute('role', 'alert'); app.append(t) }
+    t.textContent = msg
+    t.hidden = false
+    window.clearTimeout(toastTimer)
+    toastTimer = window.setTimeout(() => { t.hidden = true }, 5000)
+  }
+
+  // --- envoi d'un formulaire en JSON (CSRF dans le formulaire) ---
+  const postForm = async (form) => {
+    try {
+      const r = await fetch(form.action, { method: 'POST', body: new URLSearchParams(new FormData(form)), headers: { Accept: 'application/json' }, credentials: 'same-origin' })
+      const j = await r.json().catch(() => ({}))
+      return r.ok ? { ok: true, j } : { ok: false, error: j.error || 'Action impossible.' }
+    } catch { return { ok: false, error: 'Connexion impossible : reessaie.' } }
+  }
+  const postParams = async (url, params) => {
+    try {
+      const r = await fetch(url, { method: 'POST', body: new URLSearchParams({ csrf, ...params }), headers: { Accept: 'application/json' }, credentials: 'same-origin' })
+      const j = await r.json().catch(() => ({}))
+      return r.ok ? { ok: true, j } : { ok: false, error: j.error || 'Action impossible.' }
+    } catch { return { ok: false, error: 'Connexion impossible : reessaie.' } }
+  }
+
+  // --- details ouverts / fermes (activite de l'IA, diff) : le choix de l'utilisateur survit aux mises a jour ---
   const opened = new Map()
   document.addEventListener('toggle', (e) => {
     const d = e.target
-    if (d instanceof HTMLDetailsElement && d.dataset.k) opened.set(d.dataset.k, d.open)
+    if (!(d instanceof HTMLDetailsElement)) return
+    if (d.dataset.k) opened.set(d.dataset.k, d.open)
+    if (d.open && d.classList.contains('pane-menu')) fillFolderSelect(d)
   }, true)
   const restoreDetails = (root) => {
     for (const d of root.querySelectorAll('details[data-k]')) if (opened.has(d.dataset.k)) d.open = opened.get(d.dataset.k)
   }
   restoreDetails(document)
+  // un menu ouvert (options d'un chat ou d'un dossier) se ferme d'un clic ailleurs
+  document.addEventListener('click', (e) => {
+    for (const d of app.querySelectorAll('details.pane-menu[open], details.fmenu[open], details.newfolder[open]')) if (!d.contains(e.target)) d.removeAttribute('open')
+  })
 
   // --- mise a jour du fil SANS recharger les apercus d'interface ---
   // Remplacer tout le HTML rechargerait les <iframe> (l'etat d'un apercu interactif serait perdu a chaque mise a jour) : on ne touche qu'aux messages qui
@@ -57,195 +100,982 @@
     for (const o of old.values()) o.remove()
   }
 
-  // --- mise a jour en direct ---
-  let lastList = list ? list.innerHTML : ''
-  let lastThread = messages ? messages.innerHTML : ''
-  let timer = 0
-  let inflight = false
-
-  const setPending = (pending) => {
-    app.dataset.pending = String(pending)
-    if (!composer) return
-    for (const el of composer.querySelectorAll('textarea, button.send')) el.disabled = pending || el.dataset.locked === '1'
-  }
-  if (composer) for (const el of composer.querySelectorAll('textarea, button.send')) if (el.disabled && app.dataset.pending !== 'true') el.dataset.locked = '1'
-
-  const apply = (j) => {
-    if (list && j.list !== lastList) { list.innerHTML = j.list; lastList = j.list }
-    if (messages && j.thread !== lastThread) {
-      const stick = nearBottom()
-      patchThread(messages, j.thread)
-      lastThread = j.thread
-      restoreDetails(messages)
-      if (stick) toBottom()
-    }
-    const wasPending = app.dataset.pending === 'true'
-    setPending(j.pending)
-    if (wasPending && !j.pending && textarea && !textarea.disabled && document.activeElement === document.body) textarea.focus()
-    const costEl = document.getElementById('chat-cost')
-    if (costEl && typeof j.cost === 'string') { costEl.textContent = j.cost; costEl.hidden = !j.cost }
-    document.title = (j.unread ? `(${j.unread}) ` : '') + baseTitle
-    return j
-  }
-
-  const poll = async () => {
-    window.clearTimeout(timer)
-    if (!liveUrl || inflight) return
-    inflight = true
-    let next = 4000
-    try {
-      const r = await fetch(liveUrl, { headers: { Accept: 'application/json' }, credentials: 'same-origin', cache: 'no-store' })
-      if (r.status === 401 || r.status === 302 || r.redirected) { location.reload(); return }
-      if (r.ok) {
-        const j = apply(await r.json())
-        next = j.pending ? 1200 : j.busy ? 2500 : 6000
-      } else next = 8000
-    } catch { next = 8000 } finally { inflight = false }
-    timer = window.setTimeout(poll, document.hidden ? 15000 : next)
-  }
-  document.addEventListener('visibilitychange', () => { if (!document.hidden) poll() })
-  if (liveUrl) timer = window.setTimeout(poll, 1200)
-
-  // --- envoi sans rechargement (messages, arret) ---
-  const showError = (msg) => {
-    if (!errorBox) return
-    errorBox.textContent = ''
-    if (!msg) return
-    const p = document.createElement('p')
-    p.className = 'alert error'
-    p.setAttribute('role', 'alert')
-    p.textContent = msg
-    errorBox.append(p)
-  }
-
-  // --- fichiers joints : bouton, glisser-deposer, collage ; televerses un par un (avec progression) avant l'envoi du message ---
-  const attachUrl = composer ? composer.dataset.attach : ''
-  const csrf = composer ? composer.dataset.csrf : ''
-  const staged = document.getElementById('attach-staged')
-  const idsInput = document.getElementById('attachments')
-  const fileInput = document.getElementById('file-input')
-  const attachBtn = document.getElementById('attach-btn')
-  let uploading = 0
-  const stagedIds = () => (staged ? Array.from(staged.querySelectorAll('.achip[data-id]')).map((el) => el.dataset.id) : [])
-  const syncIds = () => { if (idsInput) idsInput.value = stagedIds().join(',') }
   const fmt = (n) => (n < 1024 ? n + ' o' : n < 1048576 ? Math.round(n / 1024) + ' Ko' : (n / 1048576).toFixed(1) + ' Mo')
-  const mk = (tag, cls, text) => { const x = document.createElement(tag); if (cls) x.className = cls; if (text !== undefined) x.textContent = text; return x }
 
-  const chipFor = (name, size) => {
-    const chip = mk('span', 'achip staged uploading')
-    chip.append(mk('span', 'ak', '…'), mk('span', 'an', name), mk('span', 'as', fmt(size)), mk('span', 'bar'))
-    return chip
-  }
-  const finishChip = (chip, f) => {
-    chip.classList.remove('uploading')
-    chip.dataset.id = f.id
-    const bar = chip.querySelector('.bar')
-    if (bar) bar.remove()
-    const ak = chip.querySelector('.ak')
-    if (f.url) { const img = mk('img'); img.src = f.url; img.alt = ''; ak.replaceWith(img) } else ak.textContent = f.kind === 'pdf' ? 'PDF' : f.kind === 'text' ? 'TXT' : 'FICHIER'
-    chip.querySelector('.an').textContent = f.name
-    const x = mk('button', 'x', '×')
-    x.type = 'button'
-    x.dataset.remove = '1'
-    x.setAttribute('aria-label', 'Retirer ' + f.name)
-    chip.append(x)
-    syncIds()
-  }
+  // ==========================================================================================================================================
+  // Un volet
+  // ==========================================================================================================================================
+  function createPane(el, leaf) {
+    const messages = el.querySelector('.messages')
+    const composer = el.querySelector('.composer')
+    const errorBox = el.querySelector('.composer-error')
+    const textarea = composer ? composer.querySelector('textarea') : null
+    const liveUrl = el.dataset.live || ''
+    let lastThread = messages ? messages.innerHTML : ''
+    let timer = 0
+    let inflight = false
+    let destroyed = false
+    let stuck = true // on suit le bas du fil, sauf si l'utilisateur est remonte lire plus haut
 
-  const upload = (file) => new Promise((resolve) => {
-    if (!attachUrl || !staged) return resolve()
-    const chip = chipFor(file.name || 'image', file.size)
-    staged.append(chip)
-    uploading++
-    const xhr = new XMLHttpRequest()
-    xhr.open('POST', attachUrl)
-    xhr.setRequestHeader('X-CSRF', csrf)
-    xhr.setRequestHeader('X-File-Name', encodeURIComponent(file.name || 'image'))
-    xhr.setRequestHeader('Accept', 'application/json')
-    xhr.upload.onprogress = (e) => { if (e.lengthComputable) chip.style.setProperty('--p', Math.round((e.loaded / e.total) * 100) + '%') }
-    const done = (err, f) => {
-      uploading--
-      if (err) { chip.remove(); showError(err) } else finishChip(chip, f)
-      resolve()
+    // --- defilement ---
+    const nearBottom = () => !messages || messages.scrollHeight - messages.scrollTop - messages.clientHeight < 90
+    const toBottom = () => { if (messages) messages.scrollTop = messages.scrollHeight }
+    let ro = null
+    if (messages) {
+      messages.addEventListener('scroll', () => { stuck = nearBottom() }, { passive: true })
+      toBottom()
+      window.requestAnimationFrame(toBottom)
+      // un volet qui change de taille (division, separation tiree) garde le bas du fil visible
+      if (typeof ResizeObserver === 'function') { ro = new ResizeObserver(() => { if (stuck) toBottom() }); ro.observe(messages) }
     }
-    xhr.onerror = () => done('Connexion impossible pendant le televersement.')
-    xhr.onload = () => {
-      let j = {}
-      try { j = JSON.parse(xhr.responseText) } catch { /* reponse non JSON */ }
-      if (xhr.status === 200 && j.id) done(null, j)
-      else done(j.error || (xhr.status === 413 ? 'Fichier trop gros.' : 'Televersement impossible.'))
-    }
-    xhr.send(file)
-  })
-  const addFiles = async (files) => {
-    showError('')
-    for (const f of Array.from(files)) await upload(f)
-  }
-  if (attachBtn && fileInput) {
-    attachBtn.addEventListener('click', () => fileInput.click())
-    fileInput.addEventListener('change', () => { const fl = Array.from(fileInput.files || []); fileInput.value = ''; addFiles(fl) })
-  }
-  if (staged) staged.addEventListener('click', (e) => {
-    const b = e.target instanceof Element ? e.target.closest('[data-remove]') : null
-    const chip = b ? b.closest('.achip') : null
-    if (!chip || !chip.dataset.id) return
-    fetch(attachUrl + '/' + chip.dataset.id + '/delete', { method: 'POST', headers: { 'X-CSRF': csrf, Accept: 'application/json' }, credentials: 'same-origin' }).catch(() => {})
-    chip.remove()
-    syncIds()
-  })
-  if (composer && attachUrl) {
-    // collage d'images (captures d'ecran) dans la zone de texte
-    composer.addEventListener('paste', (e) => {
-      const fl = Array.from((e.clipboardData && e.clipboardData.files) || [])
-      if (fl.length) { e.preventDefault(); addFiles(fl) }
-    })
-    // glisser-deposer sur toute la page de chat
-    let depth = 0
-    const hasFiles = (e) => e.dataTransfer && Array.from(e.dataTransfer.types || []).includes('Files')
-    app.addEventListener('dragenter', (e) => { if (hasFiles(e)) { e.preventDefault(); depth++; app.classList.add('dropping') } })
-    app.addEventListener('dragover', (e) => { if (hasFiles(e)) e.preventDefault() })
-    app.addEventListener('dragleave', (e) => { if (hasFiles(e) && --depth <= 0) { depth = 0; app.classList.remove('dropping') } })
-    app.addEventListener('drop', (e) => { if (!hasFiles(e)) return; e.preventDefault(); depth = 0; app.classList.remove('dropping'); addFiles(e.dataTransfer.files) })
-  }
 
-  if (composer) {
-    composer.addEventListener('submit', async (e) => {
-      e.preventDefault()
-      const submitter = e.submitter
-      // (la propriete `formAction` d'un bouton sans attribut renvoie l'adresse de la PAGE, pas celle du formulaire : on lit l'attribut)
-      const own = submitter && submitter.getAttribute('formaction')
-      const url = own ? new URL(own, location.href).href : composer.action
-      const stopping = /\/cancel$/.test(url)
-      if (!stopping && textarea && !textarea.value.trim() && !stagedIds().length) return
-      if (!stopping && uploading) { showError('Attends la fin du televersement des fichiers.'); return }
-      showError('')
-      const body = new URLSearchParams(new FormData(composer))
+    const showError = (msg) => {
+      if (!errorBox) return
+      errorBox.textContent = ''
+      if (!msg) return
+      const p = mk('p', 'alert error', msg)
+      p.setAttribute('role', 'alert')
+      errorBox.append(p)
+    }
+
+    const setTitle = (title) => {
+      if (!title) return
+      const h = el.querySelector('.chat-head h1')
+      if (h && h.textContent !== title) h.textContent = title
+      if (el.dataset.title !== title) { el.dataset.title = title; if (leaf.uid === focusUid) refreshTitle() }
+    }
+
+    // --- mise a jour en direct ---
+    const setPending = (pending) => {
+      el.dataset.pending = String(pending)
+      if (!composer) return
+      for (const x of composer.querySelectorAll('textarea, button.send')) x.disabled = pending || x.dataset.locked === '1'
+    }
+    if (composer) for (const x of composer.querySelectorAll('textarea, button.send')) if (x.disabled && el.dataset.pending !== 'true') x.dataset.locked = '1'
+
+    const apply = (j) => {
+      if (messages && j.thread !== lastThread) {
+        patchThread(messages, j.thread)
+        lastThread = j.thread
+        restoreDetails(messages)
+        if (stuck) toBottom()
+      }
+      const wasPending = el.dataset.pending === 'true'
+      setPending(j.pending)
+      if (wasPending && !j.pending && textarea && !textarea.disabled && leaf.uid === focusUid && document.activeElement === document.body) textarea.focus()
+      const costEl = el.querySelector('.chat-cost')
+      if (costEl && typeof j.cost === 'string') { costEl.textContent = j.cost; costEl.hidden = !j.cost }
+      setTitle(j.title)
+      return j
+    }
+
+    const poll = async () => {
+      window.clearTimeout(timer)
+      if (destroyed || !liveUrl || inflight) return
+      inflight = true
+      let next = 4000
       try {
-        const r = await fetch(url, { method: 'POST', body, headers: { Accept: 'application/json' }, credentials: 'same-origin' })
-        const j = await r.json().catch(() => ({}))
-        if (!r.ok) { showError(j.error || 'Envoi impossible.'); return }
-        if (!stopping && textarea) { textarea.value = ''; grow() }
-        if (!stopping && staged) { staged.textContent = ''; syncIds() }
-        toBottom()
-        poll()
-      } catch { showError('Connexion impossible : reessaie.') }
-    })
+        const r = await fetch(liveUrl, { headers: { Accept: 'application/json' }, credentials: 'same-origin', cache: 'no-store' })
+        if (r.status === 401 || r.status === 302 || r.redirected) { location.reload(); return }
+        if (r.status === 404) { inflight = false; chatGone(leaf); return } // chat supprime depuis un autre volet ou un autre onglet
+        if (r.ok) {
+          const j = apply(await r.json())
+          next = j.pending ? 1200 : 5000
+        } else next = 8000
+      } catch { next = 8000 } finally { inflight = false }
+      if (!destroyed) timer = window.setTimeout(poll, document.hidden || el.classList.contains('is-hidden') ? 15000 : next)
+    }
+    if (liveUrl) timer = window.setTimeout(poll, 1200)
 
-    // Entree envoie, Maj+Entree passe a la ligne (sauf pendant une composition IME)
+    // --- fichiers joints : bouton, glisser-deposer, collage ; televerses un par un (avec progression) avant l'envoi du message ---
+    const attachUrl = composer ? composer.dataset.attach : ''
+    const staged = el.querySelector('.attach-staged')
+    const idsInput = composer ? composer.querySelector('input[name="attachments"]') : null
+    const fileInput = el.querySelector('.file-input')
+    const attachBtn = el.querySelector('button.attach')
+    let uploading = 0
+    const stagedIds = () => (staged ? Array.from(staged.querySelectorAll('.achip[data-id]')).map((x) => x.dataset.id) : [])
+    const syncIds = () => { if (idsInput) idsInput.value = stagedIds().join(',') }
+
+    const chipFor = (name, size) => {
+      const chip = mk('span', 'achip staged uploading')
+      chip.append(mk('span', 'ak', '…'), mk('span', 'an', name), mk('span', 'as', fmt(size)), mk('span', 'bar'))
+      return chip
+    }
+    const finishChip = (chip, f) => {
+      chip.classList.remove('uploading')
+      chip.dataset.id = f.id
+      const bar = chip.querySelector('.bar')
+      if (bar) bar.remove()
+      const ak = chip.querySelector('.ak')
+      if (f.url) { const img = mk('img'); img.src = f.url; img.alt = ''; ak.replaceWith(img) } else ak.textContent = f.kind === 'pdf' ? 'PDF' : f.kind === 'text' ? 'TXT' : 'FICHIER'
+      chip.querySelector('.an').textContent = f.name
+      const x = mk('button', 'x', '×')
+      x.type = 'button'
+      x.dataset.remove = '1'
+      x.setAttribute('aria-label', 'Retirer ' + f.name)
+      chip.append(x)
+      syncIds()
+    }
+
+    const upload = (file) => new Promise((resolve) => {
+      if (!attachUrl || !staged) return resolve()
+      const chip = chipFor(file.name || 'image', file.size)
+      staged.append(chip)
+      uploading++
+      const xhr = new XMLHttpRequest()
+      xhr.open('POST', attachUrl)
+      xhr.setRequestHeader('X-CSRF', csrf)
+      xhr.setRequestHeader('X-File-Name', encodeURIComponent(file.name || 'image'))
+      xhr.setRequestHeader('Accept', 'application/json')
+      xhr.upload.onprogress = (e) => { if (e.lengthComputable) chip.style.setProperty('--p', Math.round((e.loaded / e.total) * 100) + '%') }
+      const finish = (err, f) => {
+        uploading--
+        if (err) { chip.remove(); showError(err) } else finishChip(chip, f)
+        resolve()
+      }
+      xhr.onerror = () => finish('Connexion impossible pendant le televersement.')
+      xhr.onload = () => {
+        let j = {}
+        try { j = JSON.parse(xhr.responseText) } catch { /* reponse non JSON */ }
+        if (xhr.status === 200 && j.id) finish(null, j)
+        else finish(j.error || (xhr.status === 413 ? 'Fichier trop gros.' : 'Televersement impossible.'))
+      }
+      xhr.send(file)
+    })
+    const addFiles = async (files) => {
+      showError('')
+      for (const f of Array.from(files)) await upload(f)
+    }
+    if (attachBtn && fileInput) {
+      attachBtn.addEventListener('click', () => fileInput.click())
+      fileInput.addEventListener('change', () => { const fl = Array.from(fileInput.files || []); fileInput.value = ''; addFiles(fl) })
+    }
+    if (staged) staged.addEventListener('click', (e) => {
+      const b = e.target instanceof Element ? e.target.closest('[data-remove]') : null
+      const chip = b ? b.closest('.achip') : null
+      if (!chip || !chip.dataset.id) return
+      fetch(attachUrl + '/' + chip.dataset.id + '/delete', { method: 'POST', headers: { 'X-CSRF': csrf, Accept: 'application/json' }, credentials: 'same-origin' }).catch(() => {})
+      chip.remove()
+      syncIds()
+    })
+    if (composer && attachUrl) {
+      // collage d'images (captures d'ecran) dans la zone de texte
+      composer.addEventListener('paste', (e) => {
+        const fl = Array.from((e.clipboardData && e.clipboardData.files) || [])
+        if (fl.length) { e.preventDefault(); addFiles(fl) }
+      })
+      // glisser-deposer de fichiers sur le volet (les chats glisses depuis la liste sont geres plus bas, par la page)
+      let depth = 0
+      const hasFiles = (e) => e.dataTransfer && Array.from(e.dataTransfer.types || []).includes('Files')
+      el.addEventListener('dragenter', (e) => { if (hasFiles(e)) { e.preventDefault(); depth++; el.classList.add('dropping') } })
+      el.addEventListener('dragover', (e) => { if (hasFiles(e)) e.preventDefault() })
+      el.addEventListener('dragleave', (e) => { if (hasFiles(e) && --depth <= 0) { depth = 0; el.classList.remove('dropping') } })
+      el.addEventListener('drop', (e) => { if (!hasFiles(e)) return; e.preventDefault(); depth = 0; el.classList.remove('dropping'); addFiles(e.dataTransfer.files) })
+    }
+
+    // --- envoi sans rechargement (messages, arret) ---
     const grow = () => {
       if (!textarea) return
       textarea.style.height = 'auto'
       textarea.style.height = `${Math.min(textarea.scrollHeight, 240)}px`
+      textarea.style.overflowY = textarea.scrollHeight > 240 ? 'auto' : 'hidden'
     }
-    if (textarea) {
-      textarea.addEventListener('input', grow)
-      textarea.addEventListener('keydown', (e) => {
-        if (e.key === 'Enter' && !e.shiftKey && !e.isComposing && !e.ctrlKey && !e.altKey) {
-          e.preventDefault()
-          if (textarea.value.trim() || stagedIds().length) composer.requestSubmit(composer.querySelector('button.send'))
-        }
+    if (composer) {
+      composer.addEventListener('submit', async (e) => {
+        e.preventDefault()
+        const submitter = e.submitter
+        // (la propriete `formAction` d'un bouton sans attribut renvoie l'adresse de la PAGE, pas celle du formulaire : on lit l'attribut)
+        const own = submitter && submitter.getAttribute('formaction')
+        const url = own ? new URL(own, location.href).href : composer.action
+        const stopping = /\/cancel$/.test(url)
+        if (!stopping && textarea && !textarea.value.trim() && !stagedIds().length) return
+        if (!stopping && uploading) { showError('Attends la fin du televersement des fichiers.'); return }
+        showError('')
+        const body = new URLSearchParams(new FormData(composer))
+        try {
+          const r = await fetch(url, { method: 'POST', body, headers: { Accept: 'application/json' }, credentials: 'same-origin' })
+          const j = await r.json().catch(() => ({}))
+          if (!r.ok) { showError(j.error || 'Envoi impossible.'); return }
+          if (!stopping && textarea) { textarea.value = ''; grow() }
+          if (!stopping && staged) { staged.textContent = ''; syncIds() }
+          stuck = true
+          toBottom()
+          poll()
+        } catch { showError('Connexion impossible : reessaie.') }
       })
-      if (!textarea.disabled) textarea.focus()
+
+      // Entree envoie, Maj+Entree passe a la ligne (sauf pendant une composition IME)
+      if (textarea) {
+        textarea.addEventListener('input', grow)
+        textarea.addEventListener('keydown', (e) => {
+          if (e.key === 'Enter' && !e.shiftKey && !e.isComposing && !e.ctrlKey && !e.altKey) {
+            e.preventDefault()
+            if (textarea.value.trim() || stagedIds().length) composer.requestSubmit(composer.querySelector('button.send'))
+          }
+        })
+      }
+    }
+
+    return {
+      el, leaf, poll, showError, setTitle,
+      focusInput: () => { if (textarea && !textarea.disabled) textarea.focus() },
+      destroy: () => { destroyed = true; window.clearTimeout(timer); if (ro) ro.disconnect() },
     }
   }
+
+  // ==========================================================================================================================================
+  // Volets vides (nouveau volet, chat ferme ou supprime)
+  // ==========================================================================================================================================
+  const CTL_HTML = '<button class="ghost icon" type="button" data-split="row" title="Diviser : un volet a droite" aria-label="Diviser : un volet a droite"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M12 4v16"/></svg></button><button class="ghost icon" type="button" data-split="col" title="Diviser : un volet en dessous" aria-label="Diviser : un volet en dessous"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M3 12h18"/></svg></button><button class="ghost icon" type="button" data-close title="Fermer ce volet" aria-label="Fermer ce volet">×</button>'
+
+  const mkSwitchBar = () => {
+    const b = mk('button', 'switch-bar')
+    b.type = 'button'
+    b.dataset.switch = ''
+    b.title = 'Changer de chat'
+    b.setAttribute('aria-label', 'Changer de chat')
+    b.innerHTML = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="6.5"/><path d="m20 20-4.2-4.2"/></svg><span>Chercher un chat…</span>'
+    return b
+  }
+
+  const emptyPane = (loading) => {
+    const el = mk('section', 'chat-pane empty' + (loading ? ' loading' : ''))
+    el.dataset.pending = 'false'
+    const head = mk('header', 'chat-head')
+    const ttl = mk('div', 'ttl')
+    ttl.append(mk('h1', '', loading ? 'Chargement…' : 'Volet vide'))
+    const tools = mk('div', 'tools')
+    const tog = mk('button', 'ghost toggle-list', 'Chats')
+    tog.type = 'button'
+    tog.dataset.toggleList = ''
+    const ctl = mk('div', 'pane-ctl')
+    ctl.innerHTML = CTL_HTML
+    tools.append(tog, ctl)
+    head.append(ttl, mkSwitchBar(), tools)
+    const body = mk('div', 'messages')
+    const thread = mk('div', 'thread')
+    const hello = mk('div', 'hello')
+    if (!loading) {
+      hello.append(mk('h2', '', 'Choisis un chat'), mk('p', '', 'Clique un chat dans la liste, ou glisse-le ici. Tu peux aussi en commencer un nouveau.'))
+      hello.append(mk('div', 'recent'))
+      const nb = mk('button', 'primary', '+ Nouveau chat')
+      nb.type = 'button'
+      nb.dataset.newChatPane = ''
+      hello.append(nb)
+    }
+    thread.append(hello)
+    body.append(thread)
+    el.append(head, body)
+    if (!loading) fillRecents(el)
+    return el
+  }
+
+  // chats proposes dans un volet vide : les plus recents (l'ordre de la liste), ceux qui ne sont pas deja ouverts
+  function fillRecents(el) {
+    const box = el.querySelector('.recent')
+    if (!box) return
+    const open = new Set(leaves().map((l) => l.chat).filter(Boolean))
+    box.textContent = ''
+    let n = 0
+    for (const li of list.querySelectorAll('.chat-item[data-chat]')) {
+      const id = Number(li.dataset.chat)
+      if (open.has(id) || n >= 5) continue
+      const t = li.querySelector('.t')
+      const b = mk('button', 'ghost', t ? t.textContent : 'Chat ' + id)
+      b.type = 'button'
+      b.dataset.openChat = String(id)
+      box.append(b)
+      n++
+    }
+  }
+  const refillAllRecents = () => { for (const p of panes.values()) if (p.el.classList.contains('empty')) fillRecents(p.el) }
+
+  // ==========================================================================================================================================
+  // Arbre de volets
+  // ==========================================================================================================================================
+  let uidN = 0
+  const newLeaf = (chat) => ({ t: 'leaf', uid: 'p' + (++uidN), chat: chat || null })
+  let root = newLeaf(null)
+  let focusUid = root.uid
+  const panes = new Map() // uid de feuille -> volet
+
+  const walk = (n, fn, parent) => { fn(n, parent || null); if (n.t === 'split') for (const k of n.kids) walk(k, fn, n) }
+  const leaves = () => { const out = []; walk(root, (n) => { if (n.t === 'leaf') out.push(n) }); return out }
+  const findLeaf = (uid) => leaves().find((l) => l.uid === uid)
+  const parentOf = (node) => { let p = null; walk(root, (x, par) => { if (x === node) p = par }); return p }
+  const focusedLeaf = () => findLeaf(focusUid) || leaves()[0]
+
+  /** Divise `target` : le nouveau volet va apres (a droite / en dessous) ou avant lui. Une division de meme sens est elargie au lieu d'etre imbriquee. */
+  const splitLeaf = (target, dir, chat, before) => {
+    if (leaves().length >= MAX_PANES) return null
+    const nl = newLeaf(chat)
+    const par = parentOf(target)
+    if (par && par.dir === dir) {
+      const i = par.kids.indexOf(target)
+      const w = par.ws[i]
+      par.kids.splice(before ? i : i + 1, 0, nl)
+      par.ws.splice(i, 1, w / 2, w / 2)
+    } else {
+      const sp = { t: 'split', dir, ws: [0.5, 0.5], kids: before ? [nl, target] : [target, nl] }
+      if (!par) root = sp
+      else par.kids[par.kids.indexOf(target)] = sp
+    }
+    return nl
+  }
+
+  /** Retire une feuille de l'arbre (jamais la derniere) : sa place revient a un voisin, une division reduite a un seul volet disparait. */
+  const removeLeaf = (target) => {
+    const par = parentOf(target)
+    if (!par) return false
+    const i = par.kids.indexOf(target)
+    const w = par.ws[i]
+    par.kids.splice(i, 1)
+    par.ws.splice(i, 1)
+    par.ws[Math.min(i, par.ws.length - 1)] += w
+    if (par.kids.length === 1) {
+      const only = par.kids[0]
+      const gp = parentOf(par)
+      if (!gp) root = only
+      else {
+        const k = gp.kids.indexOf(par)
+        if (only.t === 'split' && only.dir === gp.dir) {
+          const w0 = gp.ws[k]
+          gp.kids.splice(k, 1, ...only.kids)
+          gp.ws.splice(k, 1, ...only.ws.map((x) => x * w0))
+        } else gp.kids[k] = only
+      }
+    }
+    return true
+  }
+
+  // --- geometrie : rectangles en fractions (0..1) de la zone des volets ---
+  const geometry = () => {
+    const rects = new Map()
+    const gutters = []
+    const place = (n, x, y, w, h) => {
+      if (n.t === 'leaf') { rects.set(n.uid, { x, y, w, h }); return }
+      let pos = n.dir === 'row' ? x : y
+      n.kids.forEach((k, i) => {
+        const f = n.ws[i]
+        if (n.dir === 'row') { place(k, pos, y, w * f, h); pos += w * f } else { place(k, x, pos, w, h * f); pos += h * f }
+        if (i < n.kids.length - 1) gutters.push({ n, i, dir: n.dir, pos, x, y, w, h })
+      })
+    }
+    place(root, 0, 0, 1, 1)
+    return { rects, gutters }
+  }
+  const pct = (v) => (v * 100).toFixed(3) + '%'
+  const gutEls = []
+
+  function applyLayout() {
+    const g = geometry()
+    const narrow = isNarrow()
+    const ls = leaves()
+    panesEl.dataset.count = String(ls.length)
+    for (const l of ls) {
+      const p = panes.get(l.uid)
+      if (!p) continue
+      const r = narrow ? (l.uid === focusUid ? { x: 0, y: 0, w: 1, h: 1 } : null) : g.rects.get(l.uid)
+      p.el.classList.toggle('is-hidden', !r)
+      if (!r) continue
+      const s = p.el.style
+      s.left = pct(r.x); s.top = pct(r.y); s.width = pct(r.w); s.height = pct(r.h); s.right = 'auto'; s.bottom = 'auto'
+    }
+    const gs = narrow ? [] : g.gutters
+    while (gutEls.length < gs.length) {
+      const e = mk('div', 'gutter')
+      e.setAttribute('role', 'separator')
+      e.tabIndex = 0
+      e.title = 'Tire pour redimensionner (double-clic : partager a parts egales)'
+      panesEl.append(e)
+      gutEls.push(e)
+    }
+    while (gutEls.length > gs.length) gutEls.pop().remove()
+    gs.forEach((gd, i) => {
+      const e = gutEls[i]
+      e._g = gd
+      e.className = 'gutter ' + gd.dir
+      e.setAttribute('aria-orientation', gd.dir === 'row' ? 'vertical' : 'horizontal')
+      e.setAttribute('aria-label', 'Redimensionner les volets')
+      const s = e.style
+      if (gd.dir === 'row') { s.left = `calc(${pct(gd.pos)} - 3px)`; s.top = pct(gd.y); s.height = pct(gd.h); s.width = '6px'; s.right = 'auto'; s.bottom = 'auto' }
+      else { s.top = `calc(${pct(gd.pos)} - 3px)`; s.left = pct(gd.x); s.width = pct(gd.w); s.height = '6px'; s.right = 'auto'; s.bottom = 'auto' }
+    })
+  }
+
+  // --- separations : glisser ou fleches du clavier ---
+  const resizeGutter = (gd, a) => {
+    const total = gd.n.ws[gd.i] + gd.n.ws[gd.i + 1]
+    gd.n.ws[gd.i] = a
+    gd.n.ws[gd.i + 1] = total - a
+    applyLayout()
+  }
+  panesEl.addEventListener('pointerdown', (e) => {
+    const el = e.target instanceof Element ? e.target.closest('.gutter') : null
+    if (!el || !el._g || e.button !== 0) return
+    e.preventDefault()
+    const gd = el._g
+    const px = gd.dir === 'row' ? panesEl.clientWidth * gd.w : panesEl.clientHeight * gd.h
+    const start = gd.dir === 'row' ? e.clientX : e.clientY
+    const a0 = gd.n.ws[gd.i]
+    const sum = a0 + gd.n.ws[gd.i + 1]
+    const minF = Math.min(0.45, MIN_PX / Math.max(px, 1))
+    el.setPointerCapture(e.pointerId)
+    app.classList.add('resizing')
+    const move = (ev) => {
+      const d = ((gd.dir === 'row' ? ev.clientX : ev.clientY) - start) / Math.max(px, 1)
+      resizeGutter(gd, Math.max(minF, Math.min(sum - minF, a0 + d)))
+    }
+    const up = () => {
+      el.removeEventListener('pointermove', move)
+      el.removeEventListener('pointerup', up)
+      el.removeEventListener('pointercancel', up)
+      app.classList.remove('resizing')
+      save()
+    }
+    el.addEventListener('pointermove', move)
+    el.addEventListener('pointerup', up)
+    el.addEventListener('pointercancel', up)
+  })
+  panesEl.addEventListener('dblclick', (e) => {
+    const el = e.target instanceof Element ? e.target.closest('.gutter') : null
+    if (!el || !el._g) return
+    const gd = el._g
+    resizeGutter(gd, (gd.n.ws[gd.i] + gd.n.ws[gd.i + 1]) / 2)
+    save()
+  })
+  panesEl.addEventListener('keydown', (e) => {
+    const el = e.target instanceof Element ? e.target.closest('.gutter') : null
+    if (!el || !el._g) return
+    const gd = el._g
+    const less = gd.dir === 'row' ? 'ArrowLeft' : 'ArrowUp'
+    const more = gd.dir === 'row' ? 'ArrowRight' : 'ArrowDown'
+    if (e.key !== less && e.key !== more) return
+    e.preventDefault()
+    const sum = gd.n.ws[gd.i] + gd.n.ws[gd.i + 1]
+    resizeGutter(gd, Math.max(0.1, Math.min(sum - 0.1, gd.n.ws[gd.i] + (e.key === more ? 0.03 : -0.03))))
+    save()
+  })
+
+  // --- enregistrement de la disposition (par projet, dans ce navigateur) ---
+  const serialize = (n) => (n.t === 'leaf' ? { t: 'leaf', uid: n.uid, chat: n.chat } : { t: 'split', dir: n.dir, ws: n.ws, kids: n.kids.map(serialize) })
+  const save = () => store.set(layoutKey, JSON.stringify({ v: 1, root: serialize(root), focus: focusUid }))
+  const revive = (o, depth, known) => {
+    if (!o || typeof o !== 'object' || depth > 6) return null
+    if (o.t === 'leaf') {
+      const l = newLeaf(Number.isInteger(o.chat) && known.has(o.chat) ? o.chat : null)
+      l.was = o.uid
+      return l
+    }
+    if (o.t === 'split' && (o.dir === 'row' || o.dir === 'col') && Array.isArray(o.kids) && Array.isArray(o.ws) && o.kids.length >= 2 && o.kids.length === o.ws.length) {
+      const kids = o.kids.map((k) => revive(k, depth + 1, known))
+      const ws = o.ws.map(Number)
+      if (kids.some((k) => !k) || ws.some((w) => !(w > 0))) return null
+      const sum = ws.reduce((a, b) => a + b, 0)
+      return { t: 'split', dir: o.dir, ws: ws.map((w) => w / sum), kids }
+    }
+    return null
+  }
+
+  // --- titre de la page et adresse : suivent le volet actif ---
+  let unread = 0
+  const pageTitle = () => {
+    const p = panes.get(focusUid)
+    const t = p && p.el.dataset.title
+    return t ? `${t} · ${projectName}` : `Chats IA · ${projectName}`
+  }
+  function refreshTitle() { document.title = (unread ? `(${unread}) ` : '') + pageTitle() }
+  const syncUrl = () => {
+    const l = focusedLeaf()
+    const url = l && l.chat ? `${base}/chats/${l.chat}` : `${base}/chats`
+    try { if (location.pathname !== url) window.history.replaceState(null, '', url) } catch { /* adresse non modifiable */ }
+  }
+
+  function markSidebar() {
+    const open = new Set(leaves().map((l) => l.chat).filter(Boolean))
+    const fl = focusedLeaf()
+    const fc = fl ? fl.chat : null
+    for (const li of list.querySelectorAll('.chat-item[data-chat]')) {
+      const id = Number(li.dataset.chat)
+      li.classList.toggle('active', id === fc)
+      li.classList.toggle('open', open.has(id) && id !== fc)
+      const a = li.querySelector('a')
+      if (a) { if (id === fc) a.setAttribute('aria-current', 'page'); else a.removeAttribute('aria-current') }
+    }
+  }
+
+  function focusLeaf(l, opts) {
+    focusUid = l.uid
+    for (const [uid, p] of panes) p.el.classList.toggle('focused', uid === l.uid)
+    if (isNarrow()) applyLayout()
+    markSidebar()
+    syncUrl()
+    refreshTitle()
+    save()
+    if (opts && opts.input) { const p = panes.get(l.uid); if (p) p.focusInput() }
+  }
+
+  // --- monter / demonter un volet ---
+  async function mountLeaf(leaf, adopt) {
+    const seq = (leaf.seq = (leaf.seq || 0) + 1)
+    const install = (el) => {
+      const old = panes.get(leaf.uid) // lu au dernier moment : un volet « Chargement… » a pu etre pose entre-temps
+      el.dataset.leaf = leaf.uid
+      if (el.parentNode !== panesEl) panesEl.append(el)
+      el.classList.toggle('focused', leaf.uid === focusUid)
+      const p = createPane(el, leaf)
+      panes.set(leaf.uid, p)
+      if (old && old.el !== el) { old.destroy(); old.el.remove() }
+      applyLayout()
+      return p
+    }
+    if (adopt) { install(adopt); return }
+    if (!leaf.chat) { install(emptyPane(false)); return }
+    if (!panes.has(leaf.uid)) install(emptyPane(true)) // le temps de charger : un volet « Chargement… » occupe deja sa place
+    let html = null
+    try {
+      const r = await fetch(`${base}/chats/${leaf.chat}/pane`, { headers: { Accept: 'application/json' }, credentials: 'same-origin', cache: 'no-store' })
+      if (r.status === 401 || r.redirected) { location.reload(); return }
+      if (r.ok) html = (await r.json()).html
+    } catch { /* hors ligne : le volet devient vide */ }
+    if (leaf.seq !== seq || !leaves().includes(leaf)) return // une demande plus recente (ou la fermeture du volet) a pris le relais
+    if (!html) { leaf.chat = null; install(emptyPane(false)); return }
+    const tmp = document.createElement('div')
+    tmp.innerHTML = html
+    const el = tmp.firstElementChild
+    if (el) install(el)
+  }
+
+  /** Detruit le volet d'une feuille (sans toucher a l'arbre). */
+  function dropPane(uid) {
+    const p = panes.get(uid)
+    if (!p) return
+    p.destroy()
+    p.el.remove()
+    panes.delete(uid)
+  }
+
+  async function chatGone(leaf) {
+    if (!leaves().includes(leaf)) return
+    leaf.chat = null
+    await mountLeaf(leaf)
+    markSidebar(); syncUrl(); save()
+    refreshSidebar()
+  }
+
+  async function openChat(chatId) {
+    const other = leaves().find((l) => l.chat === chatId)
+    if (other) { focusLeaf(other, { input: true }); return }
+    const target = focusedLeaf()
+    target.chat = chatId
+    await mountLeaf(target)
+    focusLeaf(target, { input: true })
+  }
+
+  async function newChat(params) {
+    const r = await postParams(`${base}/chats`, params || {})
+    if (!r.ok || !r.j.id) { notify(r.error || 'Creation impossible.'); return }
+    await refreshSidebar()
+    await openChat(r.j.id)
+    app.classList.remove('show-list')
+  }
+
+  async function splitFocused(leaf, dir) {
+    const nl = splitLeaf(leaf, dir, null, false)
+    if (!nl) { notify(`${MAX_PANES} volets au maximum.`); return }
+    await mountLeaf(nl)
+    focusLeaf(nl)
+  }
+
+  function closeLeaf(leaf) {
+    if (!removeLeaf(leaf)) { // dernier volet : il se vide au lieu de disparaitre
+      leaf.chat = null
+      mountLeaf(leaf).then(() => { markSidebar(); syncUrl(); save() })
+      return
+    }
+    dropPane(leaf.uid)
+    const next = findLeaf(focusUid) || leaves()[0]
+    applyLayout()
+    focusLeaf(next)
+    refillAllRecents()
+  }
+
+  // --- changer de chat depuis la barre d'un volet : recherche + chats les plus recents (20 au plus) ---
+  const fmtDate = (ms) => {
+    const d = new Date(ms)
+    return d.toLocaleDateString('fr-FR', { day: 'numeric', month: 'short', year: d.getFullYear() === new Date().getFullYear() ? undefined : 'numeric' }) + ' ' + d.toLocaleTimeString('fr-FR', { hour: '2-digit', minute: '2-digit' })
+  }
+  function closeSwitcher(pane) { const s = pane && pane.querySelector('.switcher'); if (s) s.remove() }
+  function pickChat(leaf, id) {
+    const p = panes.get(leaf.uid)
+    if (p) closeSwitcher(p.el)
+    if (leaf.chat === id) return
+    const other = leaves().find((l) => l !== leaf && l.chat === id)
+    if (other) { focusLeaf(other, { input: true }); return }
+    leaf.chat = id
+    focusUid = leaf.uid
+    mountLeaf(leaf).then(() => focusLeaf(leaf, { input: true }))
+  }
+  function openSwitcher(leaf) {
+    const p = panes.get(leaf.uid)
+    if (!p || p.el.querySelector('.switcher')) return
+    const pane = p.el
+    const ov = mk('div', 'switcher')
+    const box = mk('div', 'switcher-box')
+    const input = mk('input')
+    input.type = 'search'; input.placeholder = 'Rechercher un chat (titre ou contenu)…'; input.autocomplete = 'off'; input.maxLength = 80
+    input.setAttribute('aria-label', 'Rechercher un chat')
+    const ul = mk('ul', 'switcher-list')
+    const hint = mk('p', 'switcher-hint')
+    box.append(input, ul, hint)
+    ov.append(box)
+    pane.append(ov)
+    let items = []
+    let sel = 0
+    let seq = 0
+    let timer = 0
+    let limit = 20
+    const render = () => {
+      ul.textContent = ''
+      const openElsewhere = new Set(leaves().filter((l) => l !== leaf).map((l) => l.chat).filter(Boolean))
+      items.forEach((it, i) => {
+        const li = mk('li')
+        const b = mk('button', 'switcher-item' + (i === sel ? ' sel' : '') + (it.id === leaf.chat ? ' current' : ''))
+        b.type = 'button'
+        b.dataset.pick = String(it.id)
+        b.append(mk('span', 't', it.title))
+        const meta = [it.folder, fmtDate(it.created_at)].filter(Boolean).join(' · ')
+        b.append(mk('span', 's', (it.id === leaf.chat ? 'Affiche ici · ' : openElsewhere.has(it.id) ? 'Deja ouvert · ' : '') + meta))
+        li.append(b)
+        ul.append(li)
+      })
+      hint.textContent = items.length === 0 ? 'Aucun chat ne correspond.' : items.length >= limit ? `Les ${limit} plus recents : precise ta recherche pour en voir d'autres.` : ''
+      const cur = ul.querySelector('.sel')
+      if (cur) cur.scrollIntoView({ block: 'nearest' })
+    }
+    const load = async () => {
+      const my = ++seq
+      try {
+        const r = await fetch(`${base}/chats/search?q=${encodeURIComponent(input.value.trim())}`, { headers: { Accept: 'application/json' }, credentials: 'same-origin', cache: 'no-store' })
+        if (r.status === 401 || r.redirected) { location.reload(); return }
+        if (!r.ok) return
+        const j = await r.json()
+        if (my !== seq || !ov.isConnected) return
+        items = j.chats || []; limit = j.limit || 20; sel = 0
+        render()
+      } catch { /* hors ligne : la liste reste telle quelle */ }
+    }
+    input.addEventListener('input', () => { window.clearTimeout(timer); timer = window.setTimeout(load, 150) })
+    input.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape') { e.preventDefault(); closeSwitcher(pane); const b = pane.querySelector('[data-switch]'); if (b) b.focus(); return }
+      if (e.key === 'ArrowDown' || e.key === 'ArrowUp') { e.preventDefault(); if (items.length) { sel = (sel + (e.key === 'ArrowDown' ? 1 : items.length - 1)) % items.length; render() } return }
+      if (e.key === 'Enter') { e.preventDefault(); if (items[sel]) pickChat(leaf, items[sel].id) }
+    })
+    ul.addEventListener('click', (e) => { const b = e.target instanceof Element ? e.target.closest('[data-pick]') : null; if (b) pickChat(leaf, Number(b.dataset.pick)) })
+    ov.addEventListener('mousedown', (e) => { if (e.target === ov) closeSwitcher(pane) })
+    input.focus()
+    load()
+  }
+
+  // --- clics dans la zone des volets : diviser, fermer, choisir un chat dans un volet vide ---
+  const leafOf = (node) => { const pe = node instanceof Element ? node.closest('.chat-pane') : null; return pe ? findLeaf(pe.dataset.leaf) : null }
+  panesEl.addEventListener('click', (e) => {
+    const t = e.target instanceof Element ? e.target : null
+    if (!t) return
+    const sw = t.closest('[data-switch]')
+    if (sw) { const l = leafOf(sw); if (l) openSwitcher(l); return }
+    const split = t.closest('[data-split]')
+    if (split) { const l = leafOf(split); if (l) splitFocused(l, split.dataset.split); return }
+    if (t.closest('[data-close]')) { const l = leafOf(t); if (l) closeLeaf(l); return }
+    const open = t.closest('[data-open-chat]')
+    if (open) { const l = leafOf(open); if (l) { l.chat = Number(open.dataset.openChat); focusUid = l.uid; mountLeaf(l).then(() => focusLeaf(l, { input: true })) } return }
+    if (t.closest('[data-new-chat-pane]')) { const l = leafOf(t); if (l) focusLeaf(l); newChat(); return }
+  })
+  // le volet touche devient le volet actif
+  const activate = (e) => { const l = leafOf(e.target); if (l && l.uid !== focusUid) focusLeaf(l) }
+  panesEl.addEventListener('pointerdown', activate, true)
+  panesEl.addEventListener('focusin', activate)
+
+  // --- formulaires des volets : renommer, ranger, supprimer, creer le premier chat (sans recharger la page) ---
+  function fillFolderSelect(details) {
+    const sel = details.querySelector('select[data-folders]')
+    const pane = details.closest('.chat-pane')
+    if (!sel || !pane) return
+    const li = list.querySelector(`.chat-item[data-chat="${pane.dataset.chat}"]`)
+    const current = li && li.closest('.folder') ? li.closest('.folder').dataset.folder : ''
+    sel.textContent = ''
+    const none = mk('option', '', 'Aucun (a la racine)')
+    none.value = ''
+    sel.append(none)
+    for (const f of list.querySelectorAll('.folder[data-folder]')) {
+      const o = mk('option', '', f.querySelector('.fname') ? f.querySelector('.fname').textContent : 'Dossier')
+      o.value = f.dataset.folder
+      sel.append(o)
+    }
+    sel.value = current || ''
+  }
+  panesEl.addEventListener('submit', async (e) => {
+    const f = e.target
+    if (!(f instanceof HTMLFormElement)) return
+    if (f.hasAttribute('data-new-chat')) { e.preventDefault(); const l = leafOf(f); if (l) focusLeaf(l); newChat(); return }
+    const act = f.dataset.act
+    if (!act) return
+    e.preventDefault()
+    const leaf = leafOf(f)
+    const pane = leaf ? panes.get(leaf.uid) : null
+    if (!leaf || !pane) return
+    if (f.dataset.confirm && !window.confirm(f.dataset.confirm)) return
+    const r = await postForm(f)
+    if (!r.ok) { pane.showError(r.error); return }
+    const d = f.closest('details')
+    if (d) d.removeAttribute('open')
+    if (act === 'delete') { leaf.chat = null; await mountLeaf(leaf); markSidebar(); syncUrl(); save() }
+    else if (act === 'rename') pane.setTitle(r.j.title)
+    refreshSidebar()
+  })
+
+  // ==========================================================================================================================================
+  // Glisser un chat de la liste : vers un volet (au centre : l'y ouvrir ; sur un bord : diviser) ou vers un dossier
+  // ==========================================================================================================================================
+  let dragChat = null
+  let hint = null
+  const hideHint = () => { if (hint) hint.hidden = true }
+  const zoneOf = (r, x, y) => {
+    const fx = (x - r.left) / r.width
+    const fy = (y - r.top) / r.height
+    if (fx < 0.25) return 'left'
+    if (fx > 0.75) return 'right'
+    if (fy < 0.25) return 'top'
+    if (fy > 0.75) return 'bottom'
+    return 'center'
+  }
+  const showHint = (pe, zone) => {
+    if (!hint) { hint = mk('div', 'drop-hint'); panesEl.append(hint) }
+    const pr = panesEl.getBoundingClientRect()
+    const r = pe.getBoundingClientRect()
+    let x = r.left - pr.left, y = r.top - pr.top, w = r.width, h = r.height
+    if (zone === 'left') w = r.width / 2
+    else if (zone === 'right') { x += r.width / 2; w = r.width / 2 }
+    else if (zone === 'top') h = r.height / 2
+    else if (zone === 'bottom') { y += r.height / 2; h = r.height / 2 }
+    const s = hint.style
+    s.left = x + 'px'; s.top = y + 'px'; s.width = w + 'px'; s.height = h + 'px'
+    hint.hidden = false
+  }
+  const dropZone = (e, pe) => {
+    const z = zoneOf(pe.getBoundingClientRect(), e.clientX, e.clientY)
+    return z !== 'center' && leaves().length >= MAX_PANES && !leaves().some((l) => l.chat === dragChat) ? 'center' : z
+  }
+
+  list.addEventListener('dragstart', (e) => {
+    const li = e.target instanceof Element ? e.target.closest('.chat-item[data-chat]') : null
+    if (!li) return
+    dragChat = Number(li.dataset.chat)
+    e.dataTransfer.setData(CHAT_MIME, String(dragChat))
+    e.dataTransfer.setData('text/plain', li.querySelector('.t') ? li.querySelector('.t').textContent : '')
+    e.dataTransfer.effectAllowed = 'move'
+    app.classList.add('dragging-chat') // les apercus d'interface (iframes) ne doivent pas avaler le survol
+  })
+  list.addEventListener('dragend', () => { dragChat = null; app.classList.remove('dragging-chat'); hideHint(); clearFolderOver() })
+
+  panesEl.addEventListener('dragover', (e) => {
+    if (dragChat === null) return
+    const pe = e.target instanceof Element ? e.target.closest('.chat-pane') : null
+    if (!pe) return
+    e.preventDefault()
+    e.dataTransfer.dropEffect = 'move'
+    showHint(pe, dropZone(e, pe))
+  })
+  panesEl.addEventListener('dragleave', (e) => { if (dragChat !== null && !panesEl.contains(e.relatedTarget)) hideHint() })
+  panesEl.addEventListener('drop', async (e) => {
+    if (dragChat === null) return
+    const pe = e.target instanceof Element ? e.target.closest('.chat-pane') : null
+    const target = pe ? findLeaf(pe.dataset.leaf) : null
+    if (!pe || !target) return
+    e.preventDefault()
+    const zone = dropZone(e, pe)
+    const id = dragChat
+    dragChat = null
+    app.classList.remove('dragging-chat')
+    hideHint()
+    const existing = leaves().find((l) => l.chat === id)
+    if (zone === 'center' || existing === target) {
+      if (existing) { focusLeaf(existing, { input: true }); return }
+      target.chat = id
+      await mountLeaf(target)
+      focusLeaf(target, { input: true })
+      return
+    }
+    if (existing) { removeLeaf(existing); dropPane(existing.uid) } // le chat deja ouvert ailleurs est deplace, pas duplique
+    const nl = splitLeaf(target, zone === 'left' || zone === 'right' ? 'row' : 'col', id, zone === 'left' || zone === 'top')
+    if (!nl) return
+    await mountLeaf(nl)
+    focusLeaf(nl, { input: true })
+    refillAllRecents()
+  })
+
+  // dossiers : cibles de depot dans la liste
+  const clearFolderOver = () => { for (const z of list.querySelectorAll('.drop-over')) z.classList.remove('drop-over') }
+  list.addEventListener('dragover', (e) => {
+    if (dragChat === null) return
+    const z = e.target instanceof Element ? e.target.closest('[data-drop-folder]') : null
+    if (!z) return
+    e.preventDefault()
+    e.dataTransfer.dropEffect = 'move'
+    if (!z.classList.contains('drop-over')) { clearFolderOver(); z.classList.add('drop-over') }
+  })
+  list.addEventListener('dragleave', (e) => { if (!list.contains(e.relatedTarget)) clearFolderOver() })
+  list.addEventListener('drop', async (e) => {
+    if (dragChat === null) return
+    const z = e.target instanceof Element ? e.target.closest('[data-drop-folder]') : null
+    if (!z) return
+    e.preventDefault()
+    const id = dragChat
+    dragChat = null
+    app.classList.remove('dragging-chat')
+    clearFolderOver()
+    const li = list.querySelector(`.chat-item[data-chat="${id}"]`)
+    const from = li && li.closest('.folder') ? li.closest('.folder').dataset.folder : ''
+    if (from === z.dataset.dropFolder) return
+    const r = await postParams(`${base}/chats/${id}/move`, { folder: z.dataset.dropFolder })
+    if (!r.ok) notify(r.error)
+    refreshSidebar()
+  })
+
+  // ==========================================================================================================================================
+  // La liste de gauche : mise a jour en direct, dossiers, ouverture d'un chat dans le volet actif
+  // ==========================================================================================================================================
+  let folds = new Set()
+  try { folds = new Set(JSON.parse(store.get(foldKey) || '[]').map(String)) } catch { /* illisible */ }
+  const applyFolds = () => {
+    for (const s of list.querySelectorAll('.folder[data-folder]')) {
+      const c = folds.has(s.dataset.folder)
+      s.classList.toggle('collapsed', c)
+      const b = s.querySelector('[data-fold]')
+      if (b) b.setAttribute('aria-expanded', String(!c))
+    }
+  }
+
+  list.addEventListener('click', (e) => {
+    const t = e.target instanceof Element ? e.target : null
+    if (!t) return
+    const fold = t.closest('[data-fold]')
+    if (fold) {
+      const id = fold.closest('.folder').dataset.folder
+      if (folds.has(id)) folds.delete(id); else folds.add(id)
+      store.set(foldKey, JSON.stringify([...folds]))
+      applyFolds()
+      return
+    }
+    const a = t.closest('.chat-item a')
+    if (a && e.button === 0 && !e.ctrlKey && !e.metaKey && !e.shiftKey && !e.altKey) {
+      const li = a.closest('.chat-item')
+      e.preventDefault()
+      app.classList.remove('show-list')
+      openChat(Number(li.dataset.chat))
+    }
+  })
+  list.addEventListener('submit', async (e) => {
+    const f = e.target
+    if (!(f instanceof HTMLFormElement) || !f.hasAttribute('data-sb')) return
+    e.preventDefault()
+    if (f.dataset.confirm && !window.confirm(f.dataset.confirm)) return
+    if (f.hasAttribute('data-new-chat')) {
+      const folder = f.querySelector('input[name="folder"]')
+      newChat(folder ? { folder: folder.value } : {})
+      return
+    }
+    const r = await postForm(f)
+    if (!r.ok) { notify(r.error); return }
+    const d = f.closest('details')
+    if (d) d.removeAttribute('open')
+    f.reset()
+    refreshSidebar()
+  })
+  // liste des chats repliable (grands ecrans) : l'etat est retenu
+  const listKey = 'rpm.chats.list'
+  const collapseBtn = app.querySelector('[data-collapse-list]')
+  const setCollapsed = (on) => {
+    app.classList.toggle('list-collapsed', on)
+    if (collapseBtn) {
+      collapseBtn.setAttribute('aria-expanded', on ? 'false' : 'true')
+      const t = on ? 'Afficher la liste des chats' : 'Replier la liste des chats'
+      collapseBtn.title = t; collapseBtn.setAttribute('aria-label', t)
+    }
+  }
+  if (collapseBtn) {
+    collapseBtn.addEventListener('click', () => { const on = !app.classList.contains('list-collapsed'); store.set(listKey, on ? '1' : '0'); setCollapsed(on) })
+    if (store.get(listKey) === '1') setCollapsed(true)
+  }
+  // bouton « Chats » des petits ecrans (present dans chaque volet, y compris ceux ajoutes apres coup)
+  app.addEventListener('click', (e) => { if (e.target instanceof Element && e.target.closest('[data-toggle-list]')) app.classList.toggle('show-list') })
+
+  // On ne remplace pas la liste pendant qu'on y tape ou qu'un menu y est ouvert (la saisie serait perdue).
+  const editing = () => {
+    const a = document.activeElement
+    return (list.contains(a) && /^(INPUT|SELECT|TEXTAREA)$/.test(a.tagName)) || !!list.querySelector('details[open]') || dragChat !== null
+  }
+  let lastList = list.innerHTML
+  let sbTimer = 0
+  let sbInflight = false
+  async function refreshSidebar() {
+    window.clearTimeout(sbTimer)
+    if (sbInflight) { sbTimer = window.setTimeout(refreshSidebar, 400); return }
+    sbInflight = true
+    let next = 5000
+    try {
+      const r = await fetch(`${base}/chats/sidebar`, { headers: { Accept: 'application/json' }, credentials: 'same-origin', cache: 'no-store' })
+      if (r.status === 401 || r.status === 302 || r.redirected) { location.reload(); return }
+      if (r.ok) {
+        const j = await r.json()
+        unread = j.unread || 0
+        if (j.list !== lastList && !editing()) {
+          list.innerHTML = j.list
+          lastList = j.list
+          applyFolds()
+          markSidebar()
+          refillAllRecents()
+        }
+        refreshTitle()
+        next = j.busy ? 2500 : 6000
+      } else next = 8000
+    } catch { next = 8000 } finally { sbInflight = false }
+    sbTimer = window.setTimeout(refreshSidebar, document.hidden ? 15000 : next)
+  }
+  document.addEventListener('visibilitychange', () => { if (!document.hidden) { refreshSidebar(); for (const p of panes.values()) p.poll() } })
+
+  // ==========================================================================================================================================
+  // Demarrage : disposition enregistree + chat de l'adresse
+  // ==========================================================================================================================================
+  const known = new Set(Array.from(list.querySelectorAll('.chat-item[data-chat]')).map((li) => Number(li.dataset.chat)))
+  const urlChat = Number(app.dataset.chat) || null
+  const serverPane = panesEl.querySelector('.chat-pane')
+  let saved = null
+  try { saved = JSON.parse(store.get(layoutKey) || 'null') } catch { /* illisible */ }
+  const revived = saved ? revive(saved.root, 0, known) : null
+  if (revived) root = revived
+  if (leaves().length > MAX_PANES) root = newLeaf(null)
+  // un meme chat ne s'ouvre qu'une fois
+  const seen = new Set()
+  for (const l of leaves()) { if (l.chat && seen.has(l.chat)) l.chat = null; else if (l.chat) seen.add(l.chat) }
+  const savedFocus = leaves().find((l) => saved && l.was === saved.focus) || leaves()[0]
+  let target = savedFocus
+  if (urlChat) {
+    target = leaves().find((l) => l.chat === urlChat)
+    if (!target) {
+      target = leaves().find((l) => !l.chat) || savedFocus // le chat de l'adresse prend un volet vide, sinon la place du volet actif
+      target.chat = urlChat
+    }
+  }
+  focusUid = target.uid
+  if (serverPane && !(urlChat && serverPane.dataset.chat === String(urlChat))) serverPane.remove() // volet de repli (sans JavaScript) : remplace par les volets reconstruits
+  const adopt = serverPane && serverPane.parentNode === panesEl ? serverPane : null
+  applyLayout()
+  for (const l of leaves()) mountLeaf(l, l === target ? adopt : undefined)
+  focusLeaf(target)
+  applyFolds()
+  markSidebar()
+  window.matchMedia('(max-width: 900px)').addEventListener('change', applyLayout)
+  sbTimer = window.setTimeout(refreshSidebar, 3000)
 })()

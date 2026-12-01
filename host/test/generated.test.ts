@@ -161,7 +161,7 @@ test('suppression du chat par la page : images generees supprimees', async () =>
   const t = await setup()
   const id = (await t.send()).j.images![0].id
   const r = await t.user(`/projects/${t.project.id}/chats/${t.chat.id}/delete`)
-  assert.equal(r.status, 303)
+  assert.equal(r.status, 200) // la page (Accept: JSON) recoit une reponse JSON ; sans JavaScript, une redirection (303)
   assert.equal(getGenerated(t.c.db, t.userId, id), undefined)
   assert.equal(readGenerated(id), null)
 })

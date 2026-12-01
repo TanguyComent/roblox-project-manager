@@ -158,7 +158,7 @@ export function appPage(title: string, v: Viewer, active: 'projects' | 'workers'
     <a class="rail-brand" href="/">${LOGO}<span>${esc(config.appName)}</span></a>
     <nav class="rail-nav">${link('/projects', 'Projets', 'projects')}${link('/workers', 'Workers', 'workers')}${link('/library', 'Bibliotheque', 'library')}${link('/models', 'Modeles 3D', 'models')}${link('/account', 'Compte', 'account')}</nav>
     <div class="rail-foot">
-      <span class="who">${esc(v.email)}</span>
+      <span class="who" title="${esc(v.email)}">${esc(v.email)}</span>
       <form method="post" action="/logout">${csrfField(v.csrf)}<button class="ghost" type="submit">Se deconnecter</button></form>
     </div>
   </aside>

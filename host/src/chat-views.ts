@@ -2,7 +2,7 @@
 // avec l'activite de l'IA (pensee, outils) et une zone de saisie avec choix du modele et de l'effort. Les fragments (liste, fil) sont aussi renvoyes par
 // l'endpoint « live » : la page se met a jour sans rechargement.
 import { isInline, type Attachment } from './attachments.ts'
-import { DEFAULT_TITLE, EFFORTS, MAX_PROMPT, MAX_TITLE, MODELS, type Chat, type ChatMessage, type ChatState } from './chats.ts'
+import { DEFAULT_TITLE, EFFORTS, MAX_FOLDER_NAME, MAX_PROMPT, MAX_TITLE, MODELS, type Chat, type ChatFolder, type ChatMessage, type ChatState } from './chats.ts'
 import { renderMarkdown } from './markdown.ts'
 import { generatedGalleryHtml } from './generated-views.ts'
 import type { GeneratedRow } from './generated.ts'
@@ -37,22 +37,65 @@ const STATE_LABEL: Record<ChatState, string> = {
 }
 const dot = (s: ChatState) => `<span class="dot ${s}" ${s === 'idle' ? 'aria-hidden="true"' : `role="img" aria-label="${esc(STATE_LABEL[s])}" title="${esc(STATE_LABEL[s])}"`}></span>`
 
-/** Colonne de gauche : projet, bouton « Nouveau chat » et liste des chats avec leur pastille d'etat. */
-export function chatListHtml(o: { project: Project; chats: Chat[]; activeId: number | null; csrf: string }) {
+const SPLIT_ICONS = {
+  right: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M12 4v16"/></svg>',
+  down: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M3 12h18"/></svg>',
+  folder: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 7a2 2 0 0 1 2-2h4l2 2.5h8a2 2 0 0 1 2 2V17a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>',
+  chevron: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m9 6 6 6-6 6"/></svg>',
+}
+
+/** Boutons de volet : diviser a droite / en dessous, fermer. Le meme balisage existe dans public/chat.js (volets vides). */
+const paneControls = `<button class="ghost icon" type="button" data-split="row" title="Diviser : un volet a droite" aria-label="Diviser : un volet a droite">${SPLIT_ICONS.right}</button><button class="ghost icon" type="button" data-split="col" title="Diviser : un volet en dessous" aria-label="Diviser : un volet en dessous">${SPLIT_ICONS.down}</button><button class="ghost icon" type="button" data-close title="Fermer ce volet" aria-label="Fermer ce volet">×</button>`
+
+/**
+ * Colonne de gauche : projet, « Nouveau chat », « Nouveau dossier », puis les dossiers (repliables ; on y depose des chats) et les chats sans dossier.
+ * `activeId` ne sert qu'au rendu sans JavaScript : la page marque ensuite elle-meme les chats ouverts dans les volets.
+ */
+export function chatListHtml(o: { project: Project; chats: Chat[]; folders: ChatFolder[]; activeId?: number | null; csrf: string }) {
   const p = o.project
-  const items = o.chats.map((c) => `
-    <li class="chat-item${c.id === o.activeId ? ' active' : ''}${c.state === 'unread' ? ' is-unread' : ''}">
-      <a href="/projects/${p.id}/chats/${c.id}"${c.id === o.activeId ? ' aria-current="page"' : ''}>
+  const base = `/projects/${p.id}`
+  const item = (c: Chat) => `
+    <li class="chat-item${c.id === o.activeId ? ' active' : ''}${c.state === 'unread' ? ' is-unread' : ''}" data-chat="${c.id}" draggable="true">
+      <a href="${base}/chats/${c.id}"${c.id === o.activeId ? ' aria-current="page"' : ''} draggable="false">
         ${dot(c.id === o.activeId && c.state === 'unread' ? 'idle' : c.state)}
         <span class="txt"><span class="t">${esc(c.title)}</span><span class="s">${esc(STATE_LABEL[c.state] || ago(c.updated_at))}${c.state !== 'idle' && c.state !== 'running' && c.state !== 'queued' ? ` · ${esc(ago(c.updated_at))}` : ''}</span></span>
       </a>
-    </li>`).join('')
+    </li>`
+  const inFolder = (f: ChatFolder) => o.chats.filter((c) => c.folder_id === f.id)
+  const folders = o.folders.map((f) => {
+    const chats = inFolder(f)
+    return `
+  <section class="folder" data-folder="${f.id}" data-drop-folder="${f.id}">
+    <div class="folder-head">
+      <button class="fold" type="button" data-fold aria-expanded="true" title="Replier / deplier">${SPLIT_ICONS.chevron}<span class="fico">${SPLIT_ICONS.folder}</span><span class="fname">${esc(f.name)}</span><span class="fcount">${chats.length}</span></button>
+      <form class="fnew" method="post" action="${base}/chats" data-sb data-new-chat>${csrfField(o.csrf)}<input type="hidden" name="folder" value="${f.id}"><button class="ghost icon" type="submit" title="Nouveau chat dans ce dossier" aria-label="Nouveau chat dans le dossier ${esc(f.name)}">+</button></form>
+      <details class="fmenu"><summary aria-label="Options du dossier ${esc(f.name)}">⋯</summary>
+        <div class="menu">
+          <form method="post" action="${base}/folders/${f.id}/rename" data-sb>${csrfField(o.csrf)}<label>Renommer <input type="text" name="name" maxlength="${MAX_FOLDER_NAME}" value="${esc(f.name)}" required></label><button type="submit">Enregistrer</button></form>
+          <hr>
+          <p class="muted small">Les chats du dossier ne sont pas supprimes : ils retournent a la racine.</p>
+          <form method="post" action="${base}/folders/${f.id}/delete" data-sb data-confirm="Supprimer le dossier « ${esc(f.name)} » ? Ses chats sont conserves.">${csrfField(o.csrf)}<button class="danger" type="submit">Supprimer le dossier</button></form>
+        </div>
+      </details>
+    </div>
+    <ul class="chat-items">${chats.length ? chats.map(item).join('') : '<li class="folder-empty">Glisse des chats ici.</li>'}</ul>
+  </section>`
+  }).join('')
+  const root = o.chats.filter((c) => !c.folder_id || !o.folders.some((f) => f.id === c.folder_id))
+  const rootBlock = o.chats.length || o.folders.length
+    ? `<div class="root-zone" data-drop-folder="">${o.folders.length ? `<p class="root-label">${root.length ? 'Sans dossier' : 'Sans dossier · rien ici'}</p>` : ''}${root.length ? `<ul class="chat-items">${root.map(item).join('')}</ul>` : ''}</div>`
+    : '<p class="chat-empty">Aucun chat pour ce projet.</p>'
   return `
   <div class="chat-list-head">
-    <div class="proj"><a href="/projects/${p.id}" title="Retour au projet">${esc(p.name)}</a><small>${o.chats.length} chat${o.chats.length > 1 ? 's' : ''} · <a href="/projects/${p.id}/context">Contexte</a></small></div>
-    <form method="post" action="/projects/${p.id}/chats">${csrfField(o.csrf)}<button class="primary" type="submit">+ Nouveau chat</button></form>
+    <div class="proj"><a href="${base}" title="Retour au projet">${esc(p.name)}</a><small>${o.chats.length} chat${o.chats.length > 1 ? 's' : ''} · <a href="${base}/context">Contexte</a></small></div>
+    <div class="newrow">
+      <form method="post" action="${base}/chats" data-sb data-new-chat>${csrfField(o.csrf)}<button class="primary" type="submit">+ Nouveau chat</button></form>
+      <details class="newfolder"><summary class="ghost" aria-label="Nouveau dossier" title="Nouveau dossier">${SPLIT_ICONS.folder}<span>+</span></summary>
+        <div class="menu"><form method="post" action="${base}/folders" data-sb>${csrfField(o.csrf)}<label>Nom du dossier <input type="text" name="name" maxlength="${MAX_FOLDER_NAME}" placeholder="Ex. : Interface" required></label><button type="submit">Creer le dossier</button></form></div>
+      </details>
+    </div>
   </div>
-  ${o.chats.length ? `<ul class="chat-items">${items}</ul>` : '<p class="chat-empty">Aucun chat pour ce projet.</p>'}`
+  <div class="chat-tree">${folders}${rootBlock}</div>`
 }
 
 const money = (n: number | null | undefined) => (typeof n === 'number' ? `${n.toFixed(n < 0.1 ? 3 : 2)} $` : '')
@@ -178,62 +221,73 @@ export function threadHtml(o: { files: Map<number, Attachment[]>; chatUrl: strin
 }
 
 export interface ChatPageData {
-  project: Project; chats: Chat[]; chat: Chat | null; files: Map<number, Attachment[]>; staged: Attachment[]; messages: ChatMessage[]; events: Map<number, JobEvent[]>; previews: Map<number, PreviewRow[]>; models: Map<number, ModelRow[]>; generated: Map<number, GeneratedRow[]>
+  project: Project; chats: Chat[]; folders: ChatFolder[]; chat: Chat | null; files: Map<number, Attachment[]>; staged: Attachment[]; messages: ChatMessage[]; events: Map<number, JobEvent[]>; previews: Map<number, PreviewRow[]>; models: Map<number, ModelRow[]>; generated: Map<number, GeneratedRow[]>
   hasProjectRepo: boolean; noWorker: boolean; pending: boolean; error?: string
 }
 
-export function chatPage(o: Viewer & ChatPageData) {
+/**
+ * Un volet : l'en-tete d'un chat (titre, branche, options), sa conversation et sa zone de saisie. Sans chat, un volet d'accueil. La page en contient un ou
+ * plusieurs (voir public/chat.js) : rien ici ne depend de l'unicite (pas d'identifiant, tout passe par des classes et des attributs data-*).
+ */
+const switchBar = `<button class="switch-bar" type="button" data-switch aria-label="Changer de chat" title="Changer de chat"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="6.5"/><path d="m20 20-4.2-4.2"/></svg><span>Chercher un chat…</span></button>`
+
+export function chatPaneHtml(o: ChatPageData & { csrf: string }) {
   const p = o.project
   const c = o.chat
-  const list = chatListHtml({ project: p, chats: o.chats, activeId: c?.id ?? null, csrf: o.csrf })
   const select = (name: string, label: string, options: { value: string; label: string }[], current: string | null) =>
     `<select name="${name}" aria-label="${label}">${options.map((x) => `<option value="${esc(x.value)}"${(current ?? '') === x.value ? ' selected' : ''}>${esc(x.label)}</option>`).join('')}</select>`
 
-  let main: string
   if (!c) {
-    main = `<section class="chat-main">
-      <header class="chat-head"><div class="ttl"><h1>Chats IA</h1></div><div class="tools"><button class="ghost toggle-list" type="button" data-toggle-list>Chats</button></div></header>
+    return `<section class="chat-pane empty" data-pending="false">
+      <header class="chat-head"><div class="ttl"><h1>Chats IA</h1></div>${switchBar}<div class="tools"><button class="ghost toggle-list" type="button" data-toggle-list>Chats</button><div class="pane-ctl">${paneControls}</div></div></header>
       <div class="messages"><div class="thread"><div class="hello"><h2>Discute avec l'IA sur « ${esc(p.name)} »</h2>
         <p>Chaque chat a sa propre branche git et tourne sur l'un de tes Workers avec Claude Code.</p>
-        <form method="post" action="/projects/${p.id}/chats">${csrfField(o.csrf)}<button class="primary" type="submit">+ Creer le premier chat</button></form></div></div></div>
+        <form method="post" action="/projects/${p.id}/chats" data-new-chat>${csrfField(o.csrf)}<button class="primary" type="submit">+ Creer le premier chat</button></form></div></div></div>
     </section>`
-  } else {
-    const base = `/projects/${p.id}/chats/${c.id}`
-    main = `<section class="chat-main">
+  }
+  const base = `/projects/${p.id}/chats/${c.id}`
+  const folderOptions = `<option value="">Aucun (a la racine)</option>${o.folders.map((f) => `<option value="${f.id}"${c.folder_id === f.id ? ' selected' : ''}>${esc(f.name)}</option>`).join('')}`
+  return `<section class="chat-pane" data-chat="${c.id}" data-title="${esc(c.title)}" data-live="${base}/live" data-base="${base}" data-pending="${o.pending}">
       <header class="chat-head">
         <div class="ttl">
           <h1>${esc(c.title)}</h1>
-          <div class="meta"><span class="chip" id="chat-cost" title="Cout estime cumule des reponses de ce chat (estimation du CLI Claude Code ; sur abonnement, ce sont tes limites d'usage qui sont consommees)"${chatCostLabel(o.messages) ? '' : ' hidden'}>${esc(chatCostLabel(o.messages))}</span>${c.branch_open
+          <div class="meta"><span class="chip chat-cost" title="Cout estime cumule des reponses de ce chat (estimation du CLI Claude Code ; sur abonnement, ce sont tes limites d'usage qui sont consommees)"${chatCostLabel(o.messages) ? '' : ' hidden'}>${esc(chatCostLabel(o.messages))}</span>${c.branch_open
             ? `<span class="chip" title="Branche de travail du projet, ouverte par l'IA">${I.branch}${esc(c.branch)}</span>`
             : '<span class="chip accent" title="Dossier libre de ce chat : l\'IA y discute et y imagine des interfaces. Aucune branche, rien n\'est pousse sur GitHub tant que le projet n\'est pas modifie.">Atelier</span>'}${c.worker_name ? `<span class="chip" title="Worker qui detient ce chat">${I.worker}${esc(c.worker_name)}</span>` : ''}</div>
         </div>
+        ${switchBar}
         <div class="tools">
           <button class="ghost toggle-list" type="button" data-toggle-list>Chats</button>
-          <details><summary aria-label="Options du chat">⋯</summary>
+          <details class="pane-menu"><summary aria-label="Options du chat">⋯</summary>
             <div class="menu">
-              <form method="post" action="${base}/rename">${csrfField(o.csrf)}
+              <form method="post" action="${base}/rename" data-act="rename">${csrfField(o.csrf)}
                 <label>Renommer <input type="text" name="title" maxlength="${MAX_TITLE}" value="${esc(c.title === DEFAULT_TITLE ? '' : c.title)}" placeholder="${esc(c.title)}" required></label>
                 <button type="submit">Enregistrer</button>
               </form>
               <hr>
+              <form method="post" action="${base}/move" data-act="move">${csrfField(o.csrf)}
+                <label>Dossier <select name="folder" data-folders>${folderOptions}</select></label>
+                <button type="submit">Deplacer</button>
+              </form>
+              <hr>
               <p class="muted small">Supprime le chat de ce site.${c.branch_open ? ` La branche <code>${esc(c.branch)}</code> reste sur GitHub.` : " Son atelier est supprime du Worker au prochain nettoyage."}</p>
-              <form method="post" action="${base}/delete">${csrfField(o.csrf)}<button class="danger" type="submit">Supprimer ce chat</button></form>
+              <form method="post" action="${base}/delete" data-act="delete" data-confirm="Supprimer ce chat ? Cette action est definitive.">${csrfField(o.csrf)}<button class="danger" type="submit">Supprimer ce chat</button></form>
             </div>
           </details>
+          <div class="pane-ctl">${paneControls}</div>
         </div>
       </header>
-      <div class="messages" id="messages">${threadHtml({ files: o.files, chatUrl: base, messages: o.messages, events: o.events, previews: o.previews, models: o.models, generated: o.generated, noWorker: o.noWorker, workerName: c.worker_name })}</div>
+      <div class="messages">${threadHtml({ files: o.files, chatUrl: base, messages: o.messages, events: o.events, previews: o.previews, models: o.models, generated: o.generated, noWorker: o.noWorker, workerName: c.worker_name })}</div>
       <div class="composer-wrap">
-        <div class="composer-error" id="composer-error">${alert(o.error)}</div>
-        <form class="composer" id="composer" method="post" action="${base}/messages" autocomplete="off" data-attach="${base}/attachments" data-csrf="${esc(o.csrf)}">
+        <div class="composer-error">${alert(o.error)}</div>
+        <form class="composer" method="post" action="${base}/messages" autocomplete="off" data-attach="${base}/attachments" data-csrf="${esc(o.csrf)}">
           ${csrfField(o.csrf)}
-          <input type="hidden" name="attachments" id="attachments" value="${o.staged.map((a) => a.id).join(',')}">
-          <div class="attach-staged" id="attach-staged">${stagedHtml(o.staged, base)}</div>
-          <label class="sr" for="prompt">Message</label>
-          <textarea id="prompt" name="prompt" rows="1" maxlength="${MAX_PROMPT}" placeholder="Pose une question, decris une interface a imaginer, ou demande une modification du projet…"${o.pending ? ' disabled' : ''}></textarea>
+          <input type="hidden" name="attachments" value="${o.staged.map((a) => a.id).join(',')}">
+          <div class="attach-staged">${stagedHtml(o.staged, base)}</div>
+          <textarea name="prompt" rows="1" maxlength="${MAX_PROMPT}" aria-label="Message" placeholder="Pose une question, decris une interface a imaginer, ou demande une modification du projet…"${o.pending ? ' disabled' : ''}></textarea>
           <div class="composer-bar">
-            <input type="file" id="file-input" multiple hidden>
-            <button class="attach ghost" type="button" id="attach-btn" aria-label="Joindre des fichiers" title="Joindre des fichiers (ou glisser-deposer, ou coller une image)">${I.clip}</button>
+            <input type="file" class="file-input" multiple hidden>
+            <button class="attach ghost" type="button" aria-label="Joindre des fichiers" title="Joindre des fichiers (ou glisser-deposer, ou coller une image)">${I.clip}</button>
             ${select('model', 'Modele', MODELS, c.model)}
             ${select('effort', 'Effort de reflexion', EFFORTS, c.effort)}
             <span class="spacer"></span>
@@ -244,11 +298,18 @@ export function chatPage(o: Viewer & ChatPageData) {
         </form>
       </div>
     </section>`
-  }
+}
 
+export function chatPage(o: Viewer & ChatPageData) {
+  const p = o.project
+  const c = o.chat
+  const list = chatListHtml({ project: p, chats: o.chats, folders: o.folders, activeId: c?.id ?? null, csrf: o.csrf })
   return appPage(c ? `${c.title} · ${p.name}` : `Chats IA · ${p.name}`, o, 'projects', `
-<div class="chat-app" id="chat-app" data-live="${c ? `/projects/${p.id}/chats/${c.id}/live` : ''}" data-pending="${o.pending}">
-  <aside class="chat-list" id="chat-list" aria-label="Chats du projet">${list}</aside>
-  ${main}
+<div class="chat-app" id="chat-app" data-project="${p.id}" data-pname="${esc(p.name)}" data-base="/projects/${p.id}" data-csrf="${esc(o.csrf)}" data-chat="${c?.id ?? ''}">
+  <aside class="chat-list" aria-label="Chats du projet">
+    <div class="list-bar"><span>Chats</span><button class="list-collapse" type="button" data-collapse-list aria-expanded="true" aria-label="Replier la liste des chats" title="Replier la liste des chats"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m15 6-6 6 6 6"/></svg></button></div>
+    <div class="chat-list-body" id="chat-list">${list}</div>
+  </aside>
+  <div class="chat-panes" id="chat-panes" data-count="1">${chatPaneHtml(o)}</div>
 </div>`, { full: true, scripts: ['chat.js', 'model-modal.js', 'image-modal.js'] })
 }

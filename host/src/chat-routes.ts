@@ -2,10 +2,10 @@
 // et un endpoint « live » que la page interroge pour se mettre a jour sans rechargement.
 import type { Context, Hono } from 'hono'
 import type { Env } from './app.ts'
-import { chatCostLabel, chatListHtml, chatPage, threadHtml } from './chat-views.ts'
+import { chatCostLabel, chatListHtml, chatPage, chatPaneHtml, threadHtml } from './chat-views.ts'
 import {
-  DEFAULT_TITLE, MAX_PROMPT, allJobIds, activityByJob, addExchange, createChat, deleteChat, effortOk, getChat, hasPendingReply, listChats, listMessages, markSeen, modelOk,
-  pendingJobIds, renameChat, setChatPrefs, syncChat, titleFromFirstMessage, titleProblem, type Chat,
+  DEFAULT_TITLE, MAX_PROMPT, allJobIds, activityByJob, addExchange, createChatIn, createFolder, deleteChat, deleteFolder, effortOk, getChat, getFolder, hasPendingReply, listChats, listFolders, searchChats, SEARCH_LIMIT,
+  listMessages, markSeen, modelOk, moveChat, pendingJobIds, renameChat, renameFolder, setChatPrefs, syncChat, titleFromFirstMessage, titleProblem, type Chat,
 } from './chats.ts'
 import {
   AttachmentError, attachToMessage, attachmentsForMessages, chatAttachments, deleteChatAttachments, deleteStaged, getAttachment, isInline, listStaged, readBytes, saveStaged, stagedByIds,
@@ -85,7 +85,7 @@ export function chatRoutes(app: Hono<Env>, ctx: Ctx) {
     const pendingMsg = messages.find((m) => m.status === 'pending')
     const pending = !!pendingMsg
     const noWorker = !!pendingMsg && pendingMsg.job_status === 'queued' && !!chat && !hub.hasCapable(a.user.id, CHAT_REQUIRES, chat.worker_id)
-    return { chats, chat, messages, files, staged, events, models, generated, previews, pending, noWorker, hasProjectRepo: !!project.github_repo }
+    return { chats, folders: listFolders(db, project.id), chat, messages, files, staged, events, models, generated, previews, pending, noWorker, hasProjectRepo: !!project.github_repo }
   }
 
   const renderPage = (c: Context, a: Auth, project: Project, activeId: number | null, error?: string, status: Status = 200) => {
@@ -107,15 +107,89 @@ export function chatRoutes(app: Hono<Env>, ctx: Ctx) {
     if ('res' in g) return g.res
     const title = g.f.s('title').trim() || DEFAULT_TITLE
     const problem = titleProblem(title)
-    if (problem) return renderPage(c, g.a, g.project, null, problem, 400)
-    const chat = createChat(db, g.project.id, title)
-    return c.redirect(`/projects/${g.project.id}/chats/${chat.id}`, 303)
+    if (problem) return wantsJson(c) ? c.json({ error: problem }, 400) : renderPage(c, g.a, g.project, null, problem, 400)
+    const folder = /^\d{1,12}$/.test(g.f.s('folder')) ? Number(g.f.s('folder')) : null // dossier inconnu : le chat reste a la racine
+    const chat = createChatIn(db, g.project.id, title, folder)
+    return wantsJson(c) ? c.json({ ok: true, id: chat.id }) : c.redirect(`/projects/${g.project.id}/chats/${chat.id}`, 303)
+  })
+
+  // Liste de gauche seule (dossiers compris), interrogee par la page : elle ne depend pas du chat ouvert, la page marque elle-meme les chats ouverts.
+  app.get('/projects/:id{[0-9]+}/chats/sidebar', async (c) => {
+    const g = await guard(c)
+    if ('res' in g) return g.res
+    const chats = syncProject(g.a, g.project, null)
+    c.header('Cache-Control', 'no-store')
+    return c.json({
+      list: chatListHtml({ project: g.project, chats, folders: listFolders(db, g.project.id), csrf: g.a.session.csrf }),
+      busy: chats.some((x) => x.state === 'running' || x.state === 'queued'),
+      unread: chats.filter((x) => x.state === 'unread').length,
+      ids: chats.map((x) => x.id),
+    })
+  })
+
+  // Changer de chat depuis la barre d'un volet : les chats les plus recemment crees, filtres par mot-cle (20 au plus)
+  app.get('/projects/:id{[0-9]+}/chats/search', async (c) => {
+    const g = await guard(c)
+    if ('res' in g) return g.res
+    c.header('Cache-Control', 'no-store')
+    const q = (c.req.query('q') ?? '').slice(0, 80)
+    return c.json({ chats: searchChats(db, g.project.id, q), limit: SEARCH_LIMIT })
+  })
+
+  // --- dossiers de chats : creer, renommer, supprimer (les chats retournent a la racine) ; ranger un chat -------------------------------
+  const done = (c: Context, project: Project, extra: Record<string, unknown> = {}) =>
+    (wantsJson(c) ? c.json({ ok: true, ...extra }) : c.redirect(`/projects/${project.id}/chats`, 303))
+  const refuse = (c: Context, a: Auth, project: Project, error: string) =>
+    (wantsJson(c) ? c.json({ error }, 400) : renderPage(c, a, project, null, error, 400))
+  const folderOf = (c: Context, project: Project) => { const fid = intParam(c, 'fid'); return fid === null ? undefined : getFolder(db, project.id, fid) }
+  const noFolder = (c: Context) => (wantsJson(c) ? c.json({ error: 'Dossier introuvable.' }, 404) : c.text('Dossier introuvable', 404))
+
+  app.post('/projects/:id{[0-9]+}/folders', async (c) => {
+    const g = await guard(c, { post: true })
+    if ('res' in g) return g.res
+    const r = createFolder(db, g.project.id, g.f.s('name').trim())
+    return typeof r === 'string' ? refuse(c, g.a, g.project, r) : done(c, g.project, { id: r.id })
+  })
+
+  app.post('/projects/:id{[0-9]+}/folders/:fid{[0-9]+}/rename', async (c) => {
+    const g = await guard(c, { post: true })
+    if ('res' in g) return g.res
+    const folder = folderOf(c, g.project)
+    if (!folder) return noFolder(c)
+    const problem = renameFolder(db, g.project.id, folder.id, g.f.s('name').trim())
+    return problem ? refuse(c, g.a, g.project, problem) : done(c, g.project)
+  })
+
+  app.post('/projects/:id{[0-9]+}/folders/:fid{[0-9]+}/delete', async (c) => {
+    const g = await guard(c, { post: true })
+    if ('res' in g) return g.res
+    const folder = folderOf(c, g.project)
+    if (!folder) return noFolder(c)
+    deleteFolder(db, g.project.id, folder.id)
+    return done(c, g.project)
+  })
+
+  app.post('/projects/:id{[0-9]+}/chats/:cid{[0-9]+}/move', async (c) => {
+    const g = await guard(c, { post: true, chat: true })
+    if ('res' in g) return g.res
+    const raw = g.f.s('folder')
+    if ((raw !== '' && !/^\d{1,12}$/.test(raw)) || !moveChat(db, g.project.id, g.chat!.id, raw === '' ? null : Number(raw))) return refuse(c, g.a, g.project, 'Dossier inconnu.')
+    return wantsJson(c) ? c.json({ ok: true }) : c.redirect(`/projects/${g.project.id}/chats/${g.chat!.id}`, 303)
   })
 
   app.get('/projects/:id{[0-9]+}/chats/:cid{[0-9]+}', async (c) => {
     const g = await guard(c, { chat: true })
     if ('res' in g) return g.res
     return renderPage(c, g.a, g.project, g.chat!.id)
+  })
+
+  // Un volet entier (en-tete, conversation, saisie) pour l'ouvrir dans la page sans la recharger (voir public/chat.js).
+  app.get('/projects/:id{[0-9]+}/chats/:cid{[0-9]+}/pane', async (c) => {
+    const g = await guard(c, { chat: true })
+    if ('res' in g) return g.res
+    const s = snapshot(g.a, g.project, g.chat!.id)
+    c.header('Cache-Control', 'no-store')
+    return c.json({ html: chatPaneHtml({ ...viewer(g.a), project: g.project, ...s }) })
   })
 
   // Fragments HTML + etat, interroges par la page (voir public/chat.js).
@@ -125,7 +199,6 @@ export function chatRoutes(app: Hono<Env>, ctx: Ctx) {
     const s = snapshot(g.a, g.project, g.chat!.id)
     c.header('Cache-Control', 'no-store')
     return c.json({
-      list: chatListHtml({ project: g.project, chats: s.chats, activeId: g.chat!.id, csrf: g.a.session.csrf }),
       thread: threadHtml({ files: s.files, chatUrl: `/projects/${g.project.id}/chats/${g.chat!.id}`, messages: s.messages, events: s.events, previews: s.previews, models: s.models, generated: s.generated, noWorker: s.noWorker, workerName: s.chat?.worker_name ?? null }),
       pending: s.pending,
       busy: s.chats.some((x) => x.state === 'running' || x.state === 'queued'),
@@ -233,8 +306,9 @@ export function chatRoutes(app: Hono<Env>, ctx: Ctx) {
     if ('res' in g) return g.res
     const title = g.f.s('title').trim()
     const problem = titleProblem(title)
-    if (problem) return renderPage(c, g.a, g.project, g.chat!.id, problem, 400)
+    if (problem) return wantsJson(c) ? c.json({ error: problem }, 400) : renderPage(c, g.a, g.project, g.chat!.id, problem, 400)
     renameChat(db, g.project.id, g.chat!.id, title) // la branche ne change pas : elle est deja liee au travail pousse
+    if (wantsJson(c)) return c.json({ ok: true, title })
     return c.redirect(`/projects/${g.project.id}/chats/${g.chat!.id}`, 303)
   })
 
@@ -247,6 +321,7 @@ export function chatRoutes(app: Hono<Env>, ctx: Ctx) {
     deleteGeneratedOfChat(db, g.chat!.id) // images generees (celles ajoutees a la bibliotheque y restent)
     deleteChatAttachments(db, g.chat!.id)
     deleteChat(db, g.project.id, g.chat!.id)
+    if (wantsJson(c)) return c.json({ ok: true })
     return c.redirect(`/projects/${g.project.id}/chats`, 303)
   })
 }
