@@ -1,0 +1,81 @@
+// Places de test des chats. La reserve d'un projet = ses experiences « Bench » ; DEVELOP (l'experience « Dev ») est la reference 3D.
+// Trois etats :
+//   available  aucune ligne : n'importe quel chat peut la reserver ;
+//   working    une IA y travaille (pendant un tour de son chat) : jamais reservable ;
+//   testing    l'IA a fini et l'utilisateur teste : seul le chat qui l'y a mise peut la reprendre (il a recu un retour), l'utilisateur peut la liberer.
+// Reserver la passe en working ; a la liberation, l'IA choisit testing ou available ; un tour qui se termine sans liberation la rend available.
+// Filet de securite : une place working dont le chat n'a plus aucune tache en cours (Worker plante...) est consideree comme disponible.
+import type { Db } from './db.ts'
+import type { Experience } from './projects.ts'
+
+export type LeaseSource = 'develop' | 'template'
+export type LeaseState = 'working' | 'testing'
+export type BenchState = 'available' | LeaseState
+export interface Lease { experience_id: number; chat_id: number; state: LeaseState; source: LeaseSource; leased_at: number; updated_at: number }
+export interface BenchEntry { experience: Experience; lease: (Lease & { chat_title: string; three_d: boolean }) | null; state: BenchState }
+
+/** Condition SQL : le chat du bail `l` a une reponse en cours (sinon un bail « working » est perime). */
+const CHAT_BUSY = `EXISTS (SELECT 1 FROM chat_messages m JOIN jobs j ON j.id = m.job_id WHERE m.chat_id = l.chat_id AND j.status IN ('queued', 'running'))`
+
+/** Supprime les baux « working » perimes du projet (le tour de leur chat s'est termine sans liberer la place). */
+function dropStale(db: Db, projectId: number) {
+  db.prepare(`DELETE FROM place_leases AS l WHERE l.state = 'working' AND NOT ${CHAT_BUSY} AND l.experience_id IN (SELECT id FROM experiences WHERE project_id = ?)`).run(projectId)
+}
+
+/** Les bancs d'essai du projet et leur etat. */
+export function listBenches(db: Db, projectId: number): BenchEntry[] {
+  dropStale(db, projectId)
+  const rows = db.prepare(`SELECT e.*, l.chat_id, l.state AS lease_state, l.source, l.leased_at, l.updated_at, c.title AS chat_title, c.three_d
+    FROM experiences e LEFT JOIN place_leases l ON l.experience_id = e.id LEFT JOIN chats c ON c.id = l.chat_id
+    WHERE e.project_id = ? AND e.kind = 'bench' ORDER BY e.id`).all(projectId) as unknown as (Experience & { chat_id: number | null; lease_state: LeaseState; source: LeaseSource; leased_at: number; updated_at: number; chat_title: string; three_d: number })[]
+  return rows.map(({ chat_id, lease_state, source, leased_at, updated_at, chat_title, three_d, ...experience }) => {
+    const lease = chat_id === null ? null : { experience_id: experience.id, chat_id, state: lease_state, source, leased_at, updated_at, chat_title, three_d: three_d === 1 }
+    return { experience, lease, state: lease ? lease.state : 'available' }
+  })
+}
+
+/** Le bail d'un chat (working ou testing) et sa place. */
+export function leaseOfChat(db: Db, chatId: number): (Lease & { experience: Experience }) | undefined {
+  const r = db.prepare('SELECT * FROM place_leases WHERE chat_id = ?').get(chatId) as unknown as Lease | undefined
+  if (!r) return undefined
+  return { ...r, experience: db.prepare('SELECT * FROM experiences WHERE id = ?').get(r.experience_id) as unknown as Experience }
+}
+
+/**
+ * Reserve une place disponible pour le chat et la passe en working (avant la publication : deux chats ne peuvent pas prendre la meme).
+ * null : aucune place disponible.
+ */
+export function reserveBench(db: Db, projectId: number, chatId: number, source: LeaseSource, now = Date.now()): Experience | null {
+  db.exec('BEGIN IMMEDIATE')
+  try {
+    dropStale(db, projectId)
+    const free = db.prepare(`SELECT e.* FROM experiences e WHERE e.project_id = ? AND e.kind = 'bench' AND NOT EXISTS (SELECT 1 FROM place_leases l WHERE l.experience_id = e.id) ORDER BY e.id LIMIT 1`).get(projectId) as unknown as Experience | undefined
+    if (free) db.prepare("INSERT INTO place_leases (experience_id, chat_id, state, source, leased_at, updated_at) VALUES (?, ?, 'working', ?, ?, ?)").run(free.id, chatId, source, now, now)
+    db.exec('COMMIT')
+    return free ?? null
+  } catch (e) { db.exec('ROLLBACK'); throw e }
+}
+
+/** Change l'etat du bail du chat (testing -> working quand il reprend sa place ; working -> testing a la liberation). */
+export function setLeaseState(db: Db, chatId: number, state: LeaseState, now = Date.now()): boolean {
+  return Number(db.prepare('UPDATE place_leases SET state = ?, updated_at = ? WHERE chat_id = ?').run(state, now, chatId).changes) > 0
+}
+
+/** Rend la place du chat disponible ; renvoie la place liberee. */
+export function releaseChatLease(db: Db, chatId: number): Experience | null {
+  const l = leaseOfChat(db, chatId)
+  if (!l) return null
+  db.prepare('DELETE FROM place_leases WHERE chat_id = ?').run(chatId)
+  return l.experience
+}
+
+/** L'utilisateur libere une place en test (une place working appartient a l'IA qui y travaille : on n'y touche pas). */
+export function releaseTestingBench(db: Db, projectId: number, experienceId: number): boolean {
+  return Number(db.prepare("DELETE FROM place_leases WHERE state = 'testing' AND experience_id = ? AND experience_id IN (SELECT id FROM experiences WHERE project_id = ?)").run(experienceId, projectId).changes) > 0
+}
+
+/** Pilule « Modifications 3D » d'un chat. */
+export function setThreeD(db: Db, projectId: number, chatId: number, on: boolean): boolean {
+  return Number(db.prepare('UPDATE chats SET three_d = ? WHERE id = ? AND project_id = ?').run(on ? 1 : 0, chatId, projectId).changes) > 0
+}
+export const isThreeD = (db: Db, chatId: number) => (db.prepare('SELECT three_d FROM chats WHERE id = ?').get(chatId) as { three_d: number } | undefined)?.three_d === 1

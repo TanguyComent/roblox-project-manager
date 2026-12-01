@@ -117,3 +117,31 @@ export function hostVaultApi(hostUrl: string, token: string, jobId: number, fetc
     },
   }
 }
+
+/** Places de test (outil test_place) : reservation (avec le Template.rbxl de la branche en corps binaire, ou rien), etat 3D, liberation. */
+export function hostPlacesApi(hostUrl: string, token: string, jobId: number, fetchImpl: typeof fetch = fetch): import('./place-tools.ts').PlacesApi {
+  const withJob = (path: string) => { const u = new URL(path, hostUrl); u.searchParams.set('jobId', String(jobId)); return u }
+  const fail = async (res: Response) => {
+    const body = (await res.json().catch(() => ({}))) as { error?: unknown }
+    return new Error(typeof body.error === 'string' ? body.error : `refuse par le Host (${res.status})`)
+  }
+  return {
+    async lease(template) {
+      // la publication sur Roblox peut prendre un moment (telechargement de DEVELOP, envoi, traitement)
+      const res = await fetchImpl(withJob('/api/worker/place-lease'), {
+        method: 'POST', headers: { 'Content-Type': 'application/octet-stream', Authorization: `Bearer ${token}` }, body: template ? new Uint8Array(template) : new Uint8Array(0), signal: AbortSignal.timeout(600_000),
+      })
+      if (!res.ok) throw await fail(res)
+      return (await res.json()) as Record<string, unknown>
+    },
+    async snapshot() {
+      const res = await fetchImpl(withJob('/api/worker/place-snapshot'), { headers: { Authorization: `Bearer ${token}` }, signal: AbortSignal.timeout(600_000) })
+      if (res.status === 204 || res.status === 404) return null // pas de modifications 3D, ou pas de place louee
+      if (!res.ok) throw await fail(res)
+      return Buffer.from(await res.arrayBuffer())
+    },
+    // en test, le Host publie la place (et attend que Roblox voie Studio ferme) : jusqu'a quelques minutes
+    release: (state) => hostJson(new URL('/api/worker/place-release', hostUrl), token, { method: 'POST', body: { jobId, state }, timeoutMs: 600_000 }, fetchImpl),
+    async mark3d() { await hostJson(new URL('/api/worker/place-3d', hostUrl), token, { method: 'POST', body: { jobId }, timeoutMs: 30_000 }, fetchImpl) },
+  }
+}

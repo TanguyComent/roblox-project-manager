@@ -23,6 +23,8 @@ export interface JobContext {
   vaultApi?: import('./vault-tools.ts').VaultApi
   /** Images generees par Codex : depot au Host, images validees par l'utilisateur (outils image_generate, image_reference). */
   imageApi?: import('./image-tools.ts').ImageApi
+  /** Places de test du projet (outil test_place) : location, etat 3D, liberation. */
+  placesApi?: import('./place-tools.ts').PlacesApi
   uploadPreview?(dir: string | null, meta: import('./preview.ts').PreviewMeta): Promise<string>
 }
 export type JobHandler = (ctx: JobContext) => Promise<unknown>

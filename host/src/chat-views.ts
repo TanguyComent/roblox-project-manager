@@ -223,6 +223,8 @@ export function threadHtml(o: { files: Map<number, Attachment[]>; chatUrl: strin
 export interface ChatPageData {
   project: Project; chats: Chat[]; folders: ChatFolder[]; chat: Chat | null; files: Map<number, Attachment[]>; staged: Attachment[]; messages: ChatMessage[]; events: Map<number, JobEvent[]>; previews: Map<number, PreviewRow[]>; models: Map<number, ModelRow[]>; generated: Map<number, GeneratedRow[]>
   hasProjectRepo: boolean; noWorker: boolean; pending: boolean; error?: string
+  /** Place de test louee par le chat affiche. */
+  lease?: { label: string; placeId: number; state: 'working' | 'testing' } | null
 }
 
 /**
@@ -253,7 +255,7 @@ export function chatPaneHtml(o: ChatPageData & { csrf: string }) {
           <h1>${esc(c.title)}</h1>
           <div class="meta"><span class="chip chat-cost" title="Cout estime cumule des reponses de ce chat (estimation du CLI Claude Code ; sur abonnement, ce sont tes limites d'usage qui sont consommees)"${chatCostLabel(o.messages) ? '' : ' hidden'}>${esc(chatCostLabel(o.messages))}</span>${c.branch_open
             ? `<span class="chip" title="Branche de travail du projet, ouverte par l'IA">${I.branch}${esc(c.branch)}</span>`
-            : '<span class="chip accent" title="Dossier libre de ce chat : l\'IA y discute et y imagine des interfaces. Aucune branche, rien n\'est pousse sur GitHub tant que le projet n\'est pas modifie.">Atelier</span>'}${c.worker_name ? `<span class="chip" title="Worker qui detient ce chat">${I.worker}${esc(c.worker_name)}</span>` : ''}</div>
+            : '<span class="chip accent" title="Dossier libre de ce chat : l\'IA y discute et y imagine des interfaces. Aucune branche, rien n\'est pousse sur GitHub tant que le projet n\'est pas modifie.">Atelier</span>'}${c.three_d ? `<span class="chip accent" title="Modifications 3D : quand l'IA libere sa place de test, l'etat de la place est sauvegarde dans Template.rbxl sur sa branche (sa prochaine place repartira de cet etat au lieu de DEVELOP).">Modifications 3D</span>` : ''}${o.lease ? `<a class="chip${o.lease.state === 'testing' ? ' accent' : ''}" href="/projects/${p.id}" title="${o.lease.state === 'testing' ? "Place de test a tester : l'IA a fini ses modifications (place " + o.lease.placeId + ')' : "Place de test sur laquelle l'IA travaille (place " + o.lease.placeId + ')'}">${o.lease.state === 'testing' ? 'A tester' : 'Place'} : ${esc(o.lease.label)}</a>` : ''}${c.worker_name ? `<span class="chip" title="Worker qui detient ce chat">${I.worker}${esc(c.worker_name)}</span>` : ''}</div>
         </div>
         ${switchBar}
         <div class="tools">
@@ -268,6 +270,11 @@ export function chatPaneHtml(o: ChatPageData & { csrf: string }) {
               <form method="post" action="${base}/move" data-act="move">${csrfField(o.csrf)}
                 <label>Dossier <select name="folder" data-folders>${folderOptions}</select></label>
                 <button type="submit">Deplacer</button>
+              </form>
+              <hr>
+              <form method="post" action="${base}/three-d" data-act="three-d">${csrfField(o.csrf)}<input type="hidden" name="on" value="${c.three_d ? '0' : '1'}">
+                <p class="muted small">${c.three_d ? "Modifications 3D actives : a la liberation de sa place de test, l'IA en sauvegarde l'etat dans Template.rbxl sur sa branche." : "Active-le si ce chat modifie l'environnement 3D : a la liberation de sa place de test, l'IA en sauvegardera l'etat dans Template.rbxl sur sa branche."}</p>
+                <button type="submit">${c.three_d ? 'Desactiver les modifications 3D' : 'Activer les modifications 3D'}</button>
               </form>
               <hr>
               <p class="muted small">Supprime le chat de ce site.${c.branch_open ? ` La branche <code>${esc(c.branch)}</code> reste sur GitHub.` : " Son atelier est supprime du Worker au prochain nettoyage."}</p>

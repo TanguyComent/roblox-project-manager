@@ -1,6 +1,7 @@
 // L'« agent » : ce que l'interface locale pilote (configuration, connexion au Host, journal). Aucune dependance reseau ici hormis le Worker.
 import { DEFAULT_ENV_PATH, readConfig, readWorkspace, workspaceProblem, writeConfig, writeWorkspace } from './config.ts'
 import { aiHandlers } from './ai.ts'
+import { createStudioMcp, studioMcpCommand } from './studio-mcp.ts'
 import { libraryHandlers } from './library.ts'
 import { ToolServer } from './tools.ts'
 import { createGit, type RegistryView, type SweepResult } from './git.ts'
@@ -51,7 +52,10 @@ export function createAgent(o: { envPath?: string; version: string; info: Record
   let current: RunningWorker | null = null
   const gitInstance = createGit({ workspace: () => readWorkspace(envPath), ...o.git })
   const toolServer = o.ai?.toolServer ?? new ToolServer() // un seul serveur d'outils pour les chats et la recherche dans la bibliotheque
-  const aiInstance = aiHandlers({ git: gitInstance, ...o.ai, toolServer })
+  // MCP de Studio : un seul pour le Worker (demarre au premier besoin). Jamais pendant les tests (node --test), qui ne doivent pas lancer Studio.
+  const mcpCmd = o.ai && 'studioMcp' in o.ai ? null : process.env.NODE_TEST_CONTEXT ? null : studioMcpCommand()
+  const studioMcp = o.ai && 'studioMcp' in o.ai ? o.ai.studioMcp ?? null : mcpCmd ? createStudioMcp(mcpCmd) : null
+  const aiInstance = aiHandlers({ git: gitInstance, ...o.ai, toolServer, studioMcp })
   let caps: Capability[] = []
   let scanning = false
   const detect = o.detect ?? detectCapabilities

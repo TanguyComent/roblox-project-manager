@@ -13,13 +13,18 @@ export type PlacePublishResult =
 interface Opts { sleep?: (ms: number) => Promise<void>; attempts?: number; delayMs?: number }
 
 export async function publishLastSaved(client: Client, apiKey: string, placeId: string, opts: Opts = {}): Promise<PlacePublishResult> {
+  let data: Buffer
+  try { data = await client.downloadPlace(apiKey, placeId) } catch (e) { return { status: 'failed', error: `recuperation de la derniere version sauvegardee impossible : ${message(e)}` } }
+  return publishPlaceFile(client, apiKey, placeId, data, opts)
+}
+
+const message = (e: unknown) => (e instanceof Error ? e.message : 'erreur Roblox')
+
+/** Publie un fichier de place (.rbxl / .rbxlx) sur `placeId` et attend la fin de l'operation (quelques essais). */
+export async function publishPlaceFile(client: Pick<Client, 'publishPlace' | 'getPlaceOperation'>, apiKey: string, placeId: string, data: Buffer, opts: Opts = {}): Promise<PlacePublishResult> {
   const sleep = opts.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)))
   const attempts = opts.attempts ?? 10
   const delayMs = opts.delayMs ?? 1500
-  const message = (e: unknown) => (e instanceof Error ? e.message : 'erreur Roblox')
-
-  let data: Buffer
-  try { data = await client.downloadPlace(apiKey, placeId) } catch (e) { return { status: 'failed', error: `recuperation de la derniere version sauvegardee impossible : ${message(e)}` } }
 
   let operationId: string
   try { ({ operationId } = await client.publishPlace(apiKey, placeId, data)) } catch (e) {
@@ -43,4 +48,20 @@ export async function publishLastSaved(client: Client, apiKey: string, placeId: 
     }
   }
   return { status: 'publishing' }
+}
+
+const isBusy = (r: PlacePublishResult) => r.status === 'failed' && /server is busy/i.test(r.error)
+
+/**
+ * Comme publishPlaceFile, mais pour une place dont on vient de FERMER Studio : Roblox met un moment a voir que la session Team Create est terminee
+ * et repond « Server is busy » entre-temps. On reessaie alors quelques fois (par defaut 9 fois, 20 s d'ecart : environ trois minutes ; mesure : 72 s apres la fermeture de Studio).
+ */
+export async function publishWhenFree(client: Pick<Client, 'publishPlace' | 'getPlaceOperation'>, apiKey: string, placeId: string, data: Buffer, opts: Opts & { busyRetries?: number; busyDelayMs?: number } = {}): Promise<PlacePublishResult> {
+  const sleep = opts.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)))
+  let r = await publishPlaceFile(client, apiKey, placeId, data, opts)
+  for (let i = 0; i < (opts.busyRetries ?? 9) && isBusy(r); i++) {
+    await sleep(opts.busyDelayMs ?? 20_000)
+    r = await publishPlaceFile(client, apiKey, placeId, data, opts)
+  }
+  return r
 }

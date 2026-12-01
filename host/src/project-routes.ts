@@ -10,6 +10,7 @@ import {
 } from './projects.ts'
 import { resolvePlace } from './place-choice.ts'
 import { publishLastSaved } from './place-publish.ts'
+import { listBenches, releaseTestingBench } from './place-leases.ts'
 import { checkGroupAccess, getAccount, listAccounts, listAuthorizedGroups, listKnownPlaces, manageableGroups, ownerKey, usableKey, type RobloxAccount } from './roblox-accounts.ts'
 import type { RobloxClient } from './roblox.ts'
 import { messagePage } from './views.ts'
@@ -31,6 +32,7 @@ const GROUP_UNVERIFIED = "Projet cree. L'acces du compte au groupe n'a pas pu et
 
 const NOTICES: Record<string, string> = {
   created: 'Projet cree.', updated: 'Projet mis a jour.', added: 'Experience ajoutee.', placechanged: 'Place mise a jour.', removed: 'Experience retiree.', deleted: 'Projet supprime.',
+  leasereleased: 'Place de test liberee : elle est de nouveau disponible.',
   publishing: "Publication envoyee a Roblox, encore en cours de traitement : verifie l'historique des versions de la place dans quelques instants.",
 }
 /** Message apres « Publish last saved » : ?n=published&p=<place>&v=<version> (valeurs verifiees : chiffres seulement). */
@@ -184,7 +186,7 @@ export function projectRoutes(app: Hono<Env>, ctx: Ctx) {
   // --- detail ---------------------------------------------------------------------------------------------------------------
   const detail = async (c: Context, a: Auth, project: Project, extra: { error?: string; experienceError?: string; notice?: string } = {}, status: Status = 200) =>
     html(c, projectPage({
-      ...viewer(a), project, experiences: listExperiences(db, project.id), accounts: await robloxChoices(a.user.id), places: await placeChoices(a.user.id, project.roblox_account_id ?? -1, project.roblox_group_id ? `group:${project.roblox_group_id}` : 'user'),
+      ...viewer(a), project, experiences: listExperiences(db, project.id), benches: listBenches(db, project.id), accounts: await robloxChoices(a.user.id), places: await placeChoices(a.user.id, project.roblox_account_id ?? -1, project.roblox_group_id ? `group:${project.roblox_group_id}` : 'user'),
       notice: extra.notice ?? (c.req.query('n') === 'published' ? publishedNotice(c.req.query('p'), c.req.query('v')) : NOTICES[c.req.query('n') ?? '']), error: extra.error ?? takeWarning(project.id), experienceError: extra.experienceError,
     }), status)
 
@@ -282,6 +284,15 @@ export function projectRoutes(app: Hono<Env>, ctx: Ctx) {
       if (r.status === 'publishing') return c.redirect(`/projects/${project!.id}?n=publishing`, 303)
       return c.redirect(`/projects/${project!.id}?n=published&p=${e.place_id}${r.version ? `&v=${r.version}` : ''}`, 303)
     } finally { publishing.delete(e.id) }
+  })
+
+  // Places de test : l'utilisateur libere une place en test (l'IA a fini, il a teste). Une place en travail appartient a l'IA : il ne peut pas la liberer.
+  app.post('/projects/:id{[0-9]+}/experiences/:eid{[0-9]+}/lease/release', async (c) => {
+    const g = await guard(c, { post: true, project: true })
+    if ('res' in g) return g.res
+    const { a, project } = g
+    if (!releaseTestingBench(db, project!.id, Number(c.req.param('eid')))) return detail(c, a, project!, { experienceError: "Cette place n'est pas en test." }, 404)
+    return c.redirect(`/projects/${project!.id}?n=leasereleased`, 303)
   })
 
   app.post('/projects/:id{[0-9]+}/experiences/:eid{[0-9]+}/delete', async (c) => {

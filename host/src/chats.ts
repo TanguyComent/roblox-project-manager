@@ -13,6 +13,8 @@ export interface Chat {
   model: string | null; effort: string | null; seen_message_id: number
   /** Dossier de la liste (null : a la racine). */
   folder_id: number | null
+  /** Pilule « Modifications 3D » : a la liberation de sa place de test, l'etat de la place est sauvegarde dans Template.rbxl sur la branche. */
+  three_d: boolean
   /** La branche de travail du projet a-t-elle ete ouverte ? Tant que non, le chat n'a que son atelier (aucune branche, aucun depot). */
   branch_open: boolean
   state: ChatState
@@ -46,7 +48,7 @@ export const modelOk = (v: string) => MODELS.some((m) => m.value === v)
 export const effortOk = (v: string) => EFFORTS.some((m) => m.value === v)
 
 const CHAT_SELECT = `SELECT c.id, c.project_id, c.title, c.branch, c.session_id, c.worker_id, w.name AS worker_name, c.created_at, c.updated_at,
-  c.model, c.effort, c.seen_message_id, c.branch_open, c.folder_id,
+  c.model, c.effort, c.seen_message_id, c.branch_open, c.folder_id, c.three_d,
   (SELECT COUNT(*) FROM chat_messages m WHERE m.chat_id = c.id) AS message_count,
   (SELECT m.id FROM chat_messages m WHERE m.chat_id = c.id AND m.role = 'assistant' AND m.status != 'pending' ORDER BY m.id DESC LIMIT 1) AS last_done_id,
   (SELECT m.status FROM chat_messages m WHERE m.chat_id = c.id AND m.role = 'assistant' AND m.status != 'pending' ORDER BY m.id DESC LIMIT 1) AS last_done_status,
@@ -54,11 +56,11 @@ const CHAT_SELECT = `SELECT c.id, c.project_id, c.title, c.branch, c.session_id,
      WHERE m.chat_id = c.id AND m.status = 'pending' ORDER BY m.id DESC LIMIT 1) AS pending_job_status
   FROM chats c LEFT JOIN workers w ON w.id = c.worker_id`
 
-type ChatRow = Omit<Chat, 'state' | 'branch_open'> & { branch_open: number; last_done_id: number | null; last_done_status: string | null; pending_job_status: string | null }
+type ChatRow = Omit<Chat, 'state' | 'branch_open' | 'three_d'> & { branch_open: number; three_d: number; last_done_id: number | null; last_done_status: string | null; pending_job_status: string | null }
 
 function toChat(r: ChatRow): Chat {
-  const { last_done_id, last_done_status, pending_job_status, branch_open, ...rest } = r
-  const chat = { ...rest, branch_open: !!branch_open }
+  const { last_done_id, last_done_status, pending_job_status, branch_open, three_d, ...rest } = r
+  const chat = { ...rest, branch_open: !!branch_open, three_d: !!three_d }
   let state: ChatState = 'idle'
   if (pending_job_status === 'running') state = 'running'
   else if (pending_job_status === 'queued') state = 'queued'

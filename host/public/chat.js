@@ -832,6 +832,7 @@
     if (d) d.removeAttribute('open')
     if (act === 'delete') { leaf.chat = null; await mountLeaf(leaf); markSidebar(); syncUrl(); save() }
     else if (act === 'rename') pane.setTitle(r.j.title)
+    else if (act === 'three-d') await mountLeaf(leaf) // la pilule et le menu changent : le volet est recharge
     refreshSidebar()
   })
 

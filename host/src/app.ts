@@ -26,6 +26,7 @@ import { generatedRoutes } from './generated-routes.ts'
 import { MAX_GENERATED_BYTES, MAX_PER_CALL } from './generated.ts'
 import { modelsRoutes } from './models-routes.ts'
 import { vaultRoutes } from './vault-routes.ts'
+import { leaseRoutes } from './lease-routes.ts'
 import { previewRoutes } from './preview-routes.ts'
 import { workerRoutes } from './worker-routes.ts'
 import { WorkerHub } from './worker-hub.ts'
@@ -38,7 +39,7 @@ export type Env = { Variables: { auth: { session: Session; user: User; token: st
 
 // opts.githubFor : fabrique de client GitHub a partir du jeton d'un utilisateur (remplacable dans les tests).
 // opts.hub : concentrateur des Workers connectes (il doit etre rattache au serveur HTTP : hub.attach(server)).
-export function createApp(db: Db, opts: { githubFor?: GithubFactory; roblox?: RobloxClient; robloxFetch?: typeof fetch; hub?: WorkerHub } = {}) {
+export function createApp(db: Db, opts: { githubFor?: GithubFactory; roblox?: RobloxClient; robloxFetch?: typeof fetch; hub?: WorkerHub; publishSleep?: (ms: number) => Promise<void> } = {}) {
   const app = new Hono<Env>()
   // Tentatives de connexion : par adresse IP (large) et par e-mail (strict, uniquement les echecs).
   const ipLimit = new RateLimiter(30, 15 * 60_000)
@@ -82,8 +83,9 @@ export function createApp(db: Db, opts: { githubFor?: GithubFactory; roblox?: Ro
   const workerAnimBody = bodyLimit({ maxSize: Math.ceil(config.models.maxFbx * 1.4) + 64 * 1024, onError: (c) => c.json({ error: 'Animation trop grosse.' }, 413) }) // un FBX en base64
   const generatedBody = bodyLimit({ maxSize: Math.ceil(MAX_PER_CALL * MAX_GENERATED_BYTES * 1.4) + 1048576, onError: (c) => c.json({ error: 'Images trop grosses.' }, 413) }) // jusqu'a 4 images en base64
   const importBody = bodyLimit({ maxSize: 1_300_000, onError: (c) => c.json({ error: 'Document trop gros.' }, 413) }) // 400 000 caracteres, en UTF-8
+  const placeBody = bodyLimit({ maxSize: 150 * 1024 * 1024, onError: (c) => c.json({ error: 'Template.rbxl trop gros (150 Mo maximum).' }, 413) }) // un fichier de place, en binaire
   const uploadBody = bodyLimit({ maxSize: config.attach.maxFile + 64 * 1024, onError: (c) => c.json({ error: `Fichier trop gros (${Math.round(config.attach.maxFile / 1048576)} Mo maximum).` }, 413) })
-  app.use('*', (c, next) => (/^\/projects\/\d+\/chats\/\d+\/messages$/.test(c.req.path) ? chatBody(c, next) : /^\/projects\/\d+\/chats\/\d+\/attachments$/.test(c.req.path) ? uploadBody(c, next) : c.req.path === '/models/upload' ? modelBody(c, next) : c.req.path === '/api/worker/models' ? workerModelBody(c, next) : c.req.path === '/api/worker/models/animations' ? workerAnimBody(c, next) : c.req.path === '/api/worker/generated-images' && c.req.method === 'POST' ? generatedBody(c, next) : c.req.path === '/library/upload-zip' ? zipBody(c, next) : c.req.path === '/library/upload' ? libraryBody(c, next) : c.req.path === '/api/worker/previews' ? previewBody(c, next) : /^\/projects\/\d+\/context\/import$/.test(c.req.path) ? importBody(c, next) : smallBody(c, next)))
+  app.use('*', (c, next) => (/^\/projects\/\d+\/chats\/\d+\/messages$/.test(c.req.path) ? chatBody(c, next) : /^\/projects\/\d+\/chats\/\d+\/attachments$/.test(c.req.path) ? uploadBody(c, next) : c.req.path === '/models/upload' ? modelBody(c, next) : c.req.path === '/api/worker/models' ? workerModelBody(c, next) : c.req.path === '/api/worker/models/animations' ? workerAnimBody(c, next) : c.req.path === '/api/worker/generated-images' && c.req.method === 'POST' ? generatedBody(c, next) : c.req.path === '/library/upload-zip' ? zipBody(c, next) : c.req.path === '/library/upload' ? libraryBody(c, next) : c.req.path === '/api/worker/previews' ? previewBody(c, next) : c.req.path === '/api/worker/place-lease' ? placeBody(c, next) : /^\/projects\/\d+\/context\/import$/.test(c.req.path) ? importBody(c, next) : smallBody(c, next)))
 
   // --- controle d'origine : toute requete qui modifie l'etat doit venir de ce site ----------------------------------------------
   app.use('*', async (c, next) => {
@@ -191,6 +193,7 @@ export function createApp(db: Db, opts: { githubFor?: GithubFactory; roblox?: Ro
   libraryRoutes(app, { db, hub, roblox, html, form, csrfOk, requireFull: shared.requireFull })
   previewRoutes(app, { db })
   attachmentRoutes(app, { db, roblox })
+  leaseRoutes(app, { db, roblox, publishOpts: opts.publishSleep ? { sleep: opts.publishSleep } : undefined })
 
   // Connexion --------------------------------------------------------------------------------------------------------------------
   app.get('/login', (c) => {

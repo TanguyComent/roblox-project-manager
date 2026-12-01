@@ -16,6 +16,7 @@ import type { Db } from './db.ts'
 import { deleteGeneratedOfChat, generatedForJobs } from './generated.ts'
 import { deleteDraftsOfJobs, modelsForJobs } from './models.ts'
 import { deletePreviewsOfJobs, previewsForJobs } from './previews.ts'
+import { leaseOfChat, setThreeD } from './place-leases.ts'
 import { getProject, type Project } from './projects.ts'
 import { messagePage } from './views.ts'
 import type { WorkerHub } from './worker-hub.ts'
@@ -85,7 +86,8 @@ export function chatRoutes(app: Hono<Env>, ctx: Ctx) {
     const pendingMsg = messages.find((m) => m.status === 'pending')
     const pending = !!pendingMsg
     const noWorker = !!pendingMsg && pendingMsg.job_status === 'queued' && !!chat && !hub.hasCapable(a.user.id, CHAT_REQUIRES, chat.worker_id)
-    return { chats, folders: listFolders(db, project.id), chat, messages, files, staged, events, models, generated, previews, pending, noWorker, hasProjectRepo: !!project.github_repo }
+    const lease = chat ? leaseOfChat(db, chat.id) : undefined
+    return { chats, folders: listFolders(db, project.id), chat, lease: lease ? { label: lease.experience.label, placeId: lease.experience.place_id, state: lease.state } : null, messages, files, staged, events, models, generated, previews, pending, noWorker, hasProjectRepo: !!project.github_repo }
   }
 
   const renderPage = (c: Context, a: Auth, project: Project, activeId: number | null, error?: string, status: Status = 200) => {
@@ -299,6 +301,15 @@ export function chatRoutes(app: Hono<Env>, ctx: Ctx) {
     for (const jobId of pendingJobIds(db, g.chat!.id)) hub.cancel(g.a.user.id, jobId)
     syncChat(db, g.a.user.id, g.chat!.id)
     return wantsJson(c) ? c.json({ ok: true }) : c.redirect(`/projects/${g.project.id}/chats/${g.chat!.id}`, 303)
+  })
+
+  // Pilule « Modifications 3D » : l'agent sauvegardera l'etat de sa place de test dans Template.rbxl (sur sa branche) en la liberant.
+  app.post('/projects/:id{[0-9]+}/chats/:cid{[0-9]+}/three-d', async (c) => {
+    const g = await guard(c, { post: true, chat: true })
+    if ('res' in g) return g.res
+    const on = g.f.s('on') === '1'
+    setThreeD(db, g.project.id, g.chat!.id, on)
+    return wantsJson(c) ? c.json({ ok: true, threeD: on }) : c.redirect(`/projects/${g.project.id}/chats/${g.chat!.id}`, 303)
   })
 
   app.post('/projects/:id{[0-9]+}/chats/:cid{[0-9]+}/rename', async (c) => {

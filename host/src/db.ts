@@ -424,6 +424,18 @@ export const MIGRATIONS = [
    );
    CREATE INDEX chat_folders_project ON chat_folders(project_id);
    ALTER TABLE chats ADD COLUMN folder_id INTEGER REFERENCES chat_folders(id) ON DELETE SET NULL;`,
+  // 28 : places de test des chats (les experiences « Bench » du projet). Pas de ligne : la place est disponible (Available) ; sinon elle est
+  // « working » (une IA y travaille, pendant un tour de son chat) ou « testing » (l'IA a fini, l'utilisateur teste ; seul ce chat peut la reprendre).
+  // three_d : pilule « Modifications 3D » d'un chat (a la liberation, l'etat de la place est sauvegarde dans Template.rbxl sur sa branche).
+  `CREATE TABLE place_leases (
+     experience_id INTEGER PRIMARY KEY REFERENCES experiences(id) ON DELETE CASCADE,
+     chat_id INTEGER NOT NULL UNIQUE REFERENCES chats(id) ON DELETE CASCADE,
+     state TEXT NOT NULL CHECK (state IN ('working', 'testing')),
+     source TEXT NOT NULL,             -- 'develop' ou 'template' : ce qui a ete publie sur la place a la reservation
+     leased_at INTEGER NOT NULL,
+     updated_at INTEGER NOT NULL
+   );
+   ALTER TABLE chats ADD COLUMN three_d INTEGER NOT NULL DEFAULT 0;`,
 ]
 
 export function openDb(file?: string): Db {

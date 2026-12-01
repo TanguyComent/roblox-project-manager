@@ -2,7 +2,7 @@
 import { defaultHandlers, JobCancelled, type JobHandler } from './jobs.ts'
 import { downloadAttachment } from './attachments.ts'
 import { downloadLibraryImage, publishLibrary, searchLibrary } from './library.ts'
-import { hostImageApi, hostModelSink, hostModelsApi, hostVaultApi, uploadPreview } from './upload.ts'
+import { hostImageApi, hostModelSink, hostModelsApi, hostPlacesApi, hostVaultApi, uploadPreview } from './upload.ts'
 import { CLOSE, PROTOCOL_VERSION, WORKER_WS_PATH, type Capability, type HostMessage, type WorkerMessage } from './protocol.ts'
 
 export type WorkerState = 'connecting' | 'connected' | 'waiting' | 'stopped' | 'rejected'
@@ -75,6 +75,7 @@ export function startWorker(opts: WorkerOptions): RunningWorker {
         modelsApi: hostModelsApi(opts.hostUrl, opts.token),
         vaultApi: hostVaultApi(opts.hostUrl, opts.token, jobId),
         imageApi: hostImageApi(opts.hostUrl, opts.token, jobId),
+        placesApi: hostPlacesApi(opts.hostUrl, opts.token, jobId),
         publishLibrary: (ids) => publishLibrary(opts.hostUrl, opts.token, ids),
       })
       send({ type: 'result', jobId, ok: true, output })

@@ -2,6 +2,7 @@
 import { alert, appPage, csrfField, esc, type Viewer } from './views.ts'
 import { KIND_LABEL, type Experience, type ExperienceKind, type Project } from './projects.ts'
 import type { KnownPlace } from './roblox-accounts.ts'
+import type { BenchEntry } from './place-leases.ts'
 
 const groupText = (p: Pick<Project, 'roblox_group_id' | 'roblox_group_name'>) =>
   p.roblox_group_id ? `${p.roblox_group_name ? `${esc(p.roblox_group_name)} · ` : ''}groupe ${p.roblox_group_id}` : 'Aucun groupe'
@@ -165,22 +166,40 @@ export function newProjectPage(o: Viewer & { error?: string; form: NewProjectFor
 const placeLink = (e: Experience) =>
   `<a href="https://www.roblox.com/games/${e.place_id}" target="_blank" rel="noopener noreferrer">place ${e.place_id}</a>`
 
-function experienceSection(kind: ExperienceKind, items: Experience[], v: Viewer, projectId: number, places: PlacesByAccount[]) {
+/** Etat d'un banc d'essai : Available, Working (une IA y travaille) ou Testing (a tester, liberable par l'utilisateur). */
+function benchLease(b: BenchEntry | undefined, v: Viewer, projectId: number) {
+  if (!b) return { line: '', actions: '' }
+  const l = b.lease
+  if (!l) return { line: '<p class="lease muted small"><span class="chip">Available</span> Un agent peut la reserver.</p>', actions: '' }
+  const chat = `<a href="/projects/${projectId}/chats/${l.chat_id}">${esc(l.chat_title)}</a>`
+  const from = l.source === 'template' ? 'Template.rbxl de sa branche' : 'DEVELOP'
+  const state = l.state === 'testing'
+    ? `<span class="chip accent" title="L'IA a fini : la place est publiee pour que tu la testes. Seul ce chat peut la reprendre.">Testing</span>`
+    : `<span class="chip" title="Une IA travaille sur cette place (Studio est ouvert sur son Worker)">Working</span>`
+  const line = `<p class="lease small">${state} ${chat}${l.three_d ? ' <span class="chip accent">Modifications 3D</span>' : ''} <span class="muted">· partie de ${from}</span></p>`
+  const actions = l.state !== 'testing' ? '' : `<form method="post" action="/projects/${projectId}/experiences/${b.experience.id}/lease/release" class="inline" data-busy="Liberation…" data-publish-confirm="${esc(`Liberer « ${b.experience.label} » ? Elle redevient disponible pour n'importe quel agent : le chat « ${l.chat_title} » ne pourra plus y retourner.`)}">${csrfField(v.csrf)}<button class="ghost" type="submit">Liberer</button></form>`
+  return { line, actions }
+}
+
+function experienceSection(kind: ExperienceKind, items: Experience[], v: Viewer, projectId: number, places: PlacesByAccount[], benches: BenchEntry[] = []) {
   const title = kind === 'release' ? 'Release' : kind === 'dev' ? 'Dev' : 'Bancs d\'essai'
-  const hint = kind === 'release' ? 'L\'experience publiee aux joueurs.' : kind === 'dev' ? 'L\'experience de developpement partagee.' : 'Places jetables pour tester une fonctionnalite sans toucher au reste.'
-  const rows = items.map((e) => `
+  const hint = kind === 'release' ? 'L\'experience publiee aux joueurs.' : kind === 'dev' ? 'L\'experience de developpement partagee.' : 'Places de test reservees par les agents : a la reservation, on y publie DEVELOP (ou le Template.rbxl de la branche du chat).'
+  const rows = items.map((e) => {
+    const lease = benchLease(benches.find((b) => b.experience.id === e.id), v, projectId)
+    return `
     <li class="exp">
       <div class="row-main"><strong>${esc(e.label)}</strong><span class="muted">${placeLink(e)} · univers ${e.universe_id}</span></div>
-      <div class="exp-actions">
+      <div class="exp-actions">${lease.actions}
         <form method="post" action="/projects/${projectId}/experiences/${e.id}/publish" class="inline" data-publish-confirm="${esc(`Publier la derniere version sauvegardee de « ${e.label} » (place ${e.place_id}) ? Elle remplacera la version publiee.`)}">${csrfField(v.csrf)}<button type="submit" title="Recupere la derniere version sauvegardee de la place et la publie">Publish last saved</button></form>
         <form method="post" action="/projects/${projectId}/experiences/${e.id}/delete" class="inline">${csrfField(v.csrf)}<button class="ghost danger" type="submit">Retirer</button></form>
-      </div>
+      </div>${lease.line}
       <details class="change"><summary>Changer la place</summary>
         <form method="post" action="/projects/${projectId}/experiences/${e.id}/place" autocomplete="off">${csrfField(v.csrf)}
           ${placePicker({ known: 'known', universeId: 'universeId', placeId: 'placeId' }, places, {}, '— Choisir une place —')}
           <div class="actions"><button class="primary" type="submit">Enregistrer</button></div>
         </form></details>
-    </li>`).join('')
+    </li>`
+  }).join('')
   return `
   <div class="exp-group">
     <h3>${title} <span class="pill">${items.length}</span></h3>
@@ -189,7 +208,7 @@ function experienceSection(kind: ExperienceKind, items: Experience[], v: Viewer,
   </div>`
 }
 
-export function projectPage(o: Viewer & { project: Project; experiences: Experience[]; accounts: AccountChoice[]; places: PlacesByAccount[]; error?: string; notice?: string; experienceError?: string }) {
+export function projectPage(o: Viewer & { project: Project; experiences: Experience[]; benches?: BenchEntry[]; accounts: AccountChoice[]; places: PlacesByAccount[]; error?: string; notice?: string; experienceError?: string }) {
   const p = o.project
   const by = (k: ExperienceKind) => o.experiences.filter((e) => e.kind === k)
   const has = (k: ExperienceKind) => by(k).length > 0
@@ -227,7 +246,7 @@ export function projectPage(o: Viewer & { project: Project; experiences: Experie
   ${alert(o.experienceError)}
   ${experienceSection('release', by('release'), o, p.id, o.places)}
   ${experienceSection('dev', by('dev'), o, p.id, o.places)}
-  ${experienceSection('bench', by('bench'), o, p.id, o.places)}
+  ${experienceSection('bench', by('bench'), o, p.id, o.places, o.benches)}
   <form method="post" action="/projects/${p.id}/experiences" class="add-exp" autocomplete="off">
     ${csrfField(o.csrf)}
     <h3>Ajouter une experience</h3>

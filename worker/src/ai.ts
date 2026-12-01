@@ -20,6 +20,9 @@ import { ModelSync, uploadModels, type ModelResult } from './models.ts'
 import { modelPublishTools } from './model-publish-tools.ts'
 import { vaultContext, vaultTools } from './vault-tools.ts'
 import { chatTools, type ChatToolsState } from './chat-tools.ts'
+import { placeTools } from './place-tools.ts'
+import { createStudio } from './studio.ts'
+import { studioTools } from './studio-tools.ts'
 import { buildPreviews, fixRequest, type PreviewResult } from './preview.ts'
 import { ToolServer } from './tools.ts'
 import { WORKER_DIR } from './config.ts'
@@ -28,6 +31,10 @@ export interface AiOptions {
   git: Git
   /** Dossier de l'emulateur d'UI (par defaut ../ui-emulator) et du plugin Claude qui apprend a l'IA a construire et afficher des UI (par defaut ../ui-framework/plugin). */
   emulatorDir?: string
+  /** Roblox Studio de cette machine (places de test : ouverture a la reservation, fermeture a la liberation). */
+  studio?: import('./studio.ts').Studio
+  /** MCP de Studio de cette machine (attente de Studio pret, outils studio_* de l'IA) ; null : pas de Studio pilotable. */
+  studioMcp?: import('./studio-mcp.ts').StudioMcp | null
   pluginDir?: string
   /** Passes de correction automatique quand un apercu echoue (0 = aucune). */
   fixRounds?: number
@@ -51,7 +58,7 @@ export interface AiOptions {
 export const DEFAULT_ALLOW = ['Read', 'Edit', 'Write', 'Glob', 'Grep', 'Bash(git *)']
 export const DEFAULT_DENY = ['Bash(git push *)', 'Bash(git push)', 'Bash(git * push *)', 'Bash(git * push)', 'Bash(git remote *)', 'Bash(git * remote *)', 'WebFetch', 'WebSearch']
 /** Nos outils (serveur « rpm », voir chat-tools.ts) : les seuls outils MCP autorises. */
-export const TOOL_ALLOW = ['mcp__rpm__ui_preview', 'mcp__rpm__project', 'mcp__rpm__library_search', 'mcp__rpm__library_get', 'mcp__rpm__library_publish', 'mcp__rpm__model_build', 'mcp__rpm__model_search', 'mcp__rpm__model_get', 'mcp__rpm__model_publish', 'mcp__rpm__vault_search', 'mcp__rpm__vault_read', 'mcp__rpm__vault_write', 'mcp__rpm__vault_attach', 'mcp__rpm__image_generate', 'mcp__rpm__image_reference']
+export const TOOL_ALLOW = ['mcp__rpm__ui_preview', 'mcp__rpm__project', 'mcp__rpm__library_search', 'mcp__rpm__library_get', 'mcp__rpm__library_publish', 'mcp__rpm__model_build', 'mcp__rpm__model_search', 'mcp__rpm__model_get', 'mcp__rpm__model_publish', 'mcp__rpm__vault_search', 'mcp__rpm__vault_read', 'mcp__rpm__vault_write', 'mcp__rpm__vault_attach', 'mcp__rpm__image_generate', 'mcp__rpm__image_reference', 'mcp__rpm__test_place']
 
 const MAX_PROMPT = 20_000
 const MAX_DIFF = 30_000
@@ -154,7 +161,8 @@ export function runClaude(cmd: string, args: string[], cwd: string, prompt: stri
     // Sous Windows, `claude` est souvent un script .cmd (npm) : il faut un shell. Les arguments sont des constantes ou des valeurs validees ; le prompt passe par stdin.
     const viaShell = process.platform === 'win32' && cmd === 'claude'
     const finalArgs = viaShell ? args.map((a) => (/[\s"]/.test(a) ? `"${a.replace(/"/g, '')}"` : a)) : args
-    const child = spawn(cmd, finalArgs, { cwd, shell: viaShell, windowsHide: true, detached: process.platform !== 'win32', stdio: ['pipe', 'pipe', 'pipe'] })
+    // MCP_TOOL_TIMEOUT : nos outils peuvent etre longs (reservation d'une place : publication + demarrage de Studio) ; le Worker les borne lui-meme a 10 min
+    const child = spawn(cmd, finalArgs, { cwd, shell: viaShell, windowsHide: true, detached: process.platform !== 'win32', stdio: ['pipe', 'pipe', 'pipe'], env: { ...process.env, MCP_TOOL_TIMEOUT: String(11 * 60_000) } })
     let out = ''
     let err = ''
     let pendingLine = ''
@@ -233,6 +241,10 @@ function chatPayload(p: unknown): ChatPayload {
   return { chatId, project, atelier }
 }
 
+/** Places de test : reservation, liberation (en test ou non), la 3D. */
+export const PLACES_CONTEXT = `PLACES DE TEST ROBLOX : pour tester ton travail dans Studio, reserve une place avec test_place(action="lease") : Studio s'ouvre dessus, sur ta machine. Elle part de DEVELOP (la reference 3D), ou du fichier Template.rbxl de ta branche s'il existe. Quand tu as fini, libere-la : test_place(action="release", test=true) pour que l'utilisateur teste ce que tu as fait (elle est publiee et reste a toi ; apres son retour, lease te la rend), ou test=false si ca ne vaut pas un test. Ne ferme jamais Studio toi-meme (c'est automatique), mais sauvegarde la place avant de liberer. Un tour termine sans liberation rend la place disponible. Si tu modifies l'environnement 3D (terrain, decors, objets poses dans Workspace), appelle test_place(action="mark_3d") : a la liberation, l'etat de la place sera sauvegarde dans Template.rbxl sur ta branche. Une modification de CODE seule ne demande ni mark_3d ni Template.rbxl.
+`
+
 /** Consignes d'usage de la generation d'images (Codex) : ajoutees au contexte seulement si ce Worker sait generer des images. */
 export const IMAGE_GEN_CONTEXT = `IMAGES GENEREES (Codex) : image_generate cree des images que l'utilisateur voit sous ta reponse (il peut les agrandir, les ajouter a sa bibliotheque ou les valider) ; chaque generation prend environ une minute et use ses limites d'abonnement : n'en genere pas a la legere.
 - INTERFACE : si un ecran a besoin d'une illustration, d'une icone ou d'un fond absent de la bibliotheque (library_search d'abord), genere-le (sujet seul, fond transparent si c'est un element, aucun texte dans l'image), vois-le, puis utilise sa reference provisoire rbxlib://<id> dans l'apercu. Dis a l'utilisateur d'ajouter l'image a sa bibliotheque pour qu'elle puisse etre publiee sur Roblox a l'integration.
@@ -255,7 +267,7 @@ Regles de travail :
 Tu n'as pas de shell general (seul git est autorise) : lis avec Read / Glob / Grep, ecris avec Write / Edit (Write cree les dossiers manquants : inutile de faire mkdir ou ls).
 MODELES 3D : si l'utilisateur te demande un modele 3D, construis-le avec model_build (script Blender ; tu vois trois rendus, corrige jusqu'a ce que ce soit bon) puis montre-le avec un bloc \`\`\`rpm-model {"file": "_models/<nom>.glb", "title": "..."}\`\`\` : il est alors ajoute a sa bibliotheque de modeles. Le skill rpm-3d detaille la methode.
 ANIMATIONS 3D ET ROBLOX : un modele = un MAILLAGE (rigge ou non) + des ANIMATIONS (un fichier chacune). Tu SAIS animer (cette consigne remplace toute ancienne indication disant le contraire) : construis des pieces SEPAREES et NOMMEES (Head, Torso, ArmL, ArmR, LegL, LegR, Sword...) avec leur pivot aux articulations ; chaque piece devient un os, et animation(nom, fps) puis a.key(piece, image, rotation=en degres, location=decalage) declarent des animations nommees (Idle, Walk, Attack...), jouables dans la visionneuse. rig() demande le squelette sans animation. Pour AJOUTER une animation a un modele existant : model_search puis model_get (il te donne son script), puis model_build avec ce script complete (meme name) : le maillage n'est pas reimporte. Pour IMPORTER sur Roblox (maillage et/ou animations, chacune avec son identifiant) : model_publish, de toi-meme des que l'utilisateur le demande ou que le jeu en a besoin.
-${vaultContext(o.vault ?? null)}IMAGES : l'utilisateur a une bibliotheque d'images (icones, fonds...). Des qu'une interface a besoin d'une image, appelle library_search AVANT d'en inventer une ; si une image convient, library_get la recupere (tu la vois) et te donne la reference EXACTE a mettre dans la propriete Image : recopie-la telle quelle. Quand tu INTEGRES un concept valide dans le projet (branche ouverte), appelle library_publish : il publie sur Roblox les images utilisees et remplace les references provisoires rbxlib:// par les vrais rbxassetid:// dans le code ; n'ecris jamais un rbxassetid:// toi-meme.
+${o.project ? PLACES_CONTEXT : ''}${vaultContext(o.vault ?? null)}IMAGES : l'utilisateur a une bibliotheque d'images (icones, fonds...). Des qu'une interface a besoin d'une image, appelle library_search AVANT d'en inventer une ; si une image convient, library_get la recupere (tu la vois) et te donne la reference EXACTE a mettre dans la propriete Image : recopie-la telle quelle. Quand tu INTEGRES un concept valide dans le projet (branche ouverte), appelle library_publish : il publie sur Roblox les images utilisees et remplace les references provisoires rbxlib:// par les vrais rbxassetid:// dans le code ; n'ecris jamais un rbxassetid:// toi-meme.
 ${o.images ? IMAGE_GEN_CONTEXT : ''}Pour MONTRER une interface a l'utilisateur, termine ta reponse par un bloc \`\`\`rpm-ui contenant {"file": "<story depuis la racine du depot>", "root": "sandbox|project", "viewport": "UI Labs|Desktop|Tablette|Telephone", "title": "<titre>"}. Le skill rpm-ui detaille tout : utilise-le.
 A la fin, resume en quelques phrases ce que tu as fait.
 
@@ -333,7 +345,11 @@ export function aiHandlers(o: AiOptions): Record<string, JobHandler> {
         const imagesOn = !!codexFound
         if (codexCli && ctx.imageApi && !codexFound) ctx.event('warn', "Generation d'images indisponible : le CLI « codex » ne repond pas sur ce Worker (installe-le, connecte-toi avec « codex login », puis relance le Worker).")
         const modelSync = ctx.modelSink ? new ModelSync(cwd, ctx.modelSink, ctx.event) : undefined
-        const session = await toolServer.register([...chatTools(state), ...modelTools({ ctx, atelier: cwd }), ...modelPublishTools({ ctx, api: ctx.modelsApi, sync: modelSync }), ...(vault ? vault.tools : []), ...(imagesOn ? imageTools({ ctx, atelier: cwd, codex: codexFound!.cli }) : []), ...libraryTools({ ctx, atelier: cwd, project: () => ({ open: state.branchOpen, dir: paths && state.branchOpen ? paths.worktree : null }) })], ctx.signal)
+        // places de test : seulement pour un chat rattache a un projet ; une place laissee en travail est liberee en fin de tour (avant le commit : Template.rbxl)
+        const places = p.project ? placeTools({ ctx, api: ctx.placesApi, studio: o.studio ?? createStudio({ mcp: o.studioMcp ?? null }), project: () => ({ open: state.branchOpen, dir: paths && state.branchOpen ? paths.worktree : null }) }) : null
+        // outils Studio de l'IA : relayes vers l'instance de SA place de test (jamais une autre)
+        const studio = places && ctx.placesApi && o.studioMcp ? await studioTools({ mcp: o.studioMcp, instance: places.instance }).catch((e: unknown) => { ctx.event('warn', `Outils Studio indisponibles : ${e instanceof Error ? e.message.slice(0, 160) : 'erreur'}`); return [] }) : []
+        const session = await toolServer.register([...chatTools(state), ...modelTools({ ctx, atelier: cwd }), ...modelPublishTools({ ctx, api: ctx.modelsApi, sync: modelSync }), ...(vault ? vault.tools : []), ...(imagesOn ? imageTools({ ctx, atelier: cwd, codex: codexFound!.cli }) : []), ...libraryTools({ ctx, atelier: cwd, project: () => ({ open: state.branchOpen, dir: paths && state.branchOpen ? paths.worktree : null }) }), ...(places ? places.tools : []), ...studio], ctx.signal)
         let result: ClaudeResult
         let contextHash = ''
         let contextSent = true
@@ -342,7 +358,7 @@ export function aiHandlers(o: AiOptions): Record<string, JobHandler> {
         let fixed = false
         try {
           const settings = join(dir, 'settings.json')
-          writeFileSync(settings, JSON.stringify({ permissions: { allow: [...(o.allow ?? DEFAULT_ALLOW), ...TOOL_ALLOW], deny: o.deny ?? DEFAULT_DENY } }))
+          writeFileSync(settings, JSON.stringify({ permissions: { allow: [...(o.allow ?? DEFAULT_ALLOW), ...TOOL_ALLOW, ...studio.map((t) => `mcp__rpm__${t.name}`)], deny: o.deny ?? DEFAULT_DENY } }))
           const mcp = join(dir, 'mcp.json')
           writeFileSync(mcp, JSON.stringify({ mcpServers: { rpm: { type: 'http', url: session.url, headers: { Authorization: `Bearer ${session.token}` } } } }), { mode: 0o600 })
           const turn = async (text: string, resume: string | null) => {
@@ -388,7 +404,11 @@ export function aiHandlers(o: AiOptions): Record<string, JobHandler> {
             previews = await build(result.text)
             fixed = true
           }
-        } finally { session.dispose(); rmSync(dir, { recursive: true, force: true }) }
+        } finally {
+          session.dispose(); rmSync(dir, { recursive: true, force: true })
+          // meme si le tour echoue ou est annule : la place ne doit pas rester en travail, ni Studio ouvert
+          await places?.finish().catch((e: unknown) => ctx.event('warn', `Liberation de la place de test impossible : ${e instanceof Error ? e.message.slice(0, 200) : 'erreur'}`))
+        }
 
         // 4. la copie en lecture seule du projet est remise a zero ; la branche (si elle est ouverte) est sauvegardee : commit des oublis, diff, push
         if (p.project) {
