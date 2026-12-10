@@ -23,6 +23,8 @@ export interface JobContext {
   vaultApi?: import('./vault-tools.ts').VaultApi
   /** Images generees par Codex : depot au Host, images validees par l'utilisateur (outils image_generate, image_reference). */
   imageApi?: import('./image-tools.ts').ImageApi
+  /** Meshy (le Host tient la cle) : maillage a partir d'une image validee, texture d'un maillage valide (outils meshy_generate, meshy_texture). */
+  meshyApi?: import('./meshy-tools.ts').MeshyApi
   /** Places de test du projet (outil test_place) : location, etat 3D, liberation. */
   placesApi?: import('./place-tools.ts').PlacesApi
   uploadPreview?(dir: string | null, meta: import('./preview.ts').PreviewMeta): Promise<string>

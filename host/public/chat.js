@@ -153,6 +153,7 @@
     }
     if (composer) for (const x of composer.querySelectorAll('textarea, button.send')) if (x.disabled && el.dataset.pending !== 'true') x.dataset.locked = '1'
 
+    let lastMeta = null
     const apply = (j) => {
       if (messages && j.thread !== lastThread) {
         patchThread(messages, j.thread)
@@ -163,8 +164,12 @@
       const wasPending = el.dataset.pending === 'true'
       setPending(j.pending)
       if (wasPending && !j.pending && textarea && !textarea.disabled && leaf.uid === focusUid && document.activeElement === document.body) textarea.focus()
+      const metaEl = el.querySelector('.chat-head .meta')
+      if (metaEl && typeof j.meta === 'string' && j.meta && j.meta !== lastMeta) { metaEl.innerHTML = j.meta; lastMeta = j.meta }
       const costEl = el.querySelector('.chat-cost')
       if (costEl && typeof j.cost === 'string') { costEl.textContent = j.cost; costEl.hidden = !j.cost }
+      const mergeBtn = el.querySelector('[data-merge]')
+      if (mergeBtn && typeof j.canMerge === 'boolean') mergeBtn.hidden = !j.canMerge
       setTitle(j.title)
       return j
     }
@@ -208,7 +213,7 @@
       const bar = chip.querySelector('.bar')
       if (bar) bar.remove()
       const ak = chip.querySelector('.ak')
-      if (f.url) { const img = mk('img'); img.src = f.url; img.alt = ''; ak.replaceWith(img) } else ak.textContent = f.kind === 'pdf' ? 'PDF' : f.kind === 'text' ? 'TXT' : 'FICHIER'
+      if (f.url || f.thumb) { const img = mk('img'); img.src = f.url || f.thumb; img.alt = ''; ak.replaceWith(img) } else ak.textContent = f.kind === 'pdf' ? 'PDF' : f.kind === 'text' ? 'TXT' : 'FICHIER'
       chip.querySelector('.an').textContent = f.name
       const x = mk('button', 'x', '×')
       x.type = 'button'
@@ -251,6 +256,74 @@
       attachBtn.addEventListener('click', () => fileInput.click())
       fileInput.addEventListener('change', () => { const fl = Array.from(fileInput.files || []); fileInput.value = ''; addFiles(fl) })
     }
+    // --- selecteur de la bibliotheque : une image ou un modele 3D est joint au message (copie cote serveur, avec le lien vers l'original) ---
+    const pickBtn = el.querySelector('button.libpick')
+    let picker = null
+    const addFromLibrary = async (kind, item, card) => {
+      if (!attachUrl || !staged) return
+      showError('')
+      const chip = chipFor(item.title || (kind === 'model' ? 'modele' : 'image'), 0)
+      staged.append(chip)
+      uploading++
+      card.classList.add('busy')
+      try {
+        const r = await fetch(attachUrl + '/from-library', { method: 'POST', headers: { 'X-CSRF': csrf, Accept: 'application/json', 'Content-Type': 'application/json' }, credentials: 'same-origin', body: JSON.stringify({ kind, id: item.id }) })
+        const j = await r.json().catch(() => ({}))
+        if (!r.ok || !j.id) { chip.remove(); showError(j.error || 'Ajout impossible.') } else { finishChip(chip, j); const s = chip.querySelector('.as'); if (s) s.textContent = kind === 'model' ? 'Modele 3D' : 'Bibliotheque'; card.classList.add('added') }
+      } catch { chip.remove(); showError('Connexion impossible.') } finally { uploading--; card.classList.remove('busy') }
+    }
+    const openPicker = () => {
+      if (!pickBtn) return
+      if (!picker) {
+        picker = mk('dialog', 'libpick-dialog')
+        picker.setAttribute('aria-label', 'Joindre depuis la bibliotheque')
+        const head = mk('div', 'libpick-head')
+        const tabs = mk('div', 'libpick-tabs')
+        const tImg = mk('button', 'on', 'Images'); tImg.type = 'button'; tImg.dataset.type = 'images'
+        const tMod = mk('button', '', 'Modeles 3D'); tMod.type = 'button'; tMod.dataset.type = 'models'
+        tabs.append(tImg, tMod)
+        const q = mk('input'); q.type = 'search'; q.placeholder = 'Rechercher…'; q.setAttribute('aria-label', 'Rechercher dans la bibliotheque')
+        const close = mk('button', 'ghost', '×'); close.type = 'button'; close.setAttribute('aria-label', 'Fermer')
+        head.append(tabs, q, close)
+        const grid = mk('div', 'libpick-grid')
+        const note = mk('p', 'muted small libpick-note', 'Clique sur un element pour le joindre au message (plusieurs possibles).')
+        picker.append(head, note, grid)
+        document.body.append(picker)
+        let type = 'images'
+        let seq = 0
+        const load = async () => {
+          const my = ++seq
+          grid.textContent = ''
+          grid.append(mk('p', 'muted small', 'Chargement…'))
+          try {
+            const r = await fetch(pickBtn.dataset.picker + '?type=' + type + '&q=' + encodeURIComponent(q.value), { headers: { Accept: 'application/json' }, credentials: 'same-origin', cache: 'no-store' })
+            const j = await r.json()
+            if (my !== seq) return
+            grid.textContent = ''
+            const items = Array.isArray(j.items) ? j.items : []
+            if (!items.length) { grid.append(mk('p', 'muted small', type === 'models' ? 'Aucun modele dans ta bibliotheque.' : 'Aucune image dans ta bibliotheque.')); return }
+            for (const it of items) {
+              const card = mk('button', 'libpick-item'); card.type = 'button'
+              const th = mk('span', 'th')
+              if (it.thumb) { const img = mk('img'); img.src = it.thumb; img.alt = ''; img.loading = 'lazy'; th.append(img) } else th.textContent = '3D'
+              card.append(th, mk('span', 'tt', it.title || ''), mk('span', 'sb', it.sub || ''))
+              card.addEventListener('click', () => { if (!card.classList.contains('busy')) addFromLibrary(type === 'models' ? 'model' : 'image', it, card) })
+              grid.append(card)
+            }
+          } catch { if (my === seq) { grid.textContent = ''; grid.append(mk('p', 'muted small', 'Chargement impossible.')) } }
+        }
+        for (const t of [tImg, tMod]) t.addEventListener('click', () => { type = t.dataset.type; tImg.classList.toggle('on', type === 'images'); tMod.classList.toggle('on', type === 'models'); load() })
+        let deb = 0
+        q.addEventListener('input', () => { window.clearTimeout(deb); deb = window.setTimeout(load, 200) })
+        close.addEventListener('click', () => picker.close())
+        picker.addEventListener('click', (e) => { if (e.target === picker) picker.close() })
+        picker.load = load
+      }
+      picker.showModal()
+      picker.load()
+    }
+    if (pickBtn) pickBtn.addEventListener('click', openPicker)
+
     if (staged) staged.addEventListener('click', (e) => {
       const b = e.target instanceof Element ? e.target.closest('[data-remove]') : null
       const chip = b ? b.closest('.achip') : null
@@ -778,13 +851,143 @@
     load()
   }
 
+  // --- « Merger dans main » : apercu (commits, fichiers, blocages), case « Squash » cochee par defaut, puis fusion par GitHub ---
+  const SYNC_PROMPT = "Synchronise ta branche avec la branche principale (outil project, action sync_main), resous les conflits eventuels, verifie que tout compile toujours, puis commite."
+  let mergeDlg = null
+  const mergeDialog = () => {
+    if (mergeDlg) return mergeDlg
+    mergeDlg = mk('dialog', 'merge-modal')
+    mergeDlg.setAttribute('aria-labelledby', 'merge-title')
+    const close = mk('button', 'ghost modal-close', '×')
+    close.type = 'button'
+    close.setAttribute('aria-label', 'Fermer')
+    close.addEventListener('click', () => mergeDlg.close())
+    mergeDlg.append(close, mk('div', 'modal-content'))
+    mergeDlg.addEventListener('mousedown', (e) => { if (e.target === mergeDlg) mergeDlg.close() })
+    document.body.append(mergeDlg)
+    return mergeDlg
+  }
+  async function openMerge(leaf) {
+    const pane = panes.get(leaf.uid)
+    if (!pane) return
+    const chatBase = pane.el.dataset.base
+    const dlg = mergeDialog()
+    const box = dlg.querySelector('.modal-content')
+    box.textContent = ''
+    box.append(mk('h2', '', 'Merger dans main'), mk('p', 'muted', 'Lecture de la branche sur GitHub…'))
+    box.firstChild.id = 'merge-title'
+    if (!dlg.open) dlg.showModal()
+    let p
+    try {
+      const r = await fetch(chatBase + '/merge', { headers: { Accept: 'application/json' }, credentials: 'same-origin', cache: 'no-store' })
+      p = await r.json()
+      if (!r.ok) throw new Error(p.error || '')
+    } catch (e) { box.lastChild.textContent = 'Apercu impossible' + (e && e.message ? ' : ' + e.message : '.'); return }
+    renderMerge(leaf, pane, chatBase, box, p)
+  }
+  function renderMerge(leaf, pane, chatBase, box, p) {
+    const base = p.base || 'main'
+    box.textContent = ''
+    const h = mk('h2', '', 'Merger dans ' + base)
+    h.id = 'merge-title'
+    box.append(h)
+    const lead = mk('p', 'muted')
+    lead.append(mk('code', '', p.branch), document.createTextNode(` → ${base} : ${p.ahead} commit${p.ahead > 1 ? 's' : ''}, ${p.files.length} fichier${p.files.length > 1 ? 's' : ''}`))
+    box.append(lead)
+    for (const b of p.blockers) { const a = mk('p', 'alert error', b); a.setAttribute('role', 'alert'); box.append(a) }
+    for (const w of p.warnings) box.append(mk('p', 'alert warn', w))
+    if (p.commits.length) {
+      const d = mk('details', 'merge-list')
+      d.open = p.commits.length <= 8
+      d.append(mk('summary', '', `Commits (${p.commits.length})`))
+      const ul = mk('ul')
+      for (const c of p.commits) { const li = mk('li'); li.append(mk('code', '', c.sha.slice(0, 7)), document.createTextNode(' ' + c.message.split('\n')[0])); ul.append(li) }
+      d.append(ul)
+      box.append(d)
+    }
+    if (p.files.length) {
+      const d = mk('details', 'merge-list')
+      d.open = p.files.length <= 12
+      d.append(mk('summary', '', `Fichiers (${p.files.length})`))
+      const ul = mk('ul')
+      const tag = { added: 'ajoute', removed: 'supprime', modified: 'modifie', renamed: 'renomme' }
+      for (const f of p.files) {
+        const li = mk('li')
+        li.append(mk('code', '', f.name), mk('span', 'muted small', ` ${tag[f.status] || f.status} · +${f.additions} −${f.deletions}`))
+        ul.append(li)
+      }
+      d.append(ul)
+      box.append(d)
+    }
+    const err = mk('p', 'alert error')
+    err.hidden = true
+    err.setAttribute('role', 'alert')
+    const actions = mk('div', 'merge-actions')
+    const label = mk('label', 'merge-squash')
+    const squash = mk('input')
+    squash.type = 'checkbox'
+    squash.checked = true
+    label.append(squash, mk('span', '', 'Squash'), mk('span', 'muted small', ' (un seul commit dans ' + base + ' ; decoche pour garder chaque commit de la branche)'))
+    const go = mk('button', 'primary', 'Merger dans ' + base)
+    go.type = 'button'
+    go.disabled = p.blockers.length > 0 || !p.headSha
+    const cancel = mk('button', 'ghost', 'Annuler')
+    cancel.type = 'button'
+    cancel.addEventListener('click', () => mergeDlg.close())
+    const buttons = mk('div', 'merge-buttons')
+    if (p.behindBlocker) {
+      const sync = mk('button', '', "Demander a l'IA de se synchroniser")
+      sync.type = 'button'
+      sync.addEventListener('click', async () => {
+        sync.disabled = true
+        const sel = (n) => { const x = pane.el.querySelector(`.composer select[name="${n}"]`); return x ? x.value : '' }
+        const r = await postParams(chatBase + '/messages', { prompt: SYNC_PROMPT, model: sel('model'), effort: sel('effort') })
+        if (!r.ok) { err.textContent = r.error; err.hidden = false; sync.disabled = false; return }
+        mergeDlg.close()
+        pane.poll()
+      })
+      buttons.append(sync)
+    }
+    buttons.append(cancel, go)
+    actions.append(label, buttons)
+    box.append(err, actions)
+    go.addEventListener('click', async () => {
+      go.disabled = true
+      go.textContent = 'Fusion en cours…'
+      err.hidden = true
+      const r = await postParams(chatBase + '/merge', { sha: p.headSha, squash: squash.checked ? '1' : '0' })
+      if (!r.ok) {
+        err.textContent = r.error
+        err.hidden = false
+        go.textContent = 'Merger dans ' + base
+        go.disabled = false
+        return
+      }
+      box.textContent = ''
+      const done = mk('h2', '', 'Branche fusionnee')
+      done.id = 'merge-title'
+      const ok = mk('p', 'alert ok')
+      const link = mk('a', '', 'PR #' + r.j.pr.number)
+      link.href = r.j.pr.url
+      link.target = '_blank'
+      link.rel = 'noopener'
+      ok.append(document.createTextNode(`${r.j.branch} est dans ${base} (${r.j.method === 'squash' ? 'squash' : 'merge commit'}) : `), link)
+      box.append(done, ok)
+      if (r.j.method === 'squash') box.append(mk('p', 'muted small', "La prochaine modification demandee a l'IA partira d'une nouvelle branche, a jour avec " + base + '.'))
+      pane.poll()
+      refreshSidebar()
+    })
+  }
+
   // --- clics dans la zone des volets : diviser, fermer, choisir un chat dans un volet vide ---
-  const leafOf = (node) => { const pe = node instanceof Element ? node.closest('.chat-pane') : null; return pe ? findLeaf(pe.dataset.leaf) : null }
+  const leafOf =(node) => { const pe = node instanceof Element ? node.closest('.chat-pane') : null; return pe ? findLeaf(pe.dataset.leaf) : null }
   panesEl.addEventListener('click', (e) => {
     const t = e.target instanceof Element ? e.target : null
     if (!t) return
     const sw = t.closest('[data-switch]')
     if (sw) { const l = leafOf(sw); if (l) openSwitcher(l); return }
+    const merge = t.closest('[data-merge]')
+    if (merge) { const l = leafOf(merge); if (l) openMerge(l); return }
     const split = t.closest('[data-split]')
     if (split) { const l = leafOf(split); if (l) splitFocused(l, split.dataset.split); return }
     if (t.closest('[data-close]')) { const l = leafOf(t); if (l) closeLeaf(l); return }
@@ -833,6 +1036,16 @@
     if (act === 'delete') { leaf.chat = null; await mountLeaf(leaf); markSidebar(); syncUrl(); save() }
     else if (act === 'rename') pane.setTitle(r.j.title)
     else if (act === 'three-d') await mountLeaf(leaf) // la pilule et le menu changent : le volet est recharge
+    else if (act === 'develop') {
+      // changement DEVELOP valide : on demande aussitot a l'IA de l'appliquer (si elle est occupee, l'utilisateur le lui redemandera)
+      if (r.j.prompt) {
+        const sel = (n) => { const x = pane.el.querySelector(`.composer select[name="${n}"]`); return x ? x.value : '' }
+        const chatUrl = f.action.replace(/\/develop\/\d+$/, '')
+        const m = await postParams(chatUrl + '/messages', { prompt: r.j.prompt, model: sel('model'), effort: sel('effort') })
+        if (!m.ok) pane.showError('Changement valide, mais ' + m.error + " Demande a l'IA de l'appliquer (develop_apply) quand elle aura fini.")
+      }
+      pane.poll()
+    }
     refreshSidebar()
   })
 

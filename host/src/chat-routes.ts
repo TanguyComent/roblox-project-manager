@@ -2,7 +2,7 @@
 // et un endpoint « live » que la page interroge pour se mettre a jour sans rechargement.
 import type { Context, Hono } from 'hono'
 import type { Env } from './app.ts'
-import { chatCostLabel, chatListHtml, chatPage, chatPaneHtml, threadHtml } from './chat-views.ts'
+import { chatCostLabel, chatListHtml, chatMetaHtml, chatPage, chatPaneHtml, threadHtml } from './chat-views.ts'
 import {
   DEFAULT_TITLE, MAX_PROMPT, allJobIds, activityByJob, addExchange, createChatIn, createFolder, deleteChat, deleteFolder, effortOk, getChat, getFolder, hasPendingReply, listChats, listFolders, searchChats, SEARCH_LIMIT,
   listMessages, markSeen, modelOk, moveChat, pendingJobIds, renameChat, renameFolder, setChatPrefs, syncChat, titleFromFirstMessage, titleProblem, type Chat,
@@ -11,12 +11,17 @@ import {
   AttachmentError, attachToMessage, attachmentsForMessages, chatAttachments, deleteChatAttachments, deleteStaged, getAttachment, isInline, listStaged, readBytes, saveStaged, stagedByIds,
 } from './attachments.ts'
 import { config } from './config.ts'
+import { mergeChat, mergePreview } from './chat-merge.ts'
 import { uiTemplateOf } from './github-connection.ts'
+import type { GithubFactory } from './github.ts'
 import type { Db } from './db.ts'
 import { deleteGeneratedOfChat, generatedForJobs } from './generated.ts'
-import { deleteDraftsOfJobs, modelsForJobs } from './models.ts'
+import { deleteDraftsOfJobs, getModel, listModels, modelsForJobs, readModel } from './models.ts'
+import { getImage, listImages, readImage } from './library.ts'
+import { matchesModel } from './models-views.ts'
 import { deletePreviewsOfJobs, previewsForJobs } from './previews.ts'
-import { leaseOfChat, setThreeD } from './place-leases.ts'
+import { leaseOfChat, placeTestsForJobs, setThreeD } from './place-leases.ts'
+import { applyPrompt, decidePatch, patchesForJobs, revokePatch } from './develop-patches.ts'
 import { getProject, type Project } from './projects.ts'
 import { messagePage } from './views.ts'
 import type { WorkerHub } from './worker-hub.ts'
@@ -31,6 +36,7 @@ interface Ctx {
   form: (c: Context) => Promise<{ s: (k: string) => string }>
   csrfOk: (c: Context, given: string) => boolean
   requireFull: (c: Context) => Auth | Response
+  githubFor: GithubFactory
 }
 
 /** Outils qu'un Worker doit avoir pour repondre : git (dossier de la branche) et le CLI Claude Code. */
@@ -41,7 +47,7 @@ const asciiName = (n: string) => n.replace(/[^\x20-\x7e]/g, '_').replace(/["\\]/
 const wantsJson =(c: Context) => (c.req.header('accept') ?? '').includes('application/json')
 
 export function chatRoutes(app: Hono<Env>, ctx: Ctx) {
-  const { db, hub, html, form, csrfOk, requireFull } = ctx
+  const { db, hub, html, form, csrfOk, requireFull, githubFor } = ctx
 
   // Garde commune : session complete, jeton CSRF (POST), projet de l'utilisateur et, si l'adresse en contient un, chat de ce projet.
   const guard = async (c: Context, opts: { post?: boolean; chat?: boolean; raw?: boolean } = {}) => {
@@ -83,11 +89,13 @@ export function chatRoutes(app: Hono<Env>, ctx: Ctx) {
     const previews = previewsForJobs(db, jobIds)
     const models = modelsForJobs(db, jobIds)
     const generated = generatedForJobs(db, jobIds)
+    const placeTests = placeTestsForJobs(db, jobIds)
+    const patches = patchesForJobs(db, jobIds)
     const pendingMsg = messages.find((m) => m.status === 'pending')
     const pending = !!pendingMsg
     const noWorker = !!pendingMsg && pendingMsg.job_status === 'queued' && !!chat && !hub.hasCapable(a.user.id, CHAT_REQUIRES, chat.worker_id)
     const lease = chat ? leaseOfChat(db, chat.id) : undefined
-    return { chats, folders: listFolders(db, project.id), chat, lease: lease ? { label: lease.experience.label, placeId: lease.experience.place_id, state: lease.state } : null, messages, files, staged, events, models, generated, previews, pending, noWorker, hasProjectRepo: !!project.github_repo }
+    return { chats, folders: listFolders(db, project.id), chat, lease: lease ? { label: lease.experience.label, placeId: lease.experience.place_id, state: lease.state } : null, messages, files, staged, events, models, generated, placeTests, patches, previews, pending, noWorker, hasProjectRepo: !!project.github_repo }
   }
 
   const renderPage = (c: Context, a: Auth, project: Project, activeId: number | null, error?: string, status: Status = 200) => {
@@ -201,14 +209,27 @@ export function chatRoutes(app: Hono<Env>, ctx: Ctx) {
     const s = snapshot(g.a, g.project, g.chat!.id)
     c.header('Cache-Control', 'no-store')
     return c.json({
-      thread: threadHtml({ files: s.files, chatUrl: `/projects/${g.project.id}/chats/${g.chat!.id}`, messages: s.messages, events: s.events, previews: s.previews, models: s.models, generated: s.generated, noWorker: s.noWorker, workerName: s.chat?.worker_name ?? null }),
+      thread: threadHtml({ files: s.files, chatUrl: `/projects/${g.project.id}/chats/${g.chat!.id}`, messages: s.messages, events: s.events, previews: s.previews, models: s.models, generated: s.generated, placeTests: s.placeTests, patches: s.patches, csrf: g.a.session.csrf, noWorker: s.noWorker, workerName: s.chat?.worker_name ?? null }),
       pending: s.pending,
       busy: s.chats.some((x) => x.state === 'running' || x.state === 'queued'),
       unread: s.chats.filter((x) => x.state === 'unread').length,
       title: s.chat?.title ?? '',
       cost: chatCostLabel(s.messages),
+      // l'IA peut ouvrir sa branche (ou une fusion la refermer) pendant que le volet est affiche : pastilles et bouton « Merger dans main » suivent
+      meta: s.chat ? chatMetaHtml({ project: g.project, chat: s.chat, messages: s.messages, lease: s.lease }) : '',
+      canMerge: !!g.project.github_repo && !!s.chat?.branch_open,
     })
   })
+
+  /** Ce que le Worker sait d'un fichier joint qui reference la bibliotheque (l'original peut avoir ete supprime depuis : on l'indique quand meme). */
+  const refOf = (userId: number, x: { ref_kind: string | null; ref_id: string | null }) => {
+    if (x.ref_kind === 'library' && x.ref_id) return { ref: { kind: 'library', id: x.ref_id } }
+    if (x.ref_kind === 'model' && x.ref_id) {
+      const m = getModel(db, userId, x.ref_id)
+      return { ref: { kind: 'model', id: x.ref_id, title: m?.title ?? '' } }
+    }
+    return {}
+  }
 
   app.post('/projects/:id{[0-9]+}/chats/:cid{[0-9]+}/messages', async (c) => {
     const g = await guard(c, { post: true, chat: true })
@@ -245,7 +266,7 @@ export function chatRoutes(app: Hono<Env>, ctx: Ctx) {
     const jobId = hub.enqueue(a.user.id, 'ai.chat', {
       chatId: current.id, prompt, sessionId, contextHash: ctxState.context_hash, contextAge: ctxState.context_age, model: model || null, effort: effort || null, push: true,
       project: project.github_repo ? { slug: project.slug, url: `https://github.com/${project.github_repo}.git`, branch: current.branch, base: null, open: current.branch_open } : null,
-      attachments: chatAttachments(db, current.id).concat(files).map((x) => ({ id: x.id, name: x.name, kind: x.kind, mime: x.mime, size: x.size, sha256: x.sha256, current: files.includes(x) })),
+      attachments: chatAttachments(db, current.id).concat(files).map((x) => ({ id: x.id, name: x.name, kind: x.kind, mime: x.mime, size: x.size, sha256: x.sha256, current: files.includes(x), ...refOf(a.user.id, x) })),
       atelier: template ? { url: `https://github.com/${template.repo}.git`, base: template.branch } : null,
     }, { workerId: current.worker_id, requires: CHAT_REQUIRES })
     attachToMessage(db, addExchange(db, current.id, prompt, jobId), files.map((x) => x.id))
@@ -254,8 +275,43 @@ export function chatRoutes(app: Hono<Env>, ctx: Ctx) {
 
   // --- fichiers joints : televersement (corps brut, nom dans X-File-Name), retrait d'un fichier en attente, service ---------------------------
   const attBase = '/projects/:id{[0-9]+}/chats/:cid{[0-9]+}/attachments'
-  const attJson = (a: { id: string; name: string; kind: string; mime: string; size: number }, chatUrl: string) =>
-    ({ id: a.id, name: a.name, kind: a.kind, size: a.size, url: isInline(a as never) ? `${chatUrl}/attachments/${a.id}` : null })
+  const attJson = (a: { id: string; name: string; kind: string; mime: string; size: number; ref_kind?: string | null; ref_id?: string | null }, chatUrl: string) =>
+    ({ id: a.id, name: a.name, kind: a.kind, size: a.size, url: isInline(a as never) ? `${chatUrl}/attachments/${a.id}` : null, ...(a.ref_kind === 'model' && a.ref_id ? { model: a.ref_id, thumb: `/models/${a.ref_id}/thumb` } : {}) })
+
+  // --- elements de la bibliotheque references dans un message : choisis dans le selecteur du composeur, copies comme fichiers joints ---------------------
+  const pickerQuery = (raw: string | undefined) => (raw ?? '').toLowerCase().normalize('NFD').replace(/[̀-ͯ]/g, '').trim().slice(0, 100)
+  app.get('/projects/:id{[0-9]+}/chats/:cid{[0-9]+}/library-picker', async (c) => {
+    const g = await guard(c, { chat: true })
+    if ('res' in g) return g.res
+    c.header('Cache-Control', 'no-store')
+    const q = pickerQuery(c.req.query('q'))
+    if (c.req.query('type') === 'models') {
+      const items = listModels(db, g.a.user.id).filter((m) => !q || matchesModel(m, q)).slice(0, 60)
+      return c.json({ items: items.map((m) => ({ id: m.id, title: m.title, thumb: m.has_thumb ? `/models/${m.id}/thumb` : null, sub: [m.triangles ? `${m.triangles} triangles` : '', m.rig ? 'rigge' : ''].filter(Boolean).join(' · ') })) })
+    }
+    const words = q.split(/\s+/).filter(Boolean)
+    const hay = (i: ReturnType<typeof listImages>[number]) => [i.title, i.file_name, i.folder, i.description, i.tags, i.scope, i.style, i.subject, i.colors].join(' ').toLowerCase().normalize('NFD').replace(/[̀-ͯ]/g, '')
+    const items = listImages(db, g.a.user.id).filter((i) => words.every((w) => hay(i).includes(w))).slice(0, 60)
+    return c.json({ items: items.map((i) => ({ id: i.id, title: i.title || i.file_name, thumb: `/library/${i.id}/file`, sub: [i.scope, i.width && i.height ? `${i.width}x${i.height}` : ''].filter(Boolean).join(' · ') })) })
+  })
+
+  app.post(`${attBase}/from-library`, async (c) => {
+    const g = await guard(c, { post: true, chat: true, raw: true })
+    if ('res' in g) return g.res
+    let b: { kind?: unknown; id?: unknown }
+    try { b = (await c.req.json()) as typeof b } catch { return c.json({ error: 'Corps JSON invalide.' }, 400) }
+    const id = typeof b.id === 'string' ? b.id : ''
+    let src: { name: string; data: Buffer | null; ref: { kind: 'library' | 'model'; id: string } } | null = null
+    if (b.kind === 'image') { const i = getImage(db, g.a.user.id, id); if (i) src = { name: i.file_name || `${i.title || 'image'}.png`, data: readImage(i.id), ref: { kind: 'library', id: i.id } } }
+    else if (b.kind === 'model') { const m = getModel(db, g.a.user.id, id); if (m) src = { name: `${m.title || 'modele'}.glb`, data: readModel(m.id), ref: { kind: 'model', id: m.id } } }
+    if (!src || !src.data) return c.json({ error: 'Element introuvable dans ta bibliotheque.' }, 404)
+    try {
+      return c.json(attJson(saveStaged(db, g.a.user.id, g.chat!.id, src.name, src.data, src.ref), `/projects/${g.project.id}/chats/${g.chat!.id}`))
+    } catch (e) {
+      if (e instanceof AttachmentError) return c.json({ error: e.message }, e.status)
+      throw e
+    }
+  })
 
   app.post(attBase, async (c) => {
     const g = await guard(c, { post: true, chat: true, raw: true })
@@ -310,6 +366,44 @@ export function chatRoutes(app: Hono<Env>, ctx: Ctx) {
     const on = g.f.s('on') === '1'
     setThreeD(db, g.project.id, g.chat!.id, on)
     return wantsJson(c) ? c.json({ ok: true, threeD: on }) : c.redirect(`/projects/${g.project.id}/chats/${g.chat!.id}`, 303)
+  })
+
+  // Changement 3D de DEVELOP propose par l'IA : seul l'utilisateur l'autorise (valider), le refuse, ou retire son accord avant l'application.
+  // Valider renvoie le message a envoyer a l'IA pour qu'elle l'applique tout de suite (voir public/chat.js).
+  app.post('/projects/:id{[0-9]+}/chats/:cid{[0-9]+}/develop/:pid{[0-9]+}', async (c) => {
+    const g = await guard(c, { post: true, chat: true })
+    if ('res' in g) return g.res
+    const pid = Number(c.req.param('pid'))
+    const act = g.f.s('do')
+    let prompt: string | null = null
+    if (act === 'validate' || act === 'reject') {
+      const p = decidePatch(db, g.chat!.id, pid, act === 'validate')
+      if (!p) return c.json({ error: 'Ce changement a deja ete traite (ou remplace par un plus recent) : recharge le chat.' }, 409)
+      if (act === 'validate') prompt = applyPrompt(p)
+    } else if (act === 'revoke') {
+      if (!revokePatch(db, g.chat!.id, pid)) return c.json({ error: "Ce changement n'est plus en attente d'application." }, 409)
+    } else return c.json({ error: 'Action inconnue.' }, 400)
+    return wantsJson(c) ? c.json({ ok: true, prompt }) : c.redirect(`/projects/${g.project.id}/chats/${g.chat!.id}`, 303)
+  })
+
+  // --- « Merger dans main » : apercu (commits, fichiers, blocages), puis PR creee ou reutilisee et fusionnee avec le jeton GitHub de l'utilisateur ---
+  app.get('/projects/:id{[0-9]+}/chats/:cid{[0-9]+}/merge', async (c) => {
+    const g = await guard(c, { chat: true })
+    if ('res' in g) return g.res
+    syncChat(db, g.a.user.id, g.chat!.id)
+    const { gh: _gh, ...preview } = await mergePreview(db, githubFor, g.a.user.id, g.project, getChat(db, g.project.id, g.chat!.id)!)
+    c.header('Cache-Control', 'no-store')
+    return c.json(preview)
+  })
+
+  app.post('/projects/:id{[0-9]+}/chats/:cid{[0-9]+}/merge', async (c) => {
+    const g = await guard(c, { post: true, chat: true })
+    if ('res' in g) return g.res
+    const sha = g.f.s('sha')
+    if (!/^[0-9a-f]{40}$/.test(sha)) return c.json({ error: "Apercu manquant : rouvre-le avant de fusionner." }, 400)
+    syncChat(db, g.a.user.id, g.chat!.id)
+    const r = await mergeChat(db, githubFor, g.a.user.id, g.project, getChat(db, g.project.id, g.chat!.id)!, { method: g.f.s('squash') === '1' ? 'squash' : 'merge', expectedSha: sha })
+    return r.ok ? c.json(r) : c.json({ error: r.error, pr: r.pr ?? null }, r.status)
   })
 
   app.post('/projects/:id{[0-9]+}/chats/:cid{[0-9]+}/rename', async (c) => {

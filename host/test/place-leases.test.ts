@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { addExchange, createChat } from '../src/chats.ts'
+import { LOCK_MS, VALID_MS, applyPrompt, beginApply, decidePatch, getPatch, patchesForJobs, revokePatch } from '../src/develop-patches.ts'
 import { leaseOfChat, listBenches, releaseChatLease, releaseTestingBench, reserveBench, setLeaseState } from '../src/place-leases.ts'
 import { addExperience, createProject } from '../src/projects.ts'
 import type { PlaceOperation, RobloxClient } from '../src/roblox.ts'
@@ -124,6 +125,7 @@ test('API : reserver publie DEVELOP sur une place disponible ; rappeler rend la 
   assert.equal(r.status, 200)
   const j = await json(r)
   assert.deepEqual([j.placeId, j.universeId, j.source, j.status], ['9100000003', '3828411582', 'develop', 'published'])
+  assert.equal(j.robloxUserId, '1001', "Studio s'ouvre avec le compte du projet")
   assert.deepEqual(t.places.log, ['download 9100000002', 'publish 9100000003'])
   assert.deepEqual(t.places.published.get('9100000003'), place('develop'))
   assert.equal((await json(await a.lease())).status, 'already-leased')
@@ -174,7 +176,7 @@ test('API : mise en test (publiee, reservee a ce chat), reprise au tour suivant,
   assert.equal((await json(await a.lease())).status, 'resumed')
   assert.equal(t.places.log.length, before)
   assert.equal(leaseOfChat(t.c.db, a.chat.id)!.state, 'working')
-  assert.deepEqual(await json(await a.post('place-release')), { released: { label: 'Bench 1', placeId: '9100000003' }, state: 'available' })
+  assert.deepEqual(await json(await a.post('place-release')), { released: { label: 'Bench 1', placeId: '9100000003', slot: null }, state: 'available' })
   assert.deepEqual(await json(await a.post('place-release')), { released: null })
   assert.equal((await a.post('place-release', { state: 'garde' })).status, 400)
 })
@@ -205,7 +207,7 @@ test('pages : etats des places, liberation d\'une place en test, pilule « Modif
   const t = await setup()
   const a = t.chatFor('Combat')
   await a.lease()
-  let page = (await t.c.call('GET', `/projects/${t.id}`)).text
+  let page = (await t.c.call('GET', `/projects/${t.id}/experiences`)).text
   assert.match(page, />Working<\/span> <a href="\/projects\/\d+\/chats\/\d+">Combat<\/a>/)
   assert.match(page, /<span class="chip">Available<\/span>/, 'la seconde place est disponible')
   assert.doesNotMatch(page, /\/lease\/release/, 'une place en travail ne se libere pas depuis la page')
@@ -213,10 +215,16 @@ test('pages : etats des places, liberation d\'une place en test, pilule « Modif
   let chat = (await t.c.call('GET', `/projects/${t.id}/chats/${a.chat.id}`)).text
   assert.match(chat, /Place : Bench 1/)
   await a.post('place-release', { state: 'testing' })
-  page = (await t.c.call('GET', `/projects/${t.id}`)).text
+  page = (await t.c.call('GET', `/projects/${t.id}/experiences`)).text
   assert.match(page, />Testing<\/span>/)
   chat = (await t.c.call('GET', `/projects/${t.id}/chats/${a.chat.id}`)).text
   assert.match(chat, /A tester : Bench 1/)
+  // sous la reponse qui a mis la place en test : un bouton vers la page du jeu (pas le Creator Hub), dans un nouvel onglet
+  const box = /<div class="place-test">[\s\S]*?<\/div>\s*<\/div>/.exec(chat)?.[0] ?? ''
+  assert.match(box, /Bench 1/)
+  assert.match(box, /<a class="button primary" href="https:\/\/www\.roblox\.com\/games\/9100000003" target="_blank" rel="noopener noreferrer">Jouer/)
+  assert.equal(chat.match(/class="place-test"/g)?.length, 1, 'une seule reponse a mis la place en test')
+  assert.match(JSON.parse((await t.c.call('GET', `/projects/${t.id}/chats/${a.chat.id}/live`)).text).thread, /class="place-test"/, 'aussi dans le fil rafraichi')
 
   // pilule 3D
   assert.doesNotMatch(chat, /chip accent"[^>]*>Modifications 3D/)
@@ -230,4 +238,80 @@ test('pages : etats des places, liberation d\'une place en test, pilule « Modif
   assert.equal((await t.c.call('POST', `/projects/${t.id}/experiences/${eid}/lease/release`, { csrf: t.csrf })).res.status, 303)
   assert.equal(leaseOfChat(t.c.db, a.chat.id), undefined)
   assert.equal((await t.c.call('POST', `/projects/${t.id}/experiences/${eid}/lease/release`, { csrf: t.csrf })).res.status, 404)
+})
+
+// --- changements 3D de DEVELOP : proposes par l'IA, valides par l'utilisateur, appliques sous verrou court ----------------------------
+test('DEVELOP : propose (avec sa place de test en travail), valide par l\'utilisateur, applique sous verrou, compte rendu', async () => {
+  const t = await setup()
+  const a = t.chatFor('Map')
+  const SCRIPT = 'local p = Instance.new("Part")\np.Name = "Pont"\np.Parent = workspace'
+  // sans place de test : refuse
+  assert.equal((await a.post('develop-propose', { title: 'Pont', script: SCRIPT })).status, 409)
+  await a.lease()
+  const pr = await json(await a.post('develop-propose', { title: '  Pont  ', script: SCRIPT, rehearsal: 'ok' }))
+  assert.equal(pr.status, 'proposed')
+  const id = pr.id as number
+  // pas encore valide : l'application est refusee, rien n'est verrouille
+  const early = await a.post('develop-apply', { patchId: id })
+  assert.equal(early.status, 409)
+  assert.match(String((await json(early)).error), /pas encore valide/)
+
+  // l'utilisateur valide (accord explicite) : un message pour l'IA est renvoye
+  const v = await t.c.call('POST', `/projects/${t.id}/chats/${a.chat.id}/develop/${id}`, { csrf: t.csrf, do: 'validate' })
+  assert.equal(v.res.status, 303)
+  assert.equal(getPatch(t.c.db, id)!.status, 'validated')
+  assert.match(applyPrompt(getPatch(t.c.db, id)!), new RegExp(`develop_apply", patch=${id}`))
+
+  a.nextTurn()
+  const ap = await json(await a.post('develop-apply', { patchId: id }))
+  assert.deepEqual([ap.placeId, ap.universeId, ap.script, ap.robloxUserId], ['9100000002', '3828411582', SCRIPT, '1001'], 'le script VALIDE, sur DEVELOP')
+  assert.equal(getPatch(t.c.db, id)!.status, 'applying')
+  // un autre chat ne peut pas toucher DEVELOP pendant ce temps
+  const b = t.chatFor('Autre')
+  await b.lease()
+  const idB = (await json(await b.post('develop-propose', { title: 'Arbre', script: 'x()' }))).id as number
+  await t.c.call('POST', `/projects/${t.id}/chats/${b.chat.id}/develop/${idB}`, { csrf: t.csrf, do: 'validate' })
+  const locked = await b.post('develop-apply', { patchId: idB })
+  assert.equal(locked.status, 409)
+  assert.match(String((await json(locked)).error), /deja en cours de modification/)
+
+  assert.equal((await json(await a.post('develop-done', { patchId: id, ok: true, version: 31 }))).status, 'applied')
+  assert.deepEqual([getPatch(t.c.db, id)!.version, getPatch(t.c.db, id)!.place_id], [31, 9100000002])
+  // DEVELOP libre : l'autre chat passe ; un echec avant modification le laisse valide
+  assert.equal((await json(await b.post('develop-apply', { patchId: idB }))).script, 'x()')
+  assert.equal((await json(await b.post('develop-done', { patchId: idB, ok: false, retry: true, error: 'DEVELOP ouvert ailleurs' }))).status, 'validated')
+  // le patch d'un autre chat est introuvable
+  assert.equal((await a.post('develop-apply', { patchId: idB })).status, 404)
+})
+
+test('DEVELOP : verrou perime libere tout seul ; validation trop ancienne ; refus et retrait de l\'accord ; nouvelle proposition remplace l\'ancienne', async () => {
+  const t = await setup()
+  const a = t.chatFor('Map')
+  await a.lease()
+  const first = (await json(await a.post('develop-propose', { title: 'Un', script: 'x()' }))).id as number
+  const second = (await json(await a.post('develop-propose', { title: 'Deux', script: 'y()' }))).id as number
+  assert.equal(getPatch(t.c.db, first)!.status, 'superseded')
+  // une proposition remplacee ne se valide plus
+  const stale = await t.c.call('POST', `/projects/${t.id}/chats/${a.chat.id}/develop/${first}`, { csrf: t.csrf, do: 'validate' }, { accept: 'application/json' })
+  assert.equal(stale.res.status, 409)
+
+  await t.c.call('POST', `/projects/${t.id}/chats/${a.chat.id}/develop/${second}`, { csrf: t.csrf, do: 'validate' })
+  assert.equal(revokePatch(t.c.db, a.chat.id, second), true)
+  assert.equal((await a.post('develop-apply', { patchId: second })).status, 409, 'accord retire')
+
+  const third = (await json(await a.post('develop-propose', { title: 'Trois', script: 'z()' }))).id as number
+  decidePatch(t.c.db, a.chat.id, third, true, Date.now() - VALID_MS - 1000)
+  assert.match(String((await json(await a.post('develop-apply', { patchId: third }))).error), /plus de 24 h/)
+
+  const fourth = (await json(await a.post('develop-propose', { title: 'Quatre', script: 'w()' }))).id as number
+  decidePatch(t.c.db, a.chat.id, fourth, true)
+  const begun = beginApply(t.c.db, t.id, a.chat.id, fourth, 9100000002, Date.now() - LOCK_MS - 1000)
+  assert.notEqual(typeof begun, 'string')
+  // le Worker n'a jamais rendu compte : le verrou tombe, le changement redevient valide et peut etre reapplique
+  assert.equal(patchesForJobs(t.c.db, [getPatch(t.c.db, fourth)!.job_id]).get(getPatch(t.c.db, fourth)!.job_id)!.at(-1)!.status, 'validated')
+  assert.equal((await a.post('develop-apply', { patchId: fourth })).status, 200)
+  // refus par l'utilisateur
+  const fifth = (await json(await a.post('develop-propose', { title: 'Cinq', script: 'v()' }))).id as number
+  await t.c.call('POST', `/projects/${t.id}/chats/${a.chat.id}/develop/${fifth}`, { csrf: t.csrf, do: 'reject' })
+  assert.equal(getPatch(t.c.db, fifth)!.status, 'rejected')
 })

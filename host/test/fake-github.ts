@@ -17,10 +17,15 @@ export function fakeGithub(o: {
   patchStatus?: number
   /** Nombre de listes de branches qui renvoient un depot encore vide apres generate (depot « pas pret »). */
   notReadyListings?: number
+  /** Comparaisons base...tete (cle « depot base...tete »), pour l'apercu de fusion. */
+  compare?: Record<string, { ahead_by: number; behind_by: number; commits: { sha: string; commit: { message: string } }[]; files: { filename: string; status: string; additions: number; deletions: number }[] }>
+  /** Reponse forcee de la fusion d'une PR (405 : protegee...). */
+  mergeStatus?: number
 } = {}) {
   const calls: { method: string; url: string; init: RequestInit }[] = []
   const repos = new Map<string, FakeRepo>((o.repos ?? DEFAULT_REPOS).map((r) => [r.full_name, { ...r, branches: [...r.branches] }]))
   let notReady = 0
+  const pulls: { repo: string; number: number; url: string; open: boolean; head: string; base: string; title: string; body: string; merge: null | Record<string, unknown> }[] = []
   const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status })
 
   const fetchImpl = (async (url: string, init: RequestInit = {}) => {
@@ -34,7 +39,29 @@ export function fakeGithub(o: {
       if (u.searchParams.get('page') !== '1') return json([])
       return json([...repos.values()].map((r) => ({ full_name: r.full_name, default_branch: r.default_branch, is_template: !!r.is_template, private: !!r.private })))
     }
-    let m = /^\/repos\/([^/]+\/[^/]+)\/generate$/.exec(path)
+    let m = /^\/repos\/([^/]+\/[^/]+)\/compare\/(.+)$/.exec(path)
+    if (m) {
+      const cmp = o.compare?.[`${m[1]} ${decodeURIComponent(m[2])}`]
+      return cmp ? json(cmp) : json({ message: 'Not Found' }, 404)
+    }
+    m = /^\/repos\/([^/]+\/[^/]+)\/pulls$/.exec(path)
+    if (m && method === 'GET') return json(pulls.filter((p) => p.repo === m![1] && p.open && `${m![1].split('/')[0]}:${p.head}` === u.searchParams.get('head') && p.base === u.searchParams.get('base')).map((p) => ({ number: p.number, html_url: p.url })))
+    if (m && method === 'POST') {
+      const body = JSON.parse(init.body as string) as { head: string; base: string; title: string; body: string }
+      const pr = { repo: m[1], number: pulls.length + 1, url: `https://github.com/${m[1]}/pull/${pulls.length + 1}`, open: true, ...body, merge: null as null | Record<string, unknown> }
+      pulls.push(pr)
+      return json({ number: pr.number, html_url: pr.url }, 201)
+    }
+    m = /^\/repos\/([^/]+\/[^/]+)\/pulls\/(\d+)\/merge$/.exec(path)
+    if (m && method === 'PUT') {
+      const pr = pulls.find((p) => p.repo === m![1] && p.number === Number(m![2]))
+      if (!pr) return json({ message: 'Not Found' }, 404)
+      if (o.mergeStatus && o.mergeStatus !== 200) return json({ message: 'Base branch was modified. Review and try the merge again.' }, o.mergeStatus)
+      pr.merge = JSON.parse(init.body as string)
+      pr.open = false
+      return json({ merged: true, sha: 'f'.repeat(40) })
+    }
+    m = /^\/repos\/([^/]+\/[^/]+)\/generate$/.exec(path)
     if (m && method === 'POST') {
       if (o.generate) return o.generate()
       const tpl = repos.get(m[1])
@@ -76,6 +103,7 @@ export function fakeGithub(o: {
   return {
     calls,
     repos,
+    pulls,
     githubFor: (token: string) => createGithubClient(token, fetchImpl, async () => {}),
     generateBody: () => JSON.parse(calls.find((c) => c.url.endsWith('/generate'))!.init.body as string) as Record<string, unknown>,
   }

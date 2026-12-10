@@ -102,3 +102,19 @@ test('ai.chat : fichiers livres dans l atelier et cites a l IA ; sans telecharge
   await h['ai.chat'](ctx({ payload: { chatId: 8, prompt: 'x', sessionId: null, push: true, atelier: null, project: null, attachments: [info(1, 'liste.csv', data)] } }))
   assert.ok(events.some((e) => /ne sait pas telecharger/.test(e)))
 })
+
+test('elements de la bibliotheque : lien lu dans le payload (ou ignore s il est mal forme), id et outils indiques a l IA', () => {
+  const sha = 'a'.repeat(64)
+  const list = attachmentList({ attachments: [
+    { id: '1'.repeat(32), name: 'bouclier.png', kind: 'image', size: 3, sha256: sha, current: true, ref: { kind: 'library', id: '2'.repeat(32) } },
+    { id: '3'.repeat(32), name: 'Chevalier.glb', kind: 'other', size: 3, sha256: sha, current: true, ref: { kind: 'model', id: '4'.repeat(32), title: 'Chevalier\n' } },
+    { id: '5'.repeat(32), name: 'x.png', kind: 'image', size: 3, sha256: sha, current: true, ref: { kind: 'autre', id: '../x' } },
+  ] })
+  assert.deepEqual(list.map((f) => f.ref), [{ kind: 'library', id: '2'.repeat(32), title: '' }, { kind: 'model', id: '4'.repeat(32), title: 'Chevalier ' }, undefined])
+  const block = attachmentsBlock(list.map((f) => ({ ...f, rel: `_uploads/${f.name}` })))
+  assert.match(block, /_uploads\/bouclier\.png \(image de SA BIBLIOTHEQUE, id 2{32} ; ouvre-la avec Read/)
+  assert.match(block, /meshy_generate accepte cet id comme image_id/)
+  assert.match(block, /_uploads\/Chevalier\.glb \(MODELE 3D de sa bibliotheque « Chevalier  », id 4{32} ; model_get/)
+  assert.match(block, /model_build avec base = ce fichier/)
+  assert.match(block, /_uploads\/x\.png \(image : ouvre-la avec Read/)
+})

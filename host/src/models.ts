@@ -26,6 +26,12 @@ export interface ModelRow {
   /** Taille du FBX du maillage pour Roblox (0 : pas de FBX) */
   fbx_size: number
   roblox_status: string; roblox_asset_id: string | null; roblox_op: string | null; roblox_error: string | null; roblox_owner: string | null; roblox_account_id: number | null; published_by: string | null; published_at: number | null
+  /** Tache Meshy dont vient ce modele (null : construit dans Blender ou depose) */
+  meshy_task: string | null
+  /** 1 : l'utilisateur a valide CE maillage pour une texture Meshy (remis a 0 des que le fichier change) */
+  meshy_approved: number
+  /** Etape Meshy du modele (tache liee) : maillage brut, texture (non reduit), ou reduction (modele final) ; null hors Meshy. */
+  meshy_kind?: 'mesh' | 'texture' | 'remesh' | null
 }
 
 export interface AnimationRow {
@@ -117,7 +123,7 @@ export function parseGlb(buf: Buffer): GlbCheck {
 
 // --- ajout, lecture, modification, suppression ------------------------------------------------------------------------------------------------
 
-const COLS = 'id, user_id, title, description, tags, triangles, vertices, objects, materials, dims, size, sha256, source, blender, job_id, block_n, has_thumb, created_at, in_library, animations, rig, script, fbx_size, roblox_status, roblox_asset_id, roblox_op, roblox_error, roblox_owner, roblox_account_id, published_by, published_at'
+const COLS = 'id, user_id, title, description, tags, triangles, vertices, objects, materials, dims, size, sha256, source, blender, job_id, block_n, has_thumb, created_at, in_library, animations, rig, script, fbx_size, roblox_status, roblox_asset_id, roblox_op, roblox_error, roblox_owner, roblox_account_id, published_by, published_at, meshy_task, meshy_approved, (SELECT kind FROM meshy_tasks WHERE meshy_tasks.id = meshy_task) AS meshy_kind'
 const ACOLS = 'id, model_id, user_id, name, duration, fps, size, sha256, created_at, roblox_status, roblox_asset_id, roblox_op, roblox_error, roblox_owner, roblox_account_id, published_by, published_at'
 const num = (v: unknown, max = 1e9) => (typeof v === 'number' && Number.isFinite(v) && v >= 0 ? Math.min(Math.floor(v), max) : 0)
 
@@ -156,11 +162,14 @@ export function cleanRig(raw: unknown): string {
 }
 export const bonesOf = (m: Pick<ModelRow, 'rig'>): RigBone[] => { try { return (JSON.parse(m.rig) as { bones: RigBone[] }).bones } catch { return [] } }
 
-const usedBytes = (db: Db, userId: number) => {
+/** Octets occupes par les modeles d'un utilisateur : GLB, FBX, animations et variantes de texture (voir model-textures.ts). */
+export const modelBytesUsed = (db: Db, userId: number) => {
   const a = db.prepare('SELECT COALESCE(SUM(size + fbx_size), 0) AS b FROM models WHERE user_id = ?').get(userId) as { b: number }
   const b = db.prepare('SELECT COALESCE(SUM(size), 0) AS b FROM model_animations WHERE user_id = ?').get(userId) as { b: number }
-  return a.b + b.b
+  const t = db.prepare('SELECT COALESCE(SUM(size), 0) AS b FROM model_textures WHERE user_id = ?').get(userId) as { b: number }
+  return a.b + b.b + t.b
 }
+const usedBytes = modelBytesUsed
 const cleanScript = (v: unknown) => (typeof v === 'string' ? v.slice(0, 60_000) : '')
 
 /** Ajoute un modele a la bibliotheque de l'utilisateur. Toutes les limites sont verifiees ici. */
@@ -241,6 +250,8 @@ export function updateModel(db: Db, userId: number, id: string, m: NewModel): Mo
     size ? size.map((x) => Math.round(Math.abs(x) * 1e4) / 1e4).join(',') : '', m.glb.length, createHash('sha256').update(m.glb).digest('hex'), typeof m.blender === 'string' ? m.blender.slice(0, 20) : old.blender,
     thumb || old.has_thumb ? 1 : 0, JSON.stringify(st.animations), rig || old.rig, cleanScript(m.script) || old.script, newFbx ? newFbx.length : old.fbx_size, id,
   )
+  // la validation d'un maillage Meshy porte sur CE fichier : une nouvelle version doit etre validee de nouveau avant d'etre texturee
+  if (createHash('sha256').update(m.glb).digest('hex') !== old.sha256) db.prepare('UPDATE models SET meshy_approved = 0 WHERE id = ?').run(id)
   // une ancienne animation qui n'existe plus dans cette version et n'a pas ete importee sur Roblox disparait ; celles deja importees restent (elles existent chez Roblox)
   const names = new Set(st.animations.map((a) => a.name))
   for (const a of listAnimationRows(db, id)) if (!names.has(a.name) && a.roblox_status !== 'published' && a.roblox_status !== 'publishing') removeAnimation(db, a)
@@ -294,7 +305,7 @@ export const countModels = (db: Db, userId: number) => (db.prepare('SELECT COUNT
 export function modelsForJobs(db: Db, jobIds: number[]): Map<number, ModelRow[]> {
   const out = new Map<number, ModelRow[]>()
   if (!jobIds.length) return out
-  const cols = COLS.split(', ').filter((c) => c !== 'job_id' && c !== 'block_n').map((c) => `m.${c}`).join(', ')
+  const cols = COLS.slice(0, COLS.indexOf(', (SELECT')).split(', ').filter((c) => c !== 'job_id' && c !== 'block_n').map((c) => `m.${c}`).join(', ') + ', (SELECT kind FROM meshy_tasks t WHERE t.id = m.meshy_task) AS meshy_kind'
   for (const r of db.prepare(`SELECT ${cols}, s.job_id AS job_id, s.block_n AS block_n FROM model_shows s JOIN models m ON m.id = s.model_id WHERE s.job_id IN (${jobIds.map(() => '?').join(',')}) ORDER BY s.block_n, m.created_at`).all(...jobIds) as unknown as ModelRow[]) {
     if (!out.has(r.job_id!)) out.set(r.job_id!, [])
     out.get(r.job_id!)!.push(r)
@@ -314,6 +325,7 @@ function removeFiles(db: Db, ids: string[]) {
   for (const id of ids) {
     rmSync(glbOf(id), { force: true }); rmSync(thumbOf(id), { force: true }); rmSync(fbxOf(id), { force: true })
     for (const a of listAnimationRows(db, id)) rmSync(animOf(a.id), { force: true })
+    for (const t of db.prepare('SELECT id FROM model_textures WHERE model_id = ?').all(id) as unknown as { id: string }[]) rmSync(join(dir(), 'textures', t.id), { force: true })
   }
 }
 

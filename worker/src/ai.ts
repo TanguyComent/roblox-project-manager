@@ -16,12 +16,15 @@ import { resolveCodex, type CodexCli } from './codex.ts'
 import { imageTools } from './image-tools.ts'
 import { libraryTools } from './library-tools.ts'
 import { modelTools } from './model-tools.ts'
+import { meshyTools } from './meshy-tools.ts'
 import { ModelSync, uploadModels, type ModelResult } from './models.ts'
 import { modelPublishTools } from './model-publish-tools.ts'
 import { vaultContext, vaultTools } from './vault-tools.ts'
 import { chatTools, type ChatToolsState } from './chat-tools.ts'
 import { placeTools } from './place-tools.ts'
-import { createStudio } from './studio.ts'
+import { createStudio, STUDIO_STATE_FILE } from './studio.ts'
+import { bundledRojoVersion, rojoPluginPaths, serveRojo, type RojoServer } from './rojo.ts'
+import { startCompiler, type Compiler } from './compile.ts'
 import { studioTools } from './studio-tools.ts'
 import { buildPreviews, fixRequest, type PreviewResult } from './preview.ts'
 import { ToolServer } from './tools.ts'
@@ -35,6 +38,10 @@ export interface AiOptions {
   studio?: import('./studio.ts').Studio
   /** MCP de Studio de cette machine (attente de Studio pret, outils studio_* de l'IA) ; null : pas de Studio pilotable. */
   studioMcp?: import('./studio-mcp.ts').StudioMcp | null
+  /** Lancement de « rojo serve » pour le sync des places de test (remplacable en test). */
+  serveRojo?: (dir: string, project: string | null) => Promise<RojoServer>
+  /** Compilateur d'un emplacement pour le sync des places de test (remplacable en test). */
+  compileSlot?: (dir: string, slot: string) => Promise<Compiler>
   pluginDir?: string
   /** Passes de correction automatique quand un apercu echoue (0 = aucune). */
   fixRounds?: number
@@ -58,7 +65,7 @@ export interface AiOptions {
 export const DEFAULT_ALLOW = ['Read', 'Edit', 'Write', 'Glob', 'Grep', 'Bash(git *)']
 export const DEFAULT_DENY = ['Bash(git push *)', 'Bash(git push)', 'Bash(git * push *)', 'Bash(git * push)', 'Bash(git remote *)', 'Bash(git * remote *)', 'WebFetch', 'WebSearch']
 /** Nos outils (serveur « rpm », voir chat-tools.ts) : les seuls outils MCP autorises. */
-export const TOOL_ALLOW = ['mcp__rpm__ui_preview', 'mcp__rpm__project', 'mcp__rpm__library_search', 'mcp__rpm__library_get', 'mcp__rpm__library_publish', 'mcp__rpm__model_build', 'mcp__rpm__model_search', 'mcp__rpm__model_get', 'mcp__rpm__model_publish', 'mcp__rpm__vault_search', 'mcp__rpm__vault_read', 'mcp__rpm__vault_write', 'mcp__rpm__vault_attach', 'mcp__rpm__image_generate', 'mcp__rpm__image_reference', 'mcp__rpm__test_place']
+export const TOOL_ALLOW = ['mcp__rpm__ui_preview', 'mcp__rpm__project', 'mcp__rpm__library_search', 'mcp__rpm__library_get', 'mcp__rpm__library_publish', 'mcp__rpm__model_build', 'mcp__rpm__model_search', 'mcp__rpm__model_get', 'mcp__rpm__model_texture', 'mcp__rpm__model_publish', 'mcp__rpm__vault_search', 'mcp__rpm__vault_read', 'mcp__rpm__vault_write', 'mcp__rpm__vault_attach', 'mcp__rpm__image_generate', 'mcp__rpm__image_reference', 'mcp__rpm__meshy_generate', 'mcp__rpm__meshy_texture', 'mcp__rpm__meshy_reduce', 'mcp__rpm__test_place']
 
 const MAX_PROMPT = 20_000
 const MAX_DIFF = 30_000
@@ -92,9 +99,12 @@ function toolSummary(name: string, input: Record<string, unknown>, cwd: string):
     case 'Task': case 'Agent': return `Sous-agent : ${String(input.description ?? '')}`
     case 'TodoWrite': return 'Mise a jour de la liste de taches'
     case 'mcp__rpm__ui_preview': return `Capture de ${String(input.file ?? '')}${input.root === 'sandbox' ? ' (atelier)' : ''}`
-    case 'mcp__rpm__project': return input.action === 'open_branch' ? 'Ouverture de la branche de travail du projet' : 'Lecture du projet'
+    case 'mcp__rpm__project': return input.action === 'open_branch' ? 'Ouverture de la branche de travail du projet' : input.action === 'sync_main' ? 'Fusion de la branche principale dans la branche de travail' : 'Lecture du projet'
     case 'mcp__rpm__image_generate': return `Generation d'image : ${clip(String(input.prompt ?? ''), 120)}`
     case 'mcp__rpm__image_reference': return input.id ? "Lecture d'une image validee" : "Images validees par l'utilisateur"
+    case 'mcp__rpm__meshy_generate': return input.task ? `Meshy : suite de la generation « ${String(input.name ?? '')} »` : `Meshy : generation du maillage « ${String(input.name ?? '')} »`
+    case 'mcp__rpm__meshy_texture': return `Meshy : texture de « ${String(input.name ?? '')} »`
+    case 'mcp__rpm__meshy_reduce': return `Meshy : reduction de « ${String(input.name ?? '')} »`
     default: return name
   }
 }
@@ -242,7 +252,12 @@ function chatPayload(p: unknown): ChatPayload {
 }
 
 /** Places de test : reservation, liberation (en test ou non), la 3D. */
-export const PLACES_CONTEXT = `PLACES DE TEST ROBLOX : pour tester ton travail dans Studio, reserve une place avec test_place(action="lease") : Studio s'ouvre dessus, sur ta machine. Elle part de DEVELOP (la reference 3D), ou du fichier Template.rbxl de ta branche s'il existe. Quand tu as fini, libere-la : test_place(action="release", test=true) pour que l'utilisateur teste ce que tu as fait (elle est publiee et reste a toi ; apres son retour, lease te la rend), ou test=false si ca ne vaut pas un test. Ne ferme jamais Studio toi-meme (c'est automatique), mais sauvegarde la place avant de liberer. Un tour termine sans liberation rend la place disponible. Si tu modifies l'environnement 3D (terrain, decors, objets poses dans Workspace), appelle test_place(action="mark_3d") : a la liberation, l'etat de la place sera sauvegarde dans Template.rbxl sur ta branche. Une modification de CODE seule ne demande ni mark_3d ni Template.rbxl.
+export const PLACES_CONTEXT = `PLACES DE TEST ROBLOX : le jeu a des EMPLACEMENTS (lobby, game... : un dossier places/<emplacement> du depot chacun). Pour tester ton travail dans Studio, reserve une place pour l'emplacement que tu modifies avec test_place(action="lease", place="<emplacement>") : Studio s'ouvre dessus, sur ta machine, avec l'emplacement compile et ton code deja synchronise par Rojo. Elle part de la place DEVELOP de l'emplacement (la reference 3D), ou du fichier places/<emplacement>/Template.rbxl de ta branche s'il existe. Quand tu as fini, libere-la : test_place(action="release", test=true) pour que l'utilisateur teste ce que tu as fait (elle est publiee et reste a toi ; apres son retour, lease te la rend), ou test=false si ca ne vaut pas un test. Ne ferme jamais Studio toi-meme (c'est automatique), mais sauvegarde la place avant de liberer. Un tour termine sans liberation rend la place disponible. Si tu modifies l'environnement 3D (terrain, decors, objets poses dans Workspace), appelle test_place(action="mark_3d") : a la liberation, l'etat de la place sera sauvegarde dans le Template.rbxl de l'emplacement sur ta branche. Une modification de CODE seule ne demande ni mark_3d ni Template.rbxl.
+DEVELOP (la reference) : tu n'y as jamais acces directement. Si l'utilisateur te demande de changer la map de DEVELOP (changement PUREMENT 3D : decors, terrain, eclairage, modeles), ecris un script Luau idempotent qui fait ce changement, reserve ta place de test du meme emplacement et propose-le : test_place(action="develop_propose", title=..., script=...) (il y est execute et verifie : aucun script, aucune interface). Fais-y tes modifications 3D destinees a DEVELOP PAR CE SCRIPT, pas a la main. Puis sauvegarde, libere la place en test et demande a l'utilisateur de tester et de valider. Seulement quand il a valide ce numero : test_place(action="develop_apply", patch=<numero>) (le Worker l'applique en quelques minutes et rend DEVELOP aussitot).
+`
+
+/** Consignes Meshy (modeles 3D generes a partir d'une image validee) : ajoutees au contexte quand le Worker est relie au Host. */
+export const MESHY_CONTEXT = `MESHY (modeles 3D a partir d'une image), en TROIS etapes validees chacune par l'utilisateur dans la fenetre du modele : 1) meshy_generate : MAILLAGE sans texture et sans limite de triangles, a partir d'une image de ce chat (jointe par l'utilisateur, de sa bibliotheque, ou generee) ; QUAND L'UTILISATEUR TE DEMANDE EXPLICITEMENT un modele Meshy a partir d'une image, c'est sa validation : lance-le directement, sans lui demander de valider l'image ; 2) meshy_texture, apres validation du maillage ; 3) meshy_reduce, apres validation du modele texture : reduction vers un nombre de triangles utilisable sur Roblox (20 000 au plus), qui donne le modele final. Ne retouche pas le modele avant la reduction. Les credits Meshy coutent cher : ne lance une etape que si l'utilisateur la demande ou accepte ta proposition (s'il ne l'a pas demandee, propose-la et attends sa reponse), une fois, sans boucle. Le rig, les animations et les variantes de couleur, tu les fais TOI-MEME dans Blender sur le modele final (model_build avec base=...), pas avec Meshy. Si Meshy n'est pas configure ou refuse, ne reessaie pas : dis-le a l'utilisateur en une phrase et propose model_build.
 `
 
 /** Consignes d'usage de la generation d'images (Codex) : ajoutees au contexte seulement si ce Worker sait generer des images. */
@@ -251,12 +266,13 @@ export const IMAGE_GEN_CONTEXT = `IMAGES GENEREES (Codex) : image_generate cree 
 - MODELE 3D : si l'utilisateur veut un modele 3D et n'a pas d'image, PROPOSE d'abord d'en generer une (image_generate : personnage ou objet entier, trois quarts, fond uni), puis attends qu'il la valide (bouton « Valider comme reference »). Ne lance model_build qu'apres cette validation : appelle image_reference pour recuperer l'image validee, observe-la et modelise d'apres elle. S'il demande directement un modele sans image, construis-le sans en generer.
 `
 
-const contextBlock = (o: { atelier: string; project: ChatPayload['project']; reference: string | null; worktree: string | null; open: boolean; vault?: { index: string; count: number; pinned?: string } | null; images?: boolean }) => `[Contexte automatique]
+const contextBlock = (o: { atelier: string; project: ChatPayload['project']; reference: string | null; worktree: string | null; open: boolean; vault?: { index: string; count: number; pinned?: string } | null; images?: boolean; meshy?: boolean }) => `[Contexte automatique]
 Ton dossier de travail est l'ATELIER de ce chat : ${o.atelier}
 C'est un espace libre (copie du kit de composants du studio quand il y en a un), jamais pousse sur GitHub : ideal pour discuter et imaginer des interfaces avec de FAUSSES donnees.
 ${o.project ? `Le projet « ${o.project.slug} » (depot GitHub) est accessible par l'outil project :
 - project(action="read") : copie en LECTURE SEULE de la branche principale (${o.reference}). Lis-y le code et les composants existants ; n'y modifie JAMAIS rien (tout est restaure apres ton tour).
-- project(action="open_branch") : cree la branche de travail de ce chat (« ${o.project.branch} ») dans ${o.worktree} : c'est la qu'on modifie le vrai projet, avec des chemins absolus. Commit et push sont faits automatiquement ; pour commiter toi-meme : git -C "<dossier>" add -A, puis git -C "<dossier>" commit. Ne fais jamais de git push.
+- project(action="open_branch") : cree la branche de travail de ce chat (« ${o.project.branch} ») dans ${o.worktree} : c'est la qu'on modifie le vrai projet, avec des chemins absolus. Commit et push sont faits automatiquement ; pour commiter toi-meme : git -C "<dossier>" add -A, puis git -C "<dossier>" commit. Ne fais jamais de git push, ni de git merge / pull / fetch toi-meme.
+- project(action="sync_main") : fusionne la branche principale a jour dans ta branche. C'est l'utilisateur qui fusionne ta branche dans la branche principale (bouton « Merger dans main ») : quand il te demande de te synchroniser, ou si ta branche est en retard, appelle sync_main, resous les conflits eventuels, verifie que tout compile, puis commite.
 ${o.open ? `La branche de travail est DEJA ouverte : ${o.worktree}` : "La branche de travail n'est pas encore ouverte."}` : "Ce projet n'a pas de depot GitHub : tu travailles uniquement dans l'atelier."}
 
 Regles de travail :
@@ -268,7 +284,7 @@ Tu n'as pas de shell general (seul git est autorise) : lis avec Read / Glob / Gr
 MODELES 3D : si l'utilisateur te demande un modele 3D, construis-le avec model_build (script Blender ; tu vois trois rendus, corrige jusqu'a ce que ce soit bon) puis montre-le avec un bloc \`\`\`rpm-model {"file": "_models/<nom>.glb", "title": "..."}\`\`\` : il est alors ajoute a sa bibliotheque de modeles. Le skill rpm-3d detaille la methode.
 ANIMATIONS 3D ET ROBLOX : un modele = un MAILLAGE (rigge ou non) + des ANIMATIONS (un fichier chacune). Tu SAIS animer (cette consigne remplace toute ancienne indication disant le contraire) : construis des pieces SEPAREES et NOMMEES (Head, Torso, ArmL, ArmR, LegL, LegR, Sword...) avec leur pivot aux articulations ; chaque piece devient un os, et animation(nom, fps) puis a.key(piece, image, rotation=en degres, location=decalage) declarent des animations nommees (Idle, Walk, Attack...), jouables dans la visionneuse. rig() demande le squelette sans animation. Pour AJOUTER une animation a un modele existant : model_search puis model_get (il te donne son script), puis model_build avec ce script complete (meme name) : le maillage n'est pas reimporte. Pour IMPORTER sur Roblox (maillage et/ou animations, chacune avec son identifiant) : model_publish, de toi-meme des que l'utilisateur le demande ou que le jeu en a besoin.
 ${o.project ? PLACES_CONTEXT : ''}${vaultContext(o.vault ?? null)}IMAGES : l'utilisateur a une bibliotheque d'images (icones, fonds...). Des qu'une interface a besoin d'une image, appelle library_search AVANT d'en inventer une ; si une image convient, library_get la recupere (tu la vois) et te donne la reference EXACTE a mettre dans la propriete Image : recopie-la telle quelle. Quand tu INTEGRES un concept valide dans le projet (branche ouverte), appelle library_publish : il publie sur Roblox les images utilisees et remplace les references provisoires rbxlib:// par les vrais rbxassetid:// dans le code ; n'ecris jamais un rbxassetid:// toi-meme.
-${o.images ? IMAGE_GEN_CONTEXT : ''}Pour MONTRER une interface a l'utilisateur, termine ta reponse par un bloc \`\`\`rpm-ui contenant {"file": "<story depuis la racine du depot>", "root": "sandbox|project", "viewport": "UI Labs|Desktop|Tablette|Telephone", "title": "<titre>"}. Le skill rpm-ui detaille tout : utilise-le.
+${o.images ? IMAGE_GEN_CONTEXT : ''}${o.meshy ? MESHY_CONTEXT : ''}Pour MONTRER une interface a l'utilisateur, termine ta reponse par un bloc \`\`\`rpm-ui contenant {"file": "<story depuis la racine du depot>", "root": "sandbox|project", "viewport": "UI Labs|Desktop|Tablette|Telephone", "title": "<titre>"}. Le skill rpm-ui detaille tout : utilise-le.
 A la fin, resume en quelques phrases ce que tu as fait.
 
 [Demande]
@@ -321,7 +337,7 @@ export function aiHandlers(o: AiOptions): Record<string, JobHandler> {
         const paths = p.project ? o.git.projectPaths(p.project.slug, p.project.branch) : null
         if (paths) { reserve(paths.repo); reserve(paths.worktree) }
         const state: ChatToolsState = {
-          git: o.git, ctx, atelier: cwd, emulatorDir: o.emulatorDir, branchOpen: false, startHead: null,
+          git: o.git, ctx, atelier: cwd, emulatorDir: o.emulatorDir, branchOpen: false, startHead: null, token: typeof field(ctx.payload, 'token') === 'string' ? field(ctx.payload, 'token') as string : null,
           referenceReady: !!paths && existsSync(join(paths.repo, '.git')),
           project: p.project ? { slug: p.project.slug, url: p.project.url, branch: p.project.branch, base: p.project.base } : null,
         }
@@ -346,10 +362,20 @@ export function aiHandlers(o: AiOptions): Record<string, JobHandler> {
         if (codexCli && ctx.imageApi && !codexFound) ctx.event('warn', "Generation d'images indisponible : le CLI « codex » ne repond pas sur ce Worker (installe-le, connecte-toi avec « codex login », puis relance le Worker).")
         const modelSync = ctx.modelSink ? new ModelSync(cwd, ctx.modelSink, ctx.event) : undefined
         // places de test : seulement pour un chat rattache a un projet ; une place laissee en travail est liberee en fin de tour (avant le commit : Template.rbxl)
-        const places = p.project ? placeTools({ ctx, api: ctx.placesApi, studio: o.studio ?? createStudio({ mcp: o.studioMcp ?? null }), project: () => ({ open: state.branchOpen, dir: paths && state.branchOpen ? paths.worktree : null }) }) : null
+        const chat = chatTools(state)
+        const places = p.project ? placeTools({
+          ctx, api: ctx.placesApi,
+          studio: o.studio ?? createStudio({ mcp: o.studioMcp ?? null, rojoPlugin: rojoPluginPaths(), stateFile: join(WORKER_DIR, STUDIO_STATE_FILE), log: (t) => ctx.event('info', t) }),
+          project: () => ({ open: state.branchOpen, dir: paths && state.branchOpen ? paths.worktree : null }),
+          // le sync Rojo a besoin du dossier de la branche : elle est ouverte comme le ferait l'IA (project open_branch)
+          openBranch: async () => { const r = await chat.find((t) => t.name === 'project')!.run({ action: 'open_branch' }, ctx.signal); if (r.isError) throw new Error((r.content[0] as { text?: string }).text ?? 'erreur'); return paths ? paths.worktree : null },
+          serve: o.serveRojo ?? ((dir, project) => serveRojo(dir, { project })),
+          rojoPluginVersion: bundledRojoVersion(),
+          compile: o.compileSlot ?? ((dir, slot) => startCompiler(dir, slot, ctx)),
+        }) : null
         // outils Studio de l'IA : relayes vers l'instance de SA place de test (jamais une autre)
         const studio = places && ctx.placesApi && o.studioMcp ? await studioTools({ mcp: o.studioMcp, instance: places.instance }).catch((e: unknown) => { ctx.event('warn', `Outils Studio indisponibles : ${e instanceof Error ? e.message.slice(0, 160) : 'erreur'}`); return [] }) : []
-        const session = await toolServer.register([...chatTools(state), ...modelTools({ ctx, atelier: cwd }), ...modelPublishTools({ ctx, api: ctx.modelsApi, sync: modelSync }), ...(vault ? vault.tools : []), ...(imagesOn ? imageTools({ ctx, atelier: cwd, codex: codexFound!.cli }) : []), ...libraryTools({ ctx, atelier: cwd, project: () => ({ open: state.branchOpen, dir: paths && state.branchOpen ? paths.worktree : null }) }), ...(places ? places.tools : []), ...studio], ctx.signal)
+        const session = await toolServer.register([...chat, ...modelTools({ ctx, atelier: cwd }), ...modelPublishTools({ ctx, api: ctx.modelsApi, sync: modelSync, atelier: cwd }), ...(vault ? vault.tools : []), ...(imagesOn ? imageTools({ ctx, atelier: cwd, codex: codexFound!.cli }) : []), ...(ctx.meshyApi ? meshyTools({ ctx, atelier: cwd, sync: modelSync }) : []), ...libraryTools({ ctx, atelier: cwd, project: () => ({ open: state.branchOpen, dir: paths && state.branchOpen ? paths.worktree : null }) }), ...(places ? places.tools : []), ...studio], ctx.signal)
         let result: ClaudeResult
         let contextHash = ''
         let contextSent = true
@@ -376,7 +402,7 @@ export function aiHandlers(o: AiOptions): Record<string, JobHandler> {
             if (parsed.limit && !parsed.text) parsed.text = lastText // un plafond ne laisse pas de resultat final : on garde ce que l'IA avait deja ecrit
             return parsed
           }
-          const context = () => contextBlock({ atelier: cwd, project: p.project, reference: paths?.repo ?? null, worktree: paths?.worktree ?? null, open: state.branchOpen, vault: vaultInfo, images: imagesOn })
+          const context = () => contextBlock({ atelier: cwd, project: p.project, reference: paths?.repo ?? null, worktree: paths?.worktree ?? null, open: state.branchOpen, vault: vaultInfo, images: imagesOn, meshy: !!ctx.meshyApi })
           const build = (text: string) => {
             if (!ctx.uploadPreview) return Promise.resolve([] as PreviewResult[])
             const roots = { project: paths ? (state.branchOpen ? paths.worktree : state.referenceReady ? paths.repo : undefined) : undefined, sandbox: cwd }
@@ -426,7 +452,12 @@ export function aiHandlers(o: AiOptions): Record<string, JobHandler> {
         if (p.project && state.branchOpen) {
           const { slug, branch } = p.project
           const git = (args: string[]) => o.git.exec(slug, branch, args, ctx)
-          const dirty = (await git(['status', '--porcelain'])).trim()
+          // une fusion de la branche principale (project sync_main) laissee en cours : terminee si les conflits sont resolus, sinon annulee
+          // (jamais de marqueur de conflit commite par le commit automatique ci-dessous)
+          const merge = await o.git.finishMerge(slug, branch, ctx).catch((e: unknown) => { if (e instanceof JobCancelled) throw e; return { state: 'none' as const, files: [] as string[] } })
+          if (merge.state === 'aborted') ctx.event('warn', `Fusion de la branche principale annulee : conflits non resolus dans ${merge.files.slice(0, 5).join(', ')}${merge.files.length > 5 ? '…' : ''}. Demande a l'IA de relancer la synchronisation.`)
+          else if (merge.state === 'committed') ctx.event('info', 'Fusion de la branche principale terminee (conflits resolus).')
+          const dirty =(await git(['status', '--porcelain'])).trim()
           if (dirty) {
             try {
               await git(['add', '-A'])
@@ -437,7 +468,7 @@ export function aiHandlers(o: AiOptions): Record<string, JobHandler> {
           const start = state.startHead ?? head
           const changed = head !== start
           const range = `${start}..${head}`
-          commits = changed ? (await git(['log', '--format=%h %s', '-n', '30', range])).split('\n').filter(Boolean) : []
+          commits = changed ? (await git(['log', '--first-parent', '--format=%h %s', '-n', '30', range])).split('\n').filter(Boolean) : []
           diffStat = changed ? (await git(['diff', '--stat', range])).trim().slice(0, 4000) : ''
           diff = changed ? (await git(['diff', range])).slice(0, MAX_DIFF) : ''
           changedFiles = changed ? (await git(['diff', '--name-only', range])).split('\n').map((x) => x.trim()).filter(Boolean).slice(0, 40) : []

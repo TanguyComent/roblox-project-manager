@@ -66,7 +66,10 @@
     const fresh = doc.querySelector('.rbx-box')
     const old = dialog.querySelector('.rbx-box')
     if (fresh && old) { old.replaceWith(document.importNode(fresh, true)); syncAnimButton() }
-    return !!(fresh && /rbx-state wait/.test(fresh.innerHTML))
+    const freshTex = doc.querySelector('.tex-box')
+    const oldTex = dialog.querySelector('.tex-box')
+    if (freshTex && oldTex) oldTex.replaceWith(document.importNode(freshTex, true))
+    return /rbx-state wait/.test((fresh ? fresh.innerHTML : '') + (freshTex ? freshTex.innerHTML : ''))
   }
 
   function poll(id) {
@@ -83,7 +86,7 @@
   async function onSubmit(e) {
     const f = e.target
     if (!(f instanceof HTMLFormElement)) return
-    const kind = f.classList.contains('modal-edit') ? 'edit' : f.classList.contains('modal-delete') ? 'delete' : f.classList.contains('modal-add') ? 'add' : f.classList.contains('modal-rbx') ? 'rbx' : null
+    const kind = f.classList.contains('modal-edit') ? 'edit' : f.classList.contains('modal-delete') ? 'delete' : f.classList.contains('modal-add') ? 'add' : f.classList.contains('modal-rbx') ? 'rbx' : f.classList.contains('modal-meshy') ? 'meshy' : null
     if (!kind) return
     e.preventDefault()
     const id = /\/models\/([0-9a-f]{32})\//.exec(f.getAttribute('action') || '')?.[1]
@@ -120,6 +123,11 @@
         if (block) block.innerHTML = '<p class="muted small">Modele supprime.</p>'
         dialog.close()
         return
+      }
+      if (kind === 'meshy' && block) {
+        const st = block.querySelector('.meshy-state')
+        const ok = body.get('approved') !== '0'
+        if (st) { st.textContent = ok ? '✓ Maillage valide' : 'Meshy : maillage a valider'; st.classList.toggle('ok', ok); st.classList.toggle('accent', !ok) }
       }
       if (kind === 'add' && block) {
         const st = block.querySelector('.model-state')
@@ -167,6 +175,21 @@
     if (copy && dialog && dialog.contains(copy)) {
       const v = copy.getAttribute('data-copy') || ''
       if (navigator.clipboard) navigator.clipboard.writeText(v).then(() => { copy.textContent = 'Copie' }).catch(() => {})
+      return
+    }
+    // suppression d'une variante de texture : la fenetre est rechargee (visionneuse comprise : sa liste de textures change)
+    const del = t.closest('[data-texdel]')
+    if (del && dialog && dialog.contains(del)) {
+      e.preventDefault()
+      const url = del.getAttribute('data-texdel') || ''
+      const mid = /\/models\/([0-9a-f]{32})\//.exec(url)?.[1]
+      if (!mid || !confirm('Supprimer la texture « ' + (del.getAttribute('data-name') || '') + ' » ? Une texture deja importee sur Roblox y reste.')) return
+      const form = del.closest('form')
+      const csrf = form ? new FormData(form).get('csrf') : ''
+      del.disabled = true
+      fetch(url, { method: 'POST', headers: { Accept: 'application/json', 'Content-Type': 'application/x-www-form-urlencoded' }, credentials: 'same-origin', body: new URLSearchParams({ csrf: String(csrf || '') }) })
+        .then((r) => { if (r.ok) { changed = true; showInfo(mid) } else del.disabled = false })
+        .catch(() => { del.disabled = false })
       return
     }
     const expand = t.closest('[data-model-expand]')

@@ -11,7 +11,7 @@ import type { Experience } from './projects.ts'
 export type LeaseSource = 'develop' | 'template'
 export type LeaseState = 'working' | 'testing'
 export type BenchState = 'available' | LeaseState
-export interface Lease { experience_id: number; chat_id: number; state: LeaseState; source: LeaseSource; leased_at: number; updated_at: number }
+export interface Lease { experience_id: number; chat_id: number; state: LeaseState; source: LeaseSource; leased_at: number; updated_at: number; slot: string | null; target_place_id: number | null }
 export interface BenchEntry { experience: Experience; lease: (Lease & { chat_title: string; three_d: boolean }) | null; state: BenchState }
 
 /** Condition SQL : le chat du bail `l` a une reponse en cours (sinon un bail « working » est perime). */
@@ -25,11 +25,11 @@ function dropStale(db: Db, projectId: number) {
 /** Les bancs d'essai du projet et leur etat. */
 export function listBenches(db: Db, projectId: number): BenchEntry[] {
   dropStale(db, projectId)
-  const rows = db.prepare(`SELECT e.*, l.chat_id, l.state AS lease_state, l.source, l.leased_at, l.updated_at, c.title AS chat_title, c.three_d
+  const rows = db.prepare(`SELECT e.*, l.chat_id, l.state AS lease_state, l.source, l.leased_at, l.updated_at, l.slot, l.target_place_id, c.title AS chat_title, c.three_d
     FROM experiences e LEFT JOIN place_leases l ON l.experience_id = e.id LEFT JOIN chats c ON c.id = l.chat_id
-    WHERE e.project_id = ? AND e.kind = 'bench' ORDER BY e.id`).all(projectId) as unknown as (Experience & { chat_id: number | null; lease_state: LeaseState; source: LeaseSource; leased_at: number; updated_at: number; chat_title: string; three_d: number })[]
-  return rows.map(({ chat_id, lease_state, source, leased_at, updated_at, chat_title, three_d, ...experience }) => {
-    const lease = chat_id === null ? null : { experience_id: experience.id, chat_id, state: lease_state, source, leased_at, updated_at, chat_title, three_d: three_d === 1 }
+    WHERE e.project_id = ? AND e.kind = 'bench' ORDER BY e.id`).all(projectId) as unknown as (Experience & { chat_id: number | null; lease_state: LeaseState; source: LeaseSource; leased_at: number; updated_at: number; slot: string | null; target_place_id: number | null; chat_title: string; three_d: number })[]
+  return rows.map(({ chat_id, lease_state, source, leased_at, updated_at, slot, target_place_id, chat_title, three_d, ...experience }) => {
+    const lease = chat_id === null ? null : { experience_id: experience.id, chat_id, state: lease_state, source, leased_at, updated_at, slot, target_place_id, chat_title, three_d: three_d === 1 }
     return { experience, lease, state: lease ? lease.state : 'available' }
   })
 }
@@ -56,6 +56,14 @@ export function reserveBench(db: Db, projectId: number, chatId: number, source: 
   } catch (e) { db.exec('ROLLBACK'); throw e }
 }
 
+/** Emplacement du bail et place reellement utilisee dans le banc d'essai (celle de l'emplacement, sinon sa place de depart). */
+export function setLeaseTarget(db: Db, chatId: number, slot: string | null, placeId: number) {
+  db.prepare('UPDATE place_leases SET slot = ?, target_place_id = ? WHERE chat_id = ?').run(slot, placeId, chatId)
+}
+
+/** La place de test d'un bail (celle de son emplacement, ou la place de depart du banc d'essai). */
+export const leasePlaceId = (l: { target_place_id: number | null; experience: Experience }) => l.target_place_id ?? l.experience.place_id
+
 /** Change l'etat du bail du chat (testing -> working quand il reprend sa place ; working -> testing a la liberation). */
 export function setLeaseState(db: Db, chatId: number, state: LeaseState, now = Date.now()): boolean {
   return Number(db.prepare('UPDATE place_leases SET state = ?, updated_at = ? WHERE chat_id = ?').run(state, now, chatId).changes) > 0
@@ -72,6 +80,22 @@ export function releaseChatLease(db: Db, chatId: number): Experience | null {
 /** L'utilisateur libere une place en test (une place working appartient a l'IA qui y travaille : on n'y touche pas). */
 export function releaseTestingBench(db: Db, projectId: number, experienceId: number): boolean {
   return Number(db.prepare("DELETE FROM place_leases WHERE state = 'testing' AND experience_id = ? AND experience_id IN (SELECT id FROM experiences WHERE project_id = ?)").run(experienceId, projectId).changes) > 0
+}
+
+/** Place mise en test par une reponse de l'IA (une tache) : affichee sous cette reponse. */
+export interface PlaceTest { job_id: number; place_id: number; label: string; slot: string | null; published: boolean }
+
+export function recordPlaceTest(db: Db, jobId: number, chatId: number, t: { placeId: number; label: string; slot: string | null; published: boolean }, now = Date.now()) {
+  db.prepare('INSERT OR REPLACE INTO place_tests (job_id, chat_id, place_id, label, slot, published, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)')
+    .run(jobId, chatId, t.placeId, t.label, t.slot, t.published ? 1 : 0, now)
+}
+
+export function placeTestsForJobs(db: Db, jobIds: number[]): Map<number, PlaceTest> {
+  const out = new Map<number, PlaceTest>()
+  if (!jobIds.length) return out
+  const rows = db.prepare(`SELECT job_id, place_id, label, slot, published FROM place_tests WHERE job_id IN (${jobIds.map(() => '?').join(',')})`).all(...jobIds) as unknown as (Omit<PlaceTest, 'published'> & { published: number })[]
+  for (const r of rows) out.set(r.job_id, { ...r, published: r.published === 1 })
+  return out
 }
 
 /** Pilule « Modifications 3D » d'un chat. */

@@ -8,6 +8,8 @@ import { autoPublishOf, publishTargets, resolveTarget, targetForProject } from '
 import { publishModelParts, syncModelPublishing, type PartResult } from './models-publish.ts'
 import type { RobloxClient } from './roblox.ts'
 import { findWorkerByToken } from './workers.ts'
+import { linkModelToTask } from './meshy.ts'
+import { addTexture, baseColorImage, deleteTexture, getTexture, listTextures, originalTexture, readTexture } from './model-textures.ts'
 
 type Auth = NonNullable<Context<Env>['var']['auth']>
 
@@ -110,7 +112,7 @@ export function modelsRoutes(app: Hono<Env>, ctx: Ctx) {
   app.get('/models/:id{[0-9a-f]{32}}/embed', (c) => {
     const o = owned(c)
     if (o instanceof Response) return o
-    return c.html(modelEmbedHtml(o.m, c.req.query('controls') === '1'), 200, {
+    return c.html(modelEmbedHtml(o.m, c.req.query('controls') === '1', listTextures(db, o.m.id)), 200, {
       'Content-Security-Policy': EMBED_CSP, 'X-Frame-Options': 'SAMEORIGIN', 'X-Content-Type-Options': 'nosniff', 'Referrer-Policy': 'no-referrer', 'Cache-Control': 'no-store',
     })
   })
@@ -121,7 +123,23 @@ export function modelsRoutes(app: Hono<Env>, ctx: Ctx) {
     c.header('Cache-Control', 'no-store')
     await syncModelPublishing(db, roblox, o.a.user.id, o.m.id).catch(() => 0) // les imports restes « en cours » avancent a l'ouverture de la fenetre
     const m = getModel(db, o.a.user.id, o.m.id) ?? o.m
-    return c.json({ html: modelInfoHtml(m, o.a.session.csrf, { targets: publishTargets(db, o.a.user.id), rows: listAnimationRows(db, m.id) }) })
+    const glb = readModel(m.id)
+    return c.json({ html: modelInfoHtml(m, o.a.session.csrf, { targets: publishTargets(db, o.a.user.id), rows: listAnimationRows(db, m.id), textures: listTextures(db, m.id), baseTextures: glb ? baseColorImage(glb).count : 0 }) })
+  })
+
+  // Texture d'un modele : « original » (extraite de son GLB) ou une variante. Images verifiees (PNG / JPEG) seulement.
+  app.get('/models/:id{[0-9a-f]{32}}/textures/:tid{original|[0-9a-f]{32}}', (c) => {
+    const o = owned(c)
+    if (o instanceof Response) return o
+    const tid = c.req.param('tid')
+    const t = tid === 'original' ? null : getTexture(db, o.a.user.id, o.m.id, tid)
+    const img = tid === 'original' ? originalTexture(o.m.id) : t ? { mime: t.mime, data: readTexture(t.id) } : null
+    if (!img || !img.data) return c.text('Introuvable', 404)
+    const dl = c.req.query('download') === '1'
+    return c.body(new Uint8Array(img.data), 200, {
+      'Content-Type': img.mime, 'Content-Security-Policy': "default-src 'none'; sandbox", 'X-Content-Type-Options': 'nosniff', 'Cross-Origin-Resource-Policy': 'same-origin', 'Cache-Control': 'private, no-cache',
+      ...(dl ? { 'Content-Disposition': `attachment; filename="texture-${tid === 'original' ? 'originale' : t!.name.replace(/[^A-Za-z0-9_-]+/g, '_')}.${img.mime === 'image/png' ? 'png' : 'jpg'}"` } : {}),
+    })
   })
 
   const post = async (c: Context) => {
@@ -163,11 +181,19 @@ export function modelsRoutes(app: Hono<Env>, ctx: Ctx) {
     const target = resolveTarget(db, p.a.user.id, p.f.s('target'))
     if ('error' in target) return c.json({ error: target.error }, 400)
     const anim = p.f.s('anim')
-    const want = anim ? { mesh: false, animations: [anim] } : { mesh: p.f.s('mesh') === '1', animations: [] as string[] }
-    if (!want.mesh && !want.animations.length) return c.json({ error: 'Choisis ce qu\'il faut importer.' }, 400)
-    const results = await publishModelParts(db, roblox, p.a.user.id, id, want, target, 'manuel').catch((e: unknown): PartResult[] => [{ kind: anim ? 'animation' : 'mesh', name: anim, id, status: 'failed', reference: null, error: e instanceof Error ? e.message : 'Envoi impossible.' }])
+    const texture = p.f.s('texture')
+    const want = texture ? { mesh: false, animations: [] as string[], textures: [texture] } : anim ? { mesh: false, animations: [anim] } : { mesh: p.f.s('mesh') === '1', animations: [] as string[] }
+    if (!want.mesh && !want.animations.length && !texture) return c.json({ error: 'Choisis ce qu\'il faut importer.' }, 400)
+    const results = await publishModelParts(db, roblox, p.a.user.id, id, want, target, 'manuel').catch((e: unknown): PartResult[] => [{ kind: texture ? 'texture' : anim ? 'animation' : 'mesh', name: texture || anim, id, status: 'failed', reference: null, error: e instanceof Error ? e.message : 'Envoi impossible.' }])
     if (wantsJson(c)) return c.json({ results })
     return c.redirect('/models', 303)
+  })
+
+  app.post('/models/:id{[0-9a-f]{32}}/textures/:tid{[0-9a-f]{32}}/delete', async (c) => {
+    const p = await post(c)
+    if ('res' in p) return p.res
+    if (!deleteTexture(db, p.a.user.id, c.req.param('id'), c.req.param('tid'))) return c.json({ error: 'Texture introuvable.' }, 404)
+    return wantsJson(c) ? c.json({ ok: true }) : c.redirect('/models', 303)
   })
 
   app.post('/models/:id{[0-9a-f]{32}}/delete', async (c) => {
@@ -221,6 +247,7 @@ export function modelsRoutes(app: Hono<Env>, ctx: Ctx) {
         ? updateModel(db, worker.user_id, modelId, { ...common, title: b.title, source: 'ai' })
         : addModel(db, worker.user_id, { ...common, title: b.title, description: b.description, tags: b.tags, source: 'ai', jobId, n })
       if (n !== null) showModel(db, jobId, n, m.id)
+      linkModelToTask(db, worker.user_id, m.id, b.meshyTask) // modele issu de Meshy (maillage ou texture) : validation puis texture possibles
       return c.json({ id: m.id })
     } catch (e) { return failure(c, e) }
   })
@@ -246,11 +273,37 @@ export function modelsRoutes(app: Hono<Env>, ctx: Ctx) {
     try { return c.json({ status: addAnimation(db, w.worker.user_id, id, { name: w.b.name, duration: w.b.duration, fps: w.b.fps, fbx }) }) } catch (e) { return failure(c, e) }
   })
 
+  // Fichier GLB d'un modele de l'utilisateur, pour qu'une IA reparte de lui (model_get) : tache EN COURS de ce Worker exigee.
+  app.get('/api/worker/models/:id{[0-9a-f]{32}}/file', (c) => {
+    const worker = workerOf(c)
+    if (!worker) return c.json({ error: 'Jeton invalide.' }, 403)
+    const jobId = Number(c.req.query('jobId'))
+    if (!Number.isInteger(jobId) || !db.prepare("SELECT 1 FROM jobs WHERE id = ? AND worker_id = ? AND user_id = ? AND status = 'running'").get(jobId, worker.id, worker.user_id)) return c.json({ error: 'Aucune tache en cours de ce Worker.' }, 403)
+    const m = getModel(db, worker.user_id, c.req.param('id'))
+    const data = m ? readModel(m.id) : null
+    if (!data) return c.json({ error: 'Modele introuvable.' }, 404)
+    return c.body(new Uint8Array(data), 200, { 'Content-Type': 'model/gltf-binary', 'Cache-Control': 'no-store' })
+  })
+
+  // Une variante de texture d'un modele (meme maillage, autre image) : ajoutee, ou remplacee a nom egal.
+  app.post('/api/worker/models/textures', async (c) => {
+    const w = await workerJob(c)
+    if ('res' in w) return w.res
+    const id = typeof w.b.modelId === 'string' ? w.b.modelId : ''
+    const data = b64(w.b.data)
+    if (!isModelId(id) || !data) return c.json({ error: 'Texture invalide.' }, 400)
+    try {
+      const r = addTexture(db, w.worker.user_id, id, { name: w.b.name, data })
+      return c.json({ id: r.row.id, name: r.row.name, replaced: r.replaced, warning: r.warning, width: r.row.width, height: r.row.height })
+    } catch (e) { return failure(c, e) }
+  })
+
   const assetJson = (status: string, id: string | null, error: string | null) => ({ status, reference: status === 'published' && id ? 'rbxassetid://' + id : null, error })
   const modelJson = (m: ModelRow, withScript: boolean) => ({
     id: m.id, title: m.title, description: m.description, tags: m.tags ? m.tags.split(',') : [], in_library: m.in_library === 1, rigged: !!m.rig, bones: bonesOf(m).map((x) => x.name), triangles: m.triangles,
     mesh: assetJson(m.roblox_status, m.roblox_asset_id, m.roblox_error),
     animations: listAnimationRows(db, m.id).map((a) => ({ name: a.name, duration: a.duration, ...assetJson(a.roblox_status, a.roblox_asset_id, a.roblox_error) })),
+    textures: listTextures(db, m.id).map((t) => ({ name: t.name, width: t.width, height: t.height, ...assetJson(t.roblox_status, t.roblox_asset_id, t.roblox_error) })),
     ...(withScript ? { script: m.script } : {}),
   })
 
@@ -276,13 +329,14 @@ export function modelsRoutes(app: Hono<Env>, ctx: Ctx) {
   app.post('/api/worker/model-publish', async (c) => {
     const worker = workerOf(c)
     if (!worker) return c.json({ error: 'Jeton invalide.' }, 403)
-    let b: { modelId?: unknown; mesh?: unknown; animations?: unknown }
+    let b: { modelId?: unknown; mesh?: unknown; animations?: unknown; textures?: unknown }
     try { b = (await c.req.json()) as typeof b } catch { return c.json({ error: 'Corps JSON invalide.' }, 400) }
     const modelId = typeof b.modelId === 'string' ? b.modelId : ''
     if (!isModelId(modelId) || !getModel(db, worker.user_id, modelId)) return c.json({ error: 'Modele introuvable.' }, 404)
     const animations = Array.isArray(b.animations) ? b.animations.filter((x): x is string => typeof x === 'string').map((x) => x.slice(0, 40)).slice(0, 12) : []
-    const want = { mesh: b.mesh === true, animations }
-    if (!want.mesh && !want.animations.length) return c.json({ error: 'Rien a importer.' }, 400)
+    const textures = Array.isArray(b.textures) ? b.textures.filter((x): x is string => typeof x === 'string').map((x) => x.slice(0, 40)).slice(0, 20) : []
+    const want = { mesh: b.mesh === true, animations, textures }
+    if (!want.mesh && !want.animations.length && !textures.length) return c.json({ error: 'Rien a importer.' }, 400)
     const jobs = db.prepare("SELECT payload_json FROM jobs WHERE worker_id = ? AND status = 'running' AND kind = 'ai.chat'").all(worker.id) as unknown as { payload_json: string }[]
     let chat: { id: number; project_id: number } | undefined
     for (const j of jobs) {
@@ -297,7 +351,7 @@ export function modelsRoutes(app: Hono<Env>, ctx: Ctx) {
     if ('error' in target) return c.json({ error: target.error }, 409)
     if (!autoPublishOf(db, worker.user_id)) {
       const names = want.animations.includes('*') ? listAnimationRows(db, modelId).map((a) => a.name) : want.animations
-      return c.json({ results: [...(want.mesh ? [{ kind: 'mesh', name: '', id: modelId, status: 'needs-confirmation', reference: null, error: null }] : []), ...names.map((name) => ({ kind: 'animation', name, id: '', status: 'needs-confirmation', reference: null, error: null }))] })
+      return c.json({ results: [...(want.mesh ? [{ kind: 'mesh', name: '', id: modelId, status: 'needs-confirmation', reference: null, error: null }] : []), ...names.map((name) => ({ kind: 'animation', name, id: '', status: 'needs-confirmation', reference: null, error: null })), ...textures.map((name) => ({ kind: 'texture', name, id: '', status: 'needs-confirmation', reference: null, error: null }))] })
     }
     const results = await publishModelParts(db, roblox, worker.user_id, modelId, want, target, 'chat ' + chat.id).catch((e: unknown): PartResult[] => [{ kind: 'mesh', name: '', id: modelId, status: 'failed', reference: null, error: e instanceof Error ? e.message : 'Envoi impossible.' }])
     return c.json({ results })

@@ -86,7 +86,7 @@ test('creation avec une release et une dev choisies dans la liste', async () => 
     { kind: 'release', label: 'Release', u: Number(HUB), p: 6660001 },
     { kind: 'dev', label: 'Dev', u: Number(HUB), p: 6660002 },
   ])
-  const page = (await c.call('GET', `/projects/${projectId(r.res)}`)).text
+  const page = (await c.call('GET', `/projects/${projectId(r.res)}/experiences`)).text
   assert.match(page, /roblox\.com\/games\/6660001/)
   assert.match(page, /roblox\.com\/games\/6660002/)
 })
@@ -172,7 +172,7 @@ test('creation : un compte dont la cle est invalide ne peut verifier aucune plac
 test('page projet : ajouter une experience depuis la liste des places', async () => {
   const { c, csrf, accountId } = await setup()
   const id = projectId((await create(c, csrf, accountId, { groupId: '123456' })).res) // projet du groupe Boilr : on y voit ses places
-  const page = (await c.call('GET', `/projects/${id}`)).text
+  const page = (await c.call('GET', `/projects/${id}/experiences`)).text
   assert.match(page, /<select name="known" data-place-select>/)
   assert.match(page, /Boilr Hub › Hub - arene · 6660002/)
   const add = (f: Record<string, string>) => c.call('POST', `/projects/${id}/experiences`, { csrf, kind: 'bench', ...f })
@@ -191,15 +191,15 @@ test('page projet : changer la place de la release ou de la dev (elles peuvent n
   const { c, csrf, accountId } = await setup()
   const id = projectId((await create(c, csrf, accountId, { releaseUniverseId: STEAL, releasePlaceId: '9100000001', devKnown: `${HUB}:6660002` })).res)
   const [release, dev] = c.db.prepare('SELECT id FROM experiences ORDER BY id').all() as { id: number }[]
-  const page = (await c.call('GET', `/projects/${id}`)).text
+  const page = (await c.call('GET', `/projects/${id}/experiences`)).text
   assert.match(page, new RegExp(`action="/projects/${id}/experiences/${release.id}/place"`))
   assert.match(page, /Changer la place/)
 
   const ok = await c.call('POST', `/projects/${id}/experiences/${release.id}/place`, { csrf, known: `${HUB}:6660001` })
   assert.equal(ok.res.status, 303)
-  assert.equal(ok.res.headers.get('location'), `/projects/${id}?n=placechanged`)
+  assert.equal(ok.res.headers.get('location'), `/projects/${id}/experiences?n=placechanged`)
   assert.deepEqual(rows(c).map((x) => `${x.kind}:${x.label}:${x.p}`), ['release:Release:6660001', 'dev:Dev:6660002'])
-  assert.match((await c.call('GET', `/projects/${id}?n=placechanged`)).text, /Place mise a jour/)
+  assert.match((await c.call('GET', `/projects/${id}/experiences?n=placechanged`)).text, /Place mise a jour/)
 
   assert.equal((await c.call('POST', `/projects/${id}/experiences/${release.id}/place`, { csrf, universeId: HUB, placeId: '6660002' })).res.status, 400) // prise par la dev
   assert.equal((await c.call('POST', `/projects/${id}/experiences/${dev.id}/place`, { csrf, universeId: '424242', placeId: '1' })).res.status, 400) // introuvable
@@ -294,7 +294,7 @@ test('creation : l\'experience doit appartenir au groupe choisi', async () => {
 test('page projet : seules les places du groupe du projet sont proposees, et imposees', async () => {
   const { c, csrf, accountId } = await setup(KEYS.tanguy2) // cle limitee a « Steal Treasure » (personnelle) + membre de Boilr
   const select = async (id: number) => {
-    const page = (await c.call('GET', `/projects/${id}`)).text
+    const page = (await c.call('GET', `/projects/${id}/experiences`)).text
     const start = page.indexOf('<select name="known" data-place-select>')
     return page.slice(start, page.indexOf('</select>', start))
   }

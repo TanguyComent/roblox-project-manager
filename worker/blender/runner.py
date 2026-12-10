@@ -1,12 +1,18 @@
 # Execute par Blender (en arriere-plan) pour construire UN modele 3D a partir d'un script ecrit par l'IA, puis l'exporter (GLB pour la visionneuse, FBX pour Roblox) et en faire des rendus.
 #   blender -b --factory-startup -noaudio --python runner.py -- args.json
-# args.json : { "script": "<chemin du script de l'IA>", "out": "<dossier de sortie>", "maxTriangles": 200000, "name": "<identifiant du modele>" }
+# args.json : { "script": "<chemin du script de l'IA>", "out": "<dossier de sortie>", "maxTriangles": 200000, "name": "<identifiant du modele>", "base": "<GLB de depart, optionnel>" }
 # Sortie : <out>/report.json, <out>/model.glb, <out>/model.fbx (maillage, avec son squelette s'il y en a un, SANS animation), <out>/animfbx_<i>.fbx (UN fichier par animation :
 #          meme maillage et meme squelette, une seule action), <out>/view_iso.png, view_face.png, view_cote.png, anim_<i>.png (planches)
 #
 # SQUELETTE : des qu'une animation est declaree (ou que le script appelle `rig()`), le runner construit lui-meme le squelette a partir des pieces : une piece (maillage ou vide) = un os
 # du nom de la piece, place a son pivot (l'origine de l'objet), parente comme l'objet ; un os `Root` coiffe le tout. Les maillages sont fusionnes en UN maillage skinne (poids pleins,
 # un os par piece). Les os gardent les axes du monde : une rotation (degres) tourne la piece autour de son pivot, comme sur un objet.
+#
+# MAILLAGE DE DEPART (« base », par exemple un modele genere par Meshy) : le RUNNER l'importe avant le script (le script, lui, n'a toujours pas le droit d'importer quoi que ce soit) ;
+# le script le trouve dans `base` (objets importes) et `base_mesh` (le plus gros maillage), et peut le modifier, le simplifier, retoucher ses textures (numpy).
+# SQUELETTE DU SCRIPT : si le script cree lui-meme UNE armature (os places a la main, maillage lie par un modificateur Armature, par exemple bpy.ops.object.parent_set(type='ARMATURE_AUTO')),
+# le runner la garde telle quelle au lieu de construire le squelette « une piece = un os » ; les cles d'animation visent alors les os par leur NOM (rotation dans les axes de l'os).
+# TEXTURES : une image modifiee par le script (pixels) est re-empaquetee avant les exports, pour que le GLB et le FBX contiennent la version modifiee.
 #
 # SECURITE (defense en profondeur, PAS une frontiere etanche) : le script de l'IA est lu comme une donnee. Il est analyse (AST) AVANT d'etre execute : seuls quelques modules
 # de calcul sont importables, les appels dangereux (open, exec, eval, getattr...), les acces « dunder » et les operateurs de fichiers de Blender (import / export / save / load,
@@ -43,13 +49,15 @@ def fail(message):
     finish(0)
 
 
-ALLOWED_IMPORTS = {'bpy', 'bmesh', 'mathutils', 'math', 'random', 'colorsys', 'itertools', 'functools', 'collections'}
+ALLOWED_IMPORTS = {'bpy', 'bmesh', 'mathutils', 'math', 'random', 'colorsys', 'itertools', 'functools', 'collections', 'numpy'}
 BAD_CALLS = {'open', 'exec', 'eval', 'compile', '__import__', 'getattr', 'setattr', 'delattr', 'globals', 'locals', 'vars', 'input', 'breakpoint', 'memoryview', 'help', 'exit', 'quit'}
 BAD_NAMES = {'os', 'sys', 'subprocess', 'socket', 'importlib', 'builtins', 'shutil', 'pathlib', 'ctypes', 'urllib', 'http', 'requests', 'pickle', 'marshal'}
 # attributs de bpy qui lisent ou ecrivent des fichiers, ou qui executent du code
 BAD_ATTRS = {
     'wm', 'script', 'preferences', 'import_scene', 'export_scene', 'import_mesh', 'export_mesh', 'import_curve', 'export_curve', 'import_anim', 'export_anim', 'import_image',
     'libraries', 'load', 'save', 'save_as_mainfile', 'save_mainfile', 'write', 'system', 'popen', 'app', 'utils', 'path', 'texts', 'filepath_raw', 'unpack', 'pack', 'make_local',
+    # numpy : lecture / ecriture de fichiers et acces bas niveau
+    'fromfile', 'tofile', 'loadtxt', 'savetxt', 'genfromtxt', 'memmap', 'savez', 'savez_compressed', 'ctypeslib', 'f2py', 'distutils', 'DataSource', 'fromregex', 'lib', 'testing', 'ctypes',
 }
 
 
@@ -81,6 +89,7 @@ def safe_import(name, globals=None, locals=None, fromlist=(), level=0):
 MAX_ANIMATIONS = 12
 MAX_SECONDS = 60
 MAX_BONES = 60
+MAX_SCRIPT_BONES = 100
 
 
 class _Animation:
@@ -96,8 +105,12 @@ class _Animation:
         registry.append(self)
 
     def key(self, obj, frame, location=None, rotation=None, scale=None):
-        if obj is None or getattr(obj, 'type', None) is None:
-            raise ValueError("key() attend un objet Blender (une piece du modele)")
+        if isinstance(obj, str):
+            obj = obj[:60]  # nom d'os (squelette cree par le script)
+        elif getattr(obj, 'bone', None) is not None and getattr(obj, 'name', None):
+            obj = obj.name  # os de pose (arm.pose.bones[...])
+        elif obj is None or getattr(obj, 'type', None) is None:
+            raise ValueError("key() attend un objet Blender (une piece du modele) ou le NOM d'un os (squelette cree par le script)")
         if scale is not None:
             raise ValueError("scale n'est pas pris en charge : Roblox n'anime pas l'echelle d'un os. Anime la position (location) ou la rotation (rotation, en degres).")
         self.keys.setdefault(obj, []).append((float(frame), location, rotation))
@@ -164,6 +177,8 @@ def build_rig(bpy, mathutils, scene):
     for a in ANIMATIONS:
         converted = {}
         for o, ks in a.keys.items():
+            if isinstance(o, str):
+                raise ValueError("animation « %s » : cle sur l'os « %s », mais le script n'a pas cree d'armature (sans armature, une cle vise une PIECE : l'objet lui-meme)" % (a.name, o))
             if o not in names:
                 raise ValueError("animation « %s » : l'objet cle n'est pas une piece visible du modele (maillage ou vide)" % a.name)
             converted.setdefault(names[o], []).extend(ks)
@@ -230,6 +245,33 @@ def build_rig(bpy, mathutils, scene):
     return {'arm': arm, 'mesh': mesh, 'bones': bones}
 
 
+def script_rig(arm, scene):
+    """Squelette cree par le script : on le garde. Les cles d'animation doivent viser ses os par leur nom. Retourne les infos du rig."""
+    bones = [{'name': b.name, 'parent': b.parent.name if b.parent else None} for b in arm.data.bones]
+    if not bones:
+        raise ValueError("l'armature « %s » n'a aucun os" % arm.name)
+    if len(bones) > MAX_SCRIPT_BONES:
+        raise ValueError('trop d os (%d, %d au plus)' % (len(bones), MAX_SCRIPT_BONES))
+    names = {b['name'] for b in bones}
+    for a in ANIMATIONS:
+        for o in a.keys:
+            if not isinstance(o, str):
+                raise ValueError("animation « %s » : avec une armature creee par le script, une cle vise un OS par son nom (a.key('Bras_L', ...)), pas un objet" % a.name)
+            if o not in names:
+                raise ValueError("animation « %s » : os inconnu « %s » (os de l'armature : %s)" % (a.name, o, ', '.join(sorted(names))[:600]))
+    skinned = [o for o in scene.objects if o.type == 'MESH' and any(m.type == 'ARMATURE' and m.object == arm for m in o.modifiers)]
+    if not skinned:
+        raise ValueError("l'armature « %s » ne deforme aucun maillage : lie le maillage (par exemple bpy.ops.object.parent_set(type='ARMATURE_AUTO') avec le maillage puis l'armature selectionnes)" % arm.name)
+    # sommets sans poids : ils ne suivront aucun os (le calcul automatique des poids echoue parfois sur un maillage genere)
+    warnings = []
+    for o in skinned:
+        groups = {g.index for g in o.vertex_groups if g.name in names}
+        loose = sum(1 for v in o.data.vertices if not any(g.group in groups and g.weight > 0.0 for g in v.groups))
+        if loose:
+            warnings.append("%d sommet(s) sur %d du maillage « %s » n'ont aucun poids d'os (ils resteront immobiles) : verifie le placement des os ou donne-leur des poids" % (loose, len(o.data.vertices), o.name))
+    return {'arm': arm, 'mesh': skinned[0], 'meshes': skinned, 'bones': bones, 'warnings': warnings}
+
+
 def bake_animations(bpy, math, arm):
     """Une action par animation sur l'armature, rangee dans une piste NLA du nom de l'animation (c'est ce que lit l'export glTF). Chaque animation commence a l'image 1.
     Un os sans cle reste au repos ; une cle donne l'etat de TOUS les canaux de l'os (position et rotation non precisees = repos)."""
@@ -282,11 +324,22 @@ try:
         fail('Script refuse : ' + problem)
 
     bpy.ops.wm.read_factory_settings(use_empty=True)
+    base_objects = []
+    if ARGS.get('base'):
+        try:
+            bpy.ops.import_scene.gltf(filepath=ARGS['base'])
+        except Exception:
+            fail('Import du maillage de depart impossible : ' + '\n'.join(traceback.format_exc().strip().splitlines()[-4:]))
+        base_objects = list(bpy.context.scene.objects)
+        if not any(o.type == 'MESH' for o in base_objects):
+            fail('Le maillage de depart ne contient aucun maillage.')
+    base_meshes = sorted([o for o in base_objects if o.type == 'MESH'], key=lambda o: -len(o.data.vertices))
     import builtins as _b
     safe_builtins = {k: getattr(_b, k) for k in dir(_b) if k not in BAD_CALLS and not k.startswith('_')}
     safe_builtins['__import__'] = safe_import
     safe_builtins['__build_class__'] = _b.__build_class__
-    namespace = {'__builtins__': safe_builtins, '__name__': '__main__', 'bpy': bpy, 'bmesh': bmesh, 'mathutils': mathutils, 'math': math, 'animation': make_animation, 'rig': request_rig}
+    namespace = {'__builtins__': safe_builtins, '__name__': '__main__', 'bpy': bpy, 'bmesh': bmesh, 'mathutils': mathutils, 'math': math, 'animation': make_animation, 'rig': request_rig,
+                 'base': base_objects, 'base_mesh': base_meshes[0] if base_meshes else None}
     t0 = time.time()
     try:
         exec(compile(tree, 'script.py', 'exec'), namespace)
@@ -297,9 +350,25 @@ try:
         fail('Erreur dans le script : ' + '\n'.join(tb[-14:]))
 
     scene = bpy.context.scene
+    if bpy.context.object is not None and bpy.context.object.mode != 'OBJECT':
+        bpy.ops.object.mode_set(mode='OBJECT')
     rig = None
     arm = None
-    if ANIMATIONS or RIG_REQUESTED[0]:
+    armatures = [o for o in scene.objects if o.type == 'ARMATURE']
+    if len(armatures) > 1:
+        fail('Le script a cree %d armatures : une seule est possible (un squelette par modele).' % len(armatures))
+    if armatures:
+        try:
+            rig = script_rig(armatures[0], scene)
+            arm = rig['arm']
+            if ANIMATIONS:
+                bake_animations(bpy, math, arm)
+        except Exception:
+            fail('Erreur dans le squelette ou les animations : ' + '\n'.join(traceback.format_exc().strip().splitlines()[-8:]))
+        REPORT['rig'] = {'bones': rig['bones'], 'armature': arm.name, 'mesh': rig['mesh'].name}
+        if rig['warnings']:
+            REPORT['warnings'] = rig['warnings']
+    elif ANIMATIONS or RIG_REQUESTED[0]:
         try:
             rig = build_rig(bpy, mathutils, scene)
             if rig is None:
@@ -359,6 +428,14 @@ try:
         if (a.f1 - a.f0) / a.fps > MAX_SECONDS:
             fail("L'animation « %s » dure %.1f s (maximum %d s)." % (a.name, (a.f1 - a.f0) / a.fps, MAX_SECONDS))
 
+    # textures modifiees par le script : re-empaquetees (sinon le FBX garderait l'image d'origine)
+    for im in bpy.data.images:
+        try:
+            if im.is_dirty and im.size[0] > 0:
+                im.pack()
+        except Exception:
+            pass
+
     # export GLB (visionneuse) : modificateurs appliques, animations = pistes NLA
     glb = os.path.join(OUT, 'model.glb')
     try:
@@ -382,7 +459,8 @@ try:
         bpy.ops.object.select_all(action='DESELECT')
         if arm is not None:
             arm.select_set(True)
-            rig['mesh'].select_set(True)
+            for o in rig.get('meshes') or [rig['mesh']]:
+                o.select_set(True)
             return {'ARMATURE', 'MESH'}
         for o in meshes:
             o.select_set(True)

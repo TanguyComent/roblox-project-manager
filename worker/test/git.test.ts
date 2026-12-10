@@ -342,3 +342,93 @@ test('copie de reference : branche principale a jour, remise a zero, dossier res
   assert.equal(await g.cleanReference('inconnu', c), 0, 'pas de clone : rien a restaurer')
   void ws
 })
+
+test('emplacement : createPlace du template sur la branche principale, commit et push ; puis suppression', async () => {
+  // depot « template » : un script createPlace (ici en Node, sans sh) qui copie places/PLACE_NAME en places/<nom>
+  const seed = tmp()
+  git(seed, 'init', '-q', '-b', 'main')
+  mkdirSync(join(seed, 'places', 'PLACE_NAME'), { recursive: true })
+  writeFileSync(join(seed, 'places', 'PLACE_NAME', 'PLACE_NAME.project.json'), '{"name":"PLACE_NAME","servePort":-9999}')
+  writeFileSync(join(seed, 'create.js'), `const fs = require('fs'); const [n, port] = process.argv.slice(2); fs.mkdirSync('places/' + n, { recursive: true });
+fs.writeFileSync('places/' + n + '/' + n + '.project.json', fs.readFileSync('places/PLACE_NAME/PLACE_NAME.project.json', 'utf8').replace(/PLACE_NAME/g, n).replace('-9999', port))`)
+  writeFileSync(join(seed, 'package.json'), JSON.stringify({ name: 't', scripts: { createPlace: 'node create.js' } }))
+  git(seed, 'add', '.'); git(seed, 'commit', '-q', '-m', 'template')
+  const bare = join(tmp(), 'remote.git')
+  git(seed, 'clone', '-q', '--bare', '.', bare)
+  const { h } = setup()
+  const events: string[] = []
+
+  const added = await h['git.slot'](ctx({ project: 'jeu', url: bare, action: 'add', name: 'lobby', port: 8100 }, events)) as { branch: string; message: string }
+  assert.deepEqual([added.branch, added.message], ['main', 'feat(lobby): Added place lobby to the project'])
+  assert.equal(git(bare, 'log', '-1', '--format=%s', 'main'), 'feat(lobby): Added place lobby to the project')
+  assert.equal(git(bare, 'show', 'main:places/lobby/lobby.project.json'), '{"name":"lobby","servePort":8100}', 'le script du template, avec le nom et le port')
+  await rejects(h['git.slot'](ctx({ project: 'jeu', url: bare, action: 'add', name: 'lobby', port: 8101 })), /places\/lobby existe deja/)
+
+  const removed = await h['git.slot'](ctx({ project: 'jeu', url: bare, action: 'remove', name: 'lobby', port: 8100 })) as { message: string }
+  assert.equal(removed.message, 'feat(lobby): Removed place lobby from the project')
+  assert.equal(git(bare, 'log', '-1', '--format=%s', 'main'), 'feat(lobby): Removed place lobby from the project')
+  assert.throws(() => git(bare, 'show', 'main:places/lobby/lobby.project.json'))
+  await rejects(h['git.slot'](ctx({ project: 'jeu', url: bare, action: 'add', name: 'common', port: 8100 })), /Nom d'emplacement invalide/)
+  await rejects(h['git.slot'](ctx({ project: 'jeu', url: bare, action: 'add', name: 'a b', port: 8100 })), /Nom d'emplacement invalide/)
+})
+
+// Fait avancer main sur le depot distant (comme un autre chat fusionne) : clone temporaire, commit, push.
+function advanceMain(bare: string, file: string, content: string) {
+  const c = tmp()
+  git(c, 'clone', '-q', bare, '.')
+  commit(c, file, content)
+  git(c, 'push', '-q', 'origin', 'main')
+}
+type Synced = { base: string | null; upToDate: boolean; merged: boolean; conflicts: string[]; inProgress: boolean; behind?: number }
+
+test('syncMain : branche a jour, puis fusion de main sans conflit ; main n\'est jamais modifiee', async () => {
+  const bare = remote()
+  const { h, wt } = setup()
+  await h['git.prepare'](ctx({ project: 'jeu', url: bare, branch: 'ai/x' }))
+  const dir = wt('jeu', 'ai/x')
+  commit(dir, 'b.txt', 'branche')
+  const same = await h['git.syncMain'](ctx({ project: 'jeu', branch: 'ai/x' })) as Synced
+  assert.deepEqual([same.upToDate, same.merged, same.inProgress, same.base], [true, false, false, 'main'])
+
+  advanceMain(bare, 'c.txt', 'main')
+  const mainBefore = git(bare, 'rev-parse', 'main')
+  const r = await h['git.syncMain'](ctx({ project: 'jeu', branch: 'ai/x' })) as Synced
+  assert.deepEqual([r.upToDate, r.merged, r.inProgress, r.behind], [false, true, false, 1])
+  assert.ok(existsSync(join(dir, 'c.txt')) && existsSync(join(dir, 'b.txt')))
+  assert.match(git(dir, 'log', '-1', '--format=%s'), /^Merge main into ai\/x$/)
+  assert.equal(git(bare, 'rev-parse', 'main'), mainBefore, 'main intacte')
+})
+
+test('syncMain : conflit laisse en cours ; finishMerge commite s\'il est resolu, annule sinon (jamais de marqueur commite)', async () => {
+  const bare = remote()
+  const { h, g, wt } = setup()
+  await h['git.prepare'](ctx({ project: 'jeu', url: bare, branch: 'ai/y' }))
+  const dir = wt('jeu', 'ai/y')
+  commit(dir, 'a.txt', 'version branche')
+  advanceMain(bare, 'a.txt', 'version main')
+
+  // modifications non commitees : refus
+  writeFileSync(join(dir, 'tmp.txt'), 'x')
+  await rejects(h['git.syncMain'](ctx({ project: 'jeu', branch: 'ai/y' })), /commitees/)
+  git(dir, 'add', '.'); git(dir, 'commit', '-q', '-m', 'tmp')
+
+  const r = await h['git.syncMain'](ctx({ project: 'jeu', branch: 'ai/y' })) as Synced
+  assert.deepEqual([r.inProgress, r.merged, r.conflicts], [true, false, ['a.txt']])
+  assert.match(readFileSync(join(dir, 'a.txt'), 'utf8'), /<<<<<<< /)
+  // un second appel ne relance rien : il redit ce qui reste a resoudre
+  assert.deepEqual((await h['git.syncMain'](ctx({ project: 'jeu', branch: 'ai/y' })) as Synced).conflicts, ['a.txt'])
+
+  // fin de tour sans resolution : annulee, la branche revient a son etat
+  const head = git(dir, 'rev-parse', 'HEAD')
+  assert.deepEqual(await g.finishMerge('jeu', 'ai/y', { signal: new AbortController().signal, event: () => {} }), { state: 'aborted', files: ['a.txt'] })
+  assert.equal(git(dir, 'rev-parse', 'HEAD'), head)
+  assert.equal(readFileSync(join(dir, 'a.txt'), 'utf8'), 'version branche')
+
+  // nouvelle tentative, conflit resolu (sans « git add ») : la fin de tour termine la fusion
+  await h['git.syncMain'](ctx({ project: 'jeu', branch: 'ai/y' }))
+  writeFileSync(join(dir, 'a.txt'), 'version branche + main')
+  assert.deepEqual(await g.finishMerge('jeu', 'ai/y', { signal: new AbortController().signal, event: () => {} }), { state: 'committed', files: ['a.txt'] })
+  assert.equal(git(dir, 'rev-list', '--count', 'HEAD..origin/main'), '0', 'main est contenue dans la branche')
+  assert.equal(git(dir, 'status', '--porcelain'), '')
+  assert.deepEqual(await g.finishMerge('jeu', 'ai/y', { signal: new AbortController().signal, event: () => {} }), { state: 'none', files: [] })
+})

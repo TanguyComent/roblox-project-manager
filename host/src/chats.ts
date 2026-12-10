@@ -17,6 +17,8 @@ export interface Chat {
   three_d: boolean
   /** La branche de travail du projet a-t-elle ete ouverte ? Tant que non, le chat n'a que son atelier (aucune branche, aucun depot). */
   branch_open: boolean
+  /** Derniere fusion de la branche dans la branche principale (PR GitHub), null si jamais. */
+  merged_pr: number | null; merged_url: string | null; merged_method: string | null; merged_at: number | null
   state: ChatState
 }
 export interface ChatDetails {
@@ -48,7 +50,7 @@ export const modelOk = (v: string) => MODELS.some((m) => m.value === v)
 export const effortOk = (v: string) => EFFORTS.some((m) => m.value === v)
 
 const CHAT_SELECT = `SELECT c.id, c.project_id, c.title, c.branch, c.session_id, c.worker_id, w.name AS worker_name, c.created_at, c.updated_at,
-  c.model, c.effort, c.seen_message_id, c.branch_open, c.folder_id, c.three_d,
+  c.model, c.effort, c.seen_message_id, c.branch_open, c.folder_id, c.three_d, c.merged_pr, c.merged_url, c.merged_method, c.merged_at,
   (SELECT COUNT(*) FROM chat_messages m WHERE m.chat_id = c.id) AS message_count,
   (SELECT m.id FROM chat_messages m WHERE m.chat_id = c.id AND m.role = 'assistant' AND m.status != 'pending' ORDER BY m.id DESC LIMIT 1) AS last_done_id,
   (SELECT m.status FROM chat_messages m WHERE m.chat_id = c.id AND m.role = 'assistant' AND m.status != 'pending' ORDER BY m.id DESC LIMIT 1) AS last_done_status,
@@ -123,6 +125,16 @@ export function titleFromFirstMessage(db: Db, chat: Chat, prompt: string) {
   const title = first.length > 60 ? `${first.slice(0, 59).trimEnd()}…` : first
   if (!title || titleProblem(title)) return
   db.prepare('UPDATE chats SET title = ?, branch = ? WHERE id = ?').run(title, branchFor(chat.id, title), chat.id)
+}
+
+/** Branche suivante d'un chat dont la branche a ete fusionnee en squash : « …-v2 », « …-v3 »… (repartir de main evite les conflits avec son propre squash). */
+export const nextBranch = (b: string) => { const m = /-v(\d{1,4})$/.exec(b); return m ? `${b.slice(0, -m[0].length)}-v${Number(m[1]) + 1}` : `${b}-v2` }
+
+/** Branche fusionnee dans la branche principale. En squash, le prochain tour repart d'une nouvelle branche (fermee tant que l'IA ne l'ouvre pas). */
+export function markMerged(db: Db, chat: Chat, pr: { number: number; url: string }, method: 'squash' | 'merge') {
+  db.prepare(`UPDATE chats SET merged_pr = ?, merged_url = ?, merged_method = ?, merged_at = ?,
+    branch = CASE WHEN ? THEN ? ELSE branch END, branch_open = CASE WHEN ? THEN 0 ELSE branch_open END WHERE id = ?`)
+    .run(pr.number, pr.url, method, Date.now(), method === 'squash' ? 1 : 0, nextBranch(chat.branch), method === 'squash' ? 1 : 0, chat.id)
 }
 
 export function setChatPrefs(db: Db, chatId: number, model: string, effort: string) {

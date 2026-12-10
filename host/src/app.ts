@@ -25,6 +25,8 @@ import { libraryRoutes } from './library-routes.ts'
 import { generatedRoutes } from './generated-routes.ts'
 import { MAX_GENERATED_BYTES, MAX_PER_CALL } from './generated.ts'
 import { modelsRoutes } from './models-routes.ts'
+import { createMeshyClient, type MeshyClient } from './meshy.ts'
+import { meshyRoutes } from './meshy-routes.ts'
 import { vaultRoutes } from './vault-routes.ts'
 import { leaseRoutes } from './lease-routes.ts'
 import { previewRoutes } from './preview-routes.ts'
@@ -39,7 +41,7 @@ export type Env = { Variables: { auth: { session: Session; user: User; token: st
 
 // opts.githubFor : fabrique de client GitHub a partir du jeton d'un utilisateur (remplacable dans les tests).
 // opts.hub : concentrateur des Workers connectes (il doit etre rattache au serveur HTTP : hub.attach(server)).
-export function createApp(db: Db, opts: { githubFor?: GithubFactory; roblox?: RobloxClient; robloxFetch?: typeof fetch; hub?: WorkerHub; publishSleep?: (ms: number) => Promise<void> } = {}) {
+export function createApp(db: Db, opts: { githubFor?: GithubFactory; roblox?: RobloxClient; robloxFetch?: typeof fetch; hub?: WorkerHub; publishSleep?: (ms: number) => Promise<void>; meshy?: MeshyClient; meshyFetch?: typeof fetch } = {}) {
   const app = new Hono<Env>()
   // Tentatives de connexion : par adresse IP (large) et par e-mail (strict, uniquement les echecs).
   const ipLimit = new RateLimiter(30, 15 * 60_000)
@@ -172,6 +174,7 @@ export function createApp(db: Db, opts: { githubFor?: GithubFactory; roblox?: Ro
       notice: c.req.query('others') ? 'Les autres appareils ont ete deconnectes.' : undefined,
       githubKey: c.req.query('g'),
       robloxKey: c.req.query('r'),
+      meshyKey: c.req.query('m'),
     }))
   })
 
@@ -183,12 +186,13 @@ export function createApp(db: Db, opts: { githubFor?: GithubFactory; roblox?: Ro
   }
   githubRoutes(app, shared)
   robloxRoutes(app, shared)
-  projectRoutes(app, shared)
   const hub = opts.hub ?? new WorkerHub(db)
+  projectRoutes(app, { ...shared, hub })
   workerRoutes(app, { db, hub, html, form, csrfOk, requireFull: shared.requireFull })
-  chatRoutes(app, { db, hub, html, form, csrfOk, requireFull: shared.requireFull })
+  chatRoutes(app, { db, hub, html, form, csrfOk, requireFull: shared.requireFull, githubFor })
   modelsRoutes(app, { db, roblox, html, form, csrfOk, requireFull: shared.requireFull })
   generatedRoutes(app, { db, form, csrfOk, requireFull: shared.requireFull })
+  meshyRoutes(app, { db, roblox, meshy: opts.meshy ?? createMeshyClient({ fetchImpl: opts.meshyFetch }), html, form, csrfOk, requireFull: shared.requireFull })
   vaultRoutes(app, { db, html, form, csrfOk, requireFull: shared.requireFull })
   libraryRoutes(app, { db, hub, roblox, html, form, csrfOk, requireFull: shared.requireFull })
   previewRoutes(app, { db })

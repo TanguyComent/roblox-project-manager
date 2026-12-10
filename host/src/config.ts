@@ -32,7 +32,7 @@ export const config = {
   },
   // Bibliotheque de modeles 3D (voir models.ts).
   models: {
-    maxFile: Number(env.MODELS_MAX_FILE_MB ?? 40) * 1048576,
+    maxFile: Number(env.MODELS_MAX_FILE_MB ?? 150) * 1048576, // un maillage Meshy non reduit (etapes maillage et texture) peut peser des dizaines de Mo
     /** Un fichier FBX envoye a Roblox (maillage ou animation) : Roblox refuse plus de 20 Mo. */
     maxFbx: Number(env.MODELS_MAX_FBX_MB ?? 20) * 1048576,
     maxModels: Number(env.MODELS_MAX_COUNT ?? 500),

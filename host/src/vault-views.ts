@@ -1,5 +1,6 @@
 // Page « Contexte » d'un projet : la liste des notes (mecaniques, art, technique, suivi), lecture et modification, creation.
 import type { Project } from './projects.ts'
+import { projectTabs } from './project-views.ts'
 import { KIND_LABEL, KIND_SINGULAR, LIMITS, MAX_CAPTION, MAX_NOTE_IMAGES, NOTE_KINDS, isStale, keyFilesOf, type ImageView, type NoteKind, type NoteRow } from './vault.ts'
 import { alert, appPage, csrfField, esc, type Viewer } from './views.ts'
 
@@ -64,7 +65,7 @@ export function contextPage(o: Viewer & ContextPageData) {
   const p = o.project
   return appPage(`Contexte · ${p.name}`, o, 'projects', `
 <p class="crumbs"><a href="/projects">Projets</a> <span aria-hidden="true">/</span> <a href="/projects/${p.id}">${esc(p.name)}</a> <span aria-hidden="true">/</span> Contexte</p>
-<nav class="tabs" aria-label="Sections du projet"><a href="/projects/${p.id}">Apercu</a><a href="/projects/${p.id}/chats">Chats IA</a><a href="/projects/${p.id}/context" class="active" aria-current="page">Contexte</a></nav>
+${projectTabs(p, 'context')}
 <section class="card vault">
   <div class="card-head"><div><h1>Contexte du projet</h1><p class="muted">La memoire de ce projet, partagee par tous ses chats : les mecaniques, le style, la technique et le suivi. L'IA voit les titres, ouvre une note quand elle en a besoin, et la tient a jour.</p></div>${switchHtml(p, 'list')}</div>
   ${alert(o.notice, 'ok')}${alert(o.error)}
@@ -91,7 +92,7 @@ export function contextGraphPage(o: Viewer & { project: Project; count: number }
   const kinds = NOTE_KINDS.map((k) => `<label class="graph-kind"><input type="checkbox" data-kind="${k}" checked><i class="dot kind-${k}"></i>${KIND_LABEL[k]}</label>`).join('')
   return appPage(`Graphe · ${p.name}`, o, 'projects', `
 <p class="crumbs"><a href="/projects">Projets</a> <span aria-hidden="true">/</span> <a href="/projects/${p.id}">${esc(p.name)}</a> <span aria-hidden="true">/</span> Contexte</p>
-<nav class="tabs" aria-label="Sections du projet"><a href="/projects/${p.id}">Apercu</a><a href="/projects/${p.id}/chats">Chats IA</a><a href="/projects/${p.id}/context" class="active" aria-current="page">Contexte</a></nav>
+${projectTabs(p, 'context')}
 <section class="card vault graph-card">
   <div class="card-head"><div><h1>Graphe du contexte</h1><p class="muted">Chaque point est une note ; un trait relie deux notes quand l'une cite l'autre (<code>[[Titre]]</code>) ou qu'elles partagent un fichier cle. Clique un point pour lire la note.</p></div>${switchHtml(p, 'graph')}</div>
   ${o.count ? '' : '<p class="muted">Aucune note pour l\'instant : le graphe se remplit quand l\'IA (ou toi) ecrit des notes et les relie avec <code>[[Titre]]</code>.</p>'}

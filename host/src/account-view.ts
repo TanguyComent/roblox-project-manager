@@ -5,6 +5,7 @@ import type { Db } from './db.ts'
 import { getConnection } from './github-connection.ts'
 import { EXPIRY_WARNING_MS, canPublish, listAccounts, listAuthorizedGroups, manageableGroups, projectsUsingAccount, scopeLabels } from './roblox-accounts.ts'
 import { RobloxError, type RobloxClient } from './roblox.ts'
+import { meshyKeyInfo } from './meshy.ts'
 import { accountPage } from './views.ts'
 
 type Auth = NonNullable<Context<Env>['var']['auth']>
@@ -18,13 +19,15 @@ const ROBLOX_NOTICES: Record<string, string> = {
   connected: 'Compte Roblox connecte.', updated: 'Cle mise a jour.', verified: 'Cle verifiee : elle est valide.', disconnected: 'Compte Roblox deconnecte.',
 }
 
+const MESHY_NOTICES: Record<string, string> = { saved: 'Cle Meshy enregistree.', deleted: 'Cle Meshy retiree.' }
+
 const withTimeout = <T>(p: Promise<T>, ms: number): Promise<T> =>
   Promise.race([p, new Promise<never>((_, reject) => setTimeout(() => reject(new Error('timeout')), ms).unref())])
 
 // Rend la page Compte (utilisee par la page elle-meme et par les formulaires qui re-affichent une erreur).
 export async function renderAccount(
   db: Db, roblox: RobloxClient, a: Auth,
-  extra: { notice?: string; githubError?: string; githubNotice?: string; githubKey?: string; robloxError?: string; robloxKey?: string } = {},
+  extra: { notice?: string; githubError?: string; githubNotice?: string; githubKey?: string; robloxError?: string; robloxKey?: string; meshyError?: string; meshyKey?: string } = {},
 ) {
   const c = getConnection(db, a.user.id)
   const now = Date.now()
@@ -54,6 +57,7 @@ export async function renderAccount(
   return accountPage({
     email: a.user.email, csrf: a.session.csrf, recoveryLeft: remainingRecoveryCodes(db, a.user.id), notice: extra.notice,
     roblox: { accounts, error: extra.robloxError, notice: ROBLOX_NOTICES[extra.robloxKey ?? ''] },
+    meshy: { key: meshyKeyInfo(db, a.user.id) ?? null, error: extra.meshyError, notice: MESHY_NOTICES[extra.meshyKey ?? ''] },
     github: {
       connection: c ? { login: c.login, template: c.template_repo ?? '', branch: c.template_branch ?? '', uiTemplate: c.ui_template_repo ?? '', uiBranch: c.ui_template_branch ?? '', owner: c.default_owner ?? '' } : null,
       error: extra.githubError, notice: extra.githubNotice ?? GITHUB_NOTICES[extra.githubKey ?? ''],

@@ -1,6 +1,7 @@
 // Page « Modeles 3D » (bibliotheque de l'utilisateur), fenetre d'un modele (visionneuse 3D, informations, modification) et bloc d'un modele dans le chat.
 import type { TargetOption } from './library-publish.ts'
 import { animationsOf, bonesOf, type AnimationRow, type ModelRow } from './models.ts'
+import type { TextureRow } from './model-textures.ts'
 import { alert, appPage, csrfField, esc, type Viewer } from './views.ts'
 
 export const MODEL_PAGE_SIZE = 48
@@ -68,7 +69,7 @@ export function modelsPage(o: Viewer & ModelsPageData) {
 </div>`, { scripts: ['models.js', 'model-modal.js'] })
 }
 
-export interface RbxExtra { targets: TargetOption[]; rows: AnimationRow[] }
+export interface RbxExtra { targets: TargetOption[]; rows: AnimationRow[]; textures?: TextureRow[]; /** nombre d'images de couleur de base du GLB (variantes possibles s'il y en a une) */ baseTextures?: number }
 
 const ref = (id: string | null) => (id ? `rbxassetid://${id}` : '')
 const copyBtn = (v: string) => `<button type="button" class="ghost" data-copy="${esc(v)}">Copier</button>`
@@ -104,6 +105,52 @@ export function rbxBoxHtml(m: ModelRow, csrf: string, x: RbxExtra): string {
   return `<div class="rbx-box"><h3>Roblox</h3>${form}${list}${m.fbx_size > 0 ? `<p class="small"><a href="/models/${m.id}/fbx" download>Telecharger le maillage (.fbx)</a></p>` : ''}</div>`
 }
 
+/**
+ * Textures du modele : l'originale (dans le GLB, importee avec le maillage) et ses variantes. Chaque variante s'importe sur Roblox comme une image (TextureID ou
+ * SurfaceAppearance.ColorMap) et se supprime. La visionneuse agrandie permet de les comparer (liste deroulante).
+ */
+export function texturesBoxHtml(m: ModelRow, csrf: string, x: RbxExtra): string {
+  const list = x.textures ?? []
+  const n = x.baseTextures ?? 0
+  if (!list.length && n !== 1) return ''
+  const fileUrl = (tid: string) => `/models/${m.id}/textures/${tid}`
+  const orig = n === 1
+    ? `<li class="tex-row"><img src="${fileUrl('original')}" alt="" loading="lazy"><span class="tex-name"><strong>Originale</strong> <span class="muted small">dans le modele, importee avec le maillage</span></span><a class="small" href="${fileUrl('original')}?download=1" download>Telecharger</a></li>`
+    : "<li class='muted small'>Le maillage actuel n'a plus une texture unique : les variantes ci-dessous ne s'appliquent peut-etre plus.</li>"
+  const rows = list.map((t) => `<li class="tex-row"><img src="${fileUrl(t.id)}" alt="" loading="lazy"><span class="tex-name"><strong>${esc(t.name)}</strong> <span class="muted small">${t.width}x${t.height}</span><br>${stateLine(t.roblox_status, t.roblox_asset_id, t.roblox_error)}</span>
+      ${x.targets.length && t.roblox_status !== 'published' && t.roblox_status !== 'publishing' ? `<button type="submit" name="texture" value="${esc(t.name)}" class="primary">${t.roblox_status === 'failed' ? 'Reessayer' : 'Importer'}</button>` : ''}
+      <a class="small" href="${fileUrl(t.id)}?download=1" download>Telecharger</a>
+      <button type="button" class="ghost danger-text" data-texdel="${fileUrl(t.id)}/delete" data-name="${esc(t.name)}" aria-label="Supprimer la texture ${esc(t.name)}">Supprimer</button></li>`).join('')
+  const target = x.targets.length
+    ? `<label class="small">Importer sur <select name="target">${x.targets.map((t) => `<option value="${esc(t.value)}">${esc(t.label)}</option>`).join('')}</select></label>`
+    : (list.length ? `<p class="muted small">Pour importer une texture sur Roblox, lie d'abord un compte Roblox a un projet (<a href="/account">page Compte</a>).</p>` : '')
+  return `<div class="tex-box"><h3>Textures</h3>
+    <form method="post" action="/models/${m.id}/publish" class="rbx-form modal-rbx">${csrfField(csrf)}${list.length ? target : ''}
+      <ul class="tex-list">${orig}${rows}</ul>
+      <p class="rbx-msg small" role="status"></p>
+    </form>
+    ${list.length ? `<p class="muted small">Compare-les dans la visionneuse (liste « Texture »). Sur Roblox, mets la reference d'une texture importee dans <code>TextureID</code> du MeshPart (ou <code>ColorMap</code> d'une SurfaceAppearance).</p>` : `<p class="muted small">Pas encore de variante : demande a l'IA d'un chat une autre version de la texture (« la meme en bleu ») ; elle s'ajoutera ici, sans nouveau modele.</p>`}
+  </div>`
+}
+
+/** Modele issu de Meshy : l'utilisateur valide le maillage avant que l'IA puisse payer sa texture. */
+function meshyBoxHtml(m: ModelRow, csrf: string): string {
+  if (!m.meshy_task) return ''
+  const steps = '<ol class="meshy-steps small">' + (['mesh', 'texture', 'remesh'] as const).map((k, i) => {
+    const cur = (['mesh', 'texture', 'remesh'] as const).indexOf(m.meshy_kind ?? 'remesh')
+    return `<li class="${i < cur ? 'done' : i === cur ? 'current' : ''}">${['Maillage (detaille)', 'Texture', 'Reduction pour Roblox'][i]}</li>`
+  }).join('') + '</ol>'
+  if (m.meshy_kind === 'remesh' || !m.meshy_kind) return `<div class="rbx-box"><h3>Meshy</h3>${steps}<p class="muted small">Modele final (reduit) : pret pour le rig, les animations et l'import sur Roblox.</p></div>`
+  if (m.rig) return `<div class="rbx-box"><h3>Meshy</h3>${steps}<p class="muted small">Ce modele a un squelette : les etapes Meshy ne peuvent plus lui etre appliquees.</p></div>`
+  const form = (approved: boolean, label: string, cls: string) => `<form method="post" action="/models/${m.id}/meshy-approve" class="modal-meshy">${csrfField(csrf)}<input type="hidden" name="approved" value="${approved ? '1' : '0'}"><button type="submit" class="${cls}">${label}</button></form>`
+  const mesh = m.meshy_kind === 'mesh'
+  return `<div class="rbx-box"><h3>Meshy</h3>${steps}${m.meshy_approved
+    ? `<p class="model-state ok small">✓ ${mesh ? "Maillage valide : l'IA peut lancer la texture Meshy." : "Modele texture valide : l'IA peut lancer la reduction."}</p>${form(false, 'Retirer la validation', 'ghost')}`
+    : `<p class="muted small">${mesh
+      ? "Maillage genere par Meshy, sans limite de triangles. Verifie-le sous tous les angles : l'IA ne lance la texture (environ 10 credits Meshy) qu'apres ta validation."
+      : "Texture appliquee, modele encore non reduit. Verifie la texture : l'IA ne lance la reduction vers un nombre de triangles utilisable sur Roblox (environ 5 credits Meshy) qu'apres ta validation."}</p>${form(true, mesh ? 'Valider ce maillage' : 'Valider ce modele texture', 'primary')}`}</div>`
+}
+
 /** Contenu de la fenetre d'un modele : visionneuse 3D, informations, import sur Roblox, modification, suppression. */
 export function modelInfoHtml(m: ModelRow, csrf: string, x: RbxExtra = { targets: [], rows: [] }): string {
   const row = (label: string, value: string) => (value ? `<dt>${label}</dt><dd>${value}</dd>` : '')
@@ -116,10 +163,12 @@ export function modelInfoHtml(m: ModelRow, csrf: string, x: RbxExtra = { targets
     <h2 id="lib-modal-title">${esc(m.title)}</h2>
     ${m.description ? `<p class="lib-desc">${esc(m.description)}</p>` : ''}
     ${draft ? `<form method="post" action="/models/${m.id}/add" class="modal-add">${csrfField(csrf)}<p class="muted small">Ce modele n'est pas encore dans ta bibliotheque.</p><button type="submit" class="primary">Ajouter a la bibliotheque</button></form>` : '<p class="model-state ok small">✓ Dans ta bibliotheque</p>'}
+    ${meshyBoxHtml(m, csrf)}
     ${rbxBoxHtml(m, csrf, x)}
+    ${texturesBoxHtml(m, csrf, x)}
     <dl class="info-list">
       ${row('Animations', anims.length ? `<div class="tags">${anims.map((a) => `<span class="tag">${esc(a.name)} · ${a.duration.toLocaleString('fr-FR')} s</span>`).join('')}</div>` : '')}${row('Mots-cles', m.tags ? `<div class="tags">${chips(m.tags)}</div>` : '')}${row('Triangles', m.triangles ? fmtNum(m.triangles) : '')}${row('Sommets', m.vertices ? fmtNum(m.vertices) : '')}${row('Objets', m.objects ? fmtNum(m.objects) : '')}${row('Materiaux', m.materials ? String(m.materials) : '')}
-      ${row('Dimensions', dims ? `${dims} <span class="muted small">(unites du modele)</span>` : '')}${row('Fichier', `GLB · ${fmtSize(m.size)}${m.fbx_size > 0 ? ` · FBX ${fmtSize(m.fbx_size)}` : ''}`)}${row('Squelette', bonesOf(m).length ? `${bonesOf(m).length} os (${bonesOf(m).slice(0, 12).map((b) => esc(b.name)).join(', ')}${bonesOf(m).length > 12 ? '…' : ''})` : '')}${row('Origine', m.source === 'ai' ? `construit par une IA${m.blender ? ` (Blender ${esc(m.blender)})` : ''}` : 'ajoute par toi')}${row('Ajoute le', day(m.created_at))}
+      ${row('Dimensions', dims ? `${dims} <span class="muted small">(unites du modele)</span>` : '')}${row('Fichier', `GLB · ${fmtSize(m.size)}${m.fbx_size > 0 ? ` · FBX ${fmtSize(m.fbx_size)}` : ''}`)}${row('Squelette', bonesOf(m).length ? `${bonesOf(m).length} os (${bonesOf(m).slice(0, 12).map((b) => esc(b.name)).join(', ')}${bonesOf(m).length > 12 ? '…' : ''})` : '')}${row('Origine', m.source === 'ai' ? `${m.meshy_task ? 'genere avec Meshy, ' : ''}construit par une IA${m.blender ? ` (Blender ${esc(m.blender)})` : ''}` : 'ajoute par toi')}${row('Ajoute le', day(m.created_at))}
     </dl>
     <p><a class="button" href="/models/${m.id}/file?download=1" download>Telecharger le .glb</a></p>
     <details class="modal-manage"><summary>Modifier les informations</summary>
@@ -142,16 +191,17 @@ export function modelBlockHtml(n: number, rows: ModelRow[] | undefined): string 
   const stats = [m.triangles ? `${fmtNum(m.triangles)} triangles` : '', m.dims ? m.dims.split(',').map((x) => Number(x).toLocaleString('fr-FR')).join(' × ') : ''].filter(Boolean)
   const anims = animationsOf(m)
   return `<div class="model-block" data-mid="${m.id}">
-    <div class="ui-preview-head"><strong>${esc(m.title)}</strong>${stats.length ? `<span class="muted small">${esc(stats.join(' · '))}</span>` : ''}${anims.length ? `<span class="chip accent" title="${esc(anims.map((x) => x.name).join(', '))}">${anims.length} animation${anims.length > 1 ? 's' : ''}</span>` : ''}<span class="model-state small ${m.in_library ? 'ok' : 'draft'}">${m.in_library ? '✓ Dans ta bibliotheque' : 'Pas encore dans ta bibliotheque'}</span></div>
+    <div class="ui-preview-head"><strong>${esc(m.title)}</strong>${stats.length ? `<span class="muted small">${esc(stats.join(' · '))}</span>` : ''}${anims.length ? `<span class="chip accent" title="${esc(anims.map((x) => x.name).join(', '))}">${anims.length} animation${anims.length > 1 ? 's' : ''}</span>` : ''}<span class="model-state small ${m.in_library ? 'ok' : 'draft'}">${m.in_library ? '✓ Dans ta bibliotheque' : 'Pas encore dans ta bibliotheque'}</span>${m.meshy_task && !m.rig && (m.meshy_kind === 'mesh' || m.meshy_kind === 'texture') ? `<span class="chip ${m.meshy_approved ? 'ok' : 'accent'} meshy-state" title="Ouvre le modele en grand pour le valider">${m.meshy_kind === 'mesh' ? (m.meshy_approved ? '✓ Maillage valide' : 'Meshy 1/3 : maillage a valider') : (m.meshy_approved ? '✓ Texture validee' : 'Meshy 2/3 : texture a valider')}</span>` : ''}</div>
     <div class="frame-wrap">${frame(m.id, m.title)}<button type="button" class="expand-btn" data-model-expand="${m.id}" title="Ouvrir en grand : animations, ajout a la bibliotheque">⤢ Agrandir</button></div>
   </div>`
 }
 
 /** Page de la visionneuse (dans un cadre) : uniquement le script du site, aucune ressource externe. */
-export function modelEmbedHtml(m: ModelRow, controls = false): string {
+export function modelEmbedHtml(m: ModelRow, controls = false, textures: TextureRow[] = []): string {
+  const tex = controls && textures.length ? JSON.stringify(textures.map((t) => ({ name: t.name, url: `/models/${m.id}/textures/${t.id}` }))) : ''
   return `<!doctype html>
 <html lang="fr"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="color-scheme" content="dark">
 <title>${esc(m.title)}</title><link rel="stylesheet" href="/static/app.css">
 <script src="/static/model-viewer.js" defer></script></head>
-<body class="embed-model"><div id="viewer" data-src="/models/${m.id}/file"${controls ? ' data-controls="1"' : ''}></div><p id="viewer-note" class="viewer-note" hidden></p></body></html>`
+<body class="embed-model"><div id="viewer" data-src="/models/${m.id}/file"${controls ? ' data-controls="1"' : ''}${tex ? ` data-textures="${esc(tex)}"` : ''}></div><p id="viewer-note" class="viewer-note" hidden></p></body></html>`
 }

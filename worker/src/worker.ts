@@ -2,7 +2,7 @@
 import { defaultHandlers, JobCancelled, type JobHandler } from './jobs.ts'
 import { downloadAttachment } from './attachments.ts'
 import { downloadLibraryImage, publishLibrary, searchLibrary } from './library.ts'
-import { hostImageApi, hostModelSink, hostModelsApi, hostPlacesApi, hostVaultApi, uploadPreview } from './upload.ts'
+import { hostImageApi, hostMeshyApi, hostModelSink, hostModelsApi, hostPlacesApi, hostVaultApi, uploadPreview } from './upload.ts'
 import { CLOSE, PROTOCOL_VERSION, WORKER_WS_PATH, type Capability, type HostMessage, type WorkerMessage } from './protocol.ts'
 
 export type WorkerState = 'connecting' | 'connected' | 'waiting' | 'stopped' | 'rejected'
@@ -72,9 +72,10 @@ export function startWorker(opts: WorkerOptions): RunningWorker {
         downloadLibraryImage: (id) => downloadLibraryImage(opts.hostUrl, opts.token, id),
         searchLibrary: (q) => searchLibrary(opts.hostUrl, opts.token, q),
         modelSink: hostModelSink(opts.hostUrl, opts.token, jobId),
-        modelsApi: hostModelsApi(opts.hostUrl, opts.token),
+        modelsApi: hostModelsApi(opts.hostUrl, opts.token, fetch, jobId),
         vaultApi: hostVaultApi(opts.hostUrl, opts.token, jobId),
         imageApi: hostImageApi(opts.hostUrl, opts.token, jobId),
+        meshyApi: hostMeshyApi(opts.hostUrl, opts.token, jobId),
         placesApi: hostPlacesApi(opts.hostUrl, opts.token, jobId),
         publishLibrary: (ids) => publishLibrary(opts.hostUrl, opts.token, ids),
       })

@@ -11,7 +11,8 @@
     "start": "node --env-file-if-exists=.env --disable-warning=ExperimentalWarning src/server.ts",
     "dev": "node --env-file-if-exists=.env --disable-warning=ExperimentalWarning --watch src/server.ts",
     "test": "node --disable-warning=ExperimentalWarning --test test/",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit",
+    "reset-password": "node --env-file-if-exists=.env --disable-warning=ExperimentalWarning src/reset-password.ts"
   },
   "dependencies": {
     "@hono/node-server": "^2.1.11",

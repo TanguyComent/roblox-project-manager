@@ -50,7 +50,7 @@ export function hostModelSink(hostUrl: string, token: string, jobId: number, fet
 }
 
 /** Interrogations des modeles de l'utilisateur et demandes de publication sur Roblox (le Host tient la cle). */
-export function hostModelsApi(hostUrl: string, token: string, fetchImpl: typeof fetch = fetch): import('./model-publish-tools.ts').ModelsApi {
+export function hostModelsApi(hostUrl: string, token: string, fetchImpl: typeof fetch = fetch, jobId = 0): import('./model-publish-tools.ts').ModelsApi {
   return {
     search: (q) => {
       const url = new URL('/api/worker/model-search', hostUrl)
@@ -59,6 +59,14 @@ export function hostModelsApi(hostUrl: string, token: string, fetchImpl: typeof 
       return hostJson(url, token, { method: 'GET', timeoutMs: 30_000 }, fetchImpl)
     },
     publish: (req) => hostJson(new URL('/api/worker/model-publish', hostUrl), token, { method: 'POST', body: req, timeoutMs: 180_000 }, fetchImpl),
+    async file(id) {
+      const url = new URL(`/api/worker/models/${id}/file`, hostUrl)
+      url.searchParams.set('jobId', String(jobId))
+      const res = await fetchImpl(url, { headers: { Authorization: `Bearer ${token}` }, signal: AbortSignal.timeout(120_000) })
+      if (!res.ok) { const b = (await res.json().catch(() => ({}))) as { error?: unknown }; throw new Error(typeof b.error === 'string' ? b.error : `refuse par le Host (${res.status})`) }
+      return Buffer.from(await res.arrayBuffer())
+    },
+    addTexture: (req) => hostJson(new URL('/api/worker/models/textures', hostUrl), token, { method: 'POST', body: { jobId, ...req }, timeoutMs: 120_000 }, fetchImpl),
   }
 }
 
@@ -86,6 +94,27 @@ export function hostImageApi(hostUrl: string, token: string, jobId: number, fetc
       const res = await fetchImpl(url, { headers: { Authorization: `Bearer ${token}` }, signal: AbortSignal.timeout(60_000) })
       if (!res.ok) throw new Error(`refuse par le Host (${res.status})`)
       return { data: Buffer.from(await res.arrayBuffer()), mime: res.headers.get('x-image-mime') ?? 'image/png' }
+    },
+  }
+}
+
+/** Meshy, par le Host (qui tient la cle) : les erreurs portent le message du Host, ecrit pour l'IA. */
+export function hostMeshyApi(hostUrl: string, token: string, jobId: number, fetchImpl: typeof fetch = fetch): import('./meshy-tools.ts').MeshyApi {
+  const task = (b: Record<string, unknown>) => {
+    const status = b.status
+    if (typeof b.id !== 'string' || (status !== 'pending' && status !== 'running' && status !== 'succeeded' && status !== 'failed')) throw new Error('reponse du Host invalide')
+    return { id: b.id, status, progress: typeof b.progress === 'number' ? b.progress : 0, error: typeof b.error === 'string' ? b.error : null, credits: typeof b.credits === 'number' ? b.credits : null, ready: b.ready === true } as const
+  }
+  const withJob = (path: string) => { const u = new URL(path, hostUrl); u.searchParams.set('jobId', String(jobId)); return u }
+  return {
+    startMesh: async (o) => task(await hostJson(new URL('/api/worker/meshy/mesh', hostUrl), token, { method: 'POST', body: { jobId, ...o }, timeoutMs: 180_000 }, fetchImpl)),
+    startTexture: async (o) => task(await hostJson(new URL('/api/worker/meshy/texture', hostUrl), token, { method: 'POST', body: { jobId, ...o }, timeoutMs: 300_000 }, fetchImpl)),
+    startRemesh: async (o) => task(await hostJson(new URL('/api/worker/meshy/remesh', hostUrl), token, { method: 'POST', body: { jobId, ...o }, timeoutMs: 180_000 }, fetchImpl)),
+    task: async (id) => task(await hostJson(withJob(`/api/worker/meshy/tasks/${encodeURIComponent(id)}`), token, { method: 'GET', timeoutMs: 360_000 }, fetchImpl)),
+    async download(id) {
+      const res = await fetchImpl(withJob(`/api/worker/meshy/tasks/${encodeURIComponent(id)}/model`), { headers: { Authorization: `Bearer ${token}` }, signal: AbortSignal.timeout(300_000) })
+      if (!res.ok) { const b = (await res.json().catch(() => ({}))) as { error?: unknown }; throw new Error(typeof b.error === 'string' ? b.error : `refuse par le Host (${res.status})`) }
+      return Buffer.from(await res.arrayBuffer())
     },
   }
 }
@@ -126,9 +155,11 @@ export function hostPlacesApi(hostUrl: string, token: string, jobId: number, fet
     return new Error(typeof body.error === 'string' ? body.error : `refuse par le Host (${res.status})`)
   }
   return {
-    async lease(template) {
+    async lease(template, slot) {
       // la publication sur Roblox peut prendre un moment (telechargement de DEVELOP, envoi, traitement)
-      const res = await fetchImpl(withJob('/api/worker/place-lease'), {
+      const url = withJob('/api/worker/place-lease')
+      if (slot) url.searchParams.set('slot', slot)
+      const res = await fetchImpl(url, {
         method: 'POST', headers: { 'Content-Type': 'application/octet-stream', Authorization: `Bearer ${token}` }, body: template ? new Uint8Array(template) : new Uint8Array(0), signal: AbortSignal.timeout(600_000),
       })
       if (!res.ok) throw await fail(res)
@@ -138,10 +169,18 @@ export function hostPlacesApi(hostUrl: string, token: string, jobId: number, fet
       const res = await fetchImpl(withJob('/api/worker/place-snapshot'), { headers: { Authorization: `Bearer ${token}` }, signal: AbortSignal.timeout(600_000) })
       if (res.status === 204 || res.status === 404) return null // pas de modifications 3D, ou pas de place louee
       if (!res.ok) throw await fail(res)
-      return Buffer.from(await res.arrayBuffer())
+      const slot = res.headers.get('x-slot')
+      return { data: Buffer.from(await res.arrayBuffer()), slot: slot && /^[A-Za-z][A-Za-z0-9_-]{0,31}$/.test(slot) ? slot : null }
     },
     // en test, le Host publie la place (et attend que Roblox voie Studio ferme) : jusqu'a quelques minutes
     release: (state) => hostJson(new URL('/api/worker/place-release', hostUrl), token, { method: 'POST', body: { jobId, state }, timeoutMs: 600_000 }, fetchImpl),
     async mark3d() { await hostJson(new URL('/api/worker/place-3d', hostUrl), token, { method: 'POST', body: { jobId }, timeoutMs: 30_000 }, fetchImpl) },
+    async developPropose(p) {
+      const r = await hostJson(new URL('/api/worker/develop-propose', hostUrl), token, { method: 'POST', body: { jobId, ...p }, timeoutMs: 30_000 }, fetchImpl)
+      if (typeof r.id !== 'number') throw new Error('reponse inattendue du Host')
+      return { id: r.id }
+    },
+    developApply: (patchId) => hostJson(new URL('/api/worker/develop-apply', hostUrl), token, { method: 'POST', body: { jobId, patchId }, timeoutMs: 30_000 }, fetchImpl),
+    async developDone(patchId, r) { await hostJson(new URL('/api/worker/develop-done', hostUrl), token, { method: 'POST', body: { jobId, patchId, ...r }, timeoutMs: 30_000 }, fetchImpl) },
   }
 }

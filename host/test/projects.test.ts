@@ -147,7 +147,7 @@ test('experiences : une release, un dev, des bancs d\'essai numerotes', async ()
   const dupName = await add({ kind: 'bench', label: 'Bench 1' })
   assert.equal(dupName.res.status, 400)
 
-  const page = await c.call('GET', `/projects/${id}`)
+  const page = await c.call('GET', `/projects/${id}/experiences`)
   assert.match(page.text, /roblox\.com\/games\/9100000002/)
   assert.match(page.text, /Release/)
   assert.match((await c.call('GET', '/projects')).text, /5 experiences/)

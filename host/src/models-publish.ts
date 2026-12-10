@@ -6,15 +6,16 @@
 import type { Db } from './db.ts'
 import { referenceOfAsset, type PublishTarget } from './library-publish.ts'
 import { getModel, listAnimationRows, readAnimation, readFbx, readModel, type AnimationRow, type ModelRow } from './models.ts'
+import { listTextures, readTexture, type TextureRow } from './model-textures.ts'
 import { canUploadAssets, getAccount, usableKey } from './roblox-accounts.ts'
 import { RobloxError, type RobloxClient } from './roblox.ts'
 
 type Client = Pick<RobloxClient, 'createAsset' | 'getAssetOperation'>
-type Table = 'models' | 'model_animations'
+type Table = 'models' | 'model_animations' | 'model_textures'
 export type PartStatus = 'published' | 'publishing' | 'failed' | 'needs-confirmation'
-export interface PartResult { kind: 'mesh' | 'animation'; name: string; id: string; status: PartStatus; reference: string | null; error: string | null }
+export interface PartResult { kind: 'mesh' | 'animation' | 'texture'; name: string; id: string; status: PartStatus; reference: string | null; error: string | null }
 interface Opts { sleep?: (ms: number) => Promise<void>; attempts?: number; delayMs?: number }
-export interface WantedParts { mesh: boolean; /** noms des animations ; « * » : toutes */ animations: string[] }
+export interface WantedParts { mesh: boolean; /** noms des animations ; « * » : toutes */ animations: string[]; /** noms des variantes de texture (asset Image) */ textures?: string[] }
 
 interface Row { id: string; roblox_status: string; roblox_asset_id: string | null; roblox_op: string | null; roblox_account_id: number | null }
 const rowOf = (db: Db, table: Table, id: string) => db.prepare(`SELECT id, roblox_status, roblox_asset_id, roblox_op, roblox_account_id FROM ${table} WHERE id = ?`).get(id) as unknown as Row | undefined
@@ -38,7 +39,7 @@ const keyOf = (db: Db, userId: number, accountId: number) => {
 
 /** Interroge l'operation d'un maillage ou d'une animation en cours de publication. */
 async function pollOne(db: Db, client: Client, userId: number, table: Table, kind: PartResult['kind'], name: string, row: Row): Promise<PartResult> {
-  const what = kind === 'mesh' ? 'Modele' : 'Animation'
+  const what = kind === 'mesh' ? 'Modele' : kind === 'texture' ? 'Texture' : 'Animation'
   if (!row.roblox_op || !row.roblox_account_id) return fail(db, table, kind, name, row.id, 'Publication interrompue : relance-la.')
   try {
     const { key } = keyOf(db, userId, row.roblox_account_id)
@@ -51,9 +52,9 @@ async function pollOne(db: Db, client: Client, userId: number, table: Table, kin
   } catch (e) { return e instanceof RobloxError && e.status >= 500 ? result(kind, name, row.id, 'publishing') : fail(db, table, kind, name, row.id, e instanceof Error ? e.message : 'erreur Roblox') }
 }
 
-interface Item { table: Table; kind: PartResult['kind']; name: string; id: string; assetType: 'Model' | 'Animation'; assetName: string; description: string; data: Buffer | null; contentType: string; fileName: string }
+interface Item { table: Table; kind: PartResult['kind']; name: string; id: string; assetType: 'Model' | 'Animation' | 'Image'; assetName: string; description: string; data: Buffer | null; contentType: string; fileName: string }
 
-const items = (db: Db, m: ModelRow, rows: AnimationRow[], want: WantedParts): { items: Item[]; missing: PartResult[] } => {
+const items = (db: Db, m: ModelRow, rows: AnimationRow[], want: WantedParts, textures: TextureRow[] = []): { items: Item[]; missing: PartResult[] } => {
   const out: Item[] = []
   const missing: PartResult[] = []
   if (want.mesh) {
@@ -67,6 +68,11 @@ const items = (db: Db, m: ModelRow, rows: AnimationRow[], want: WantedParts): { 
     if (!r) { missing.push(result('animation', name, '', 'failed', null, `Animation « ${name} » introuvable pour ce modele (pas de fichier FBX pour Roblox).`)); continue }
     out.push({ table: 'model_animations', kind: 'animation', name, id: r.id, assetType: 'Animation', assetName: `${m.title} - ${name}`, description: `Animation « ${name} » du modele « ${m.title} »`, data: readAnimation(r.id), contentType: 'model/fbx', fileName: 'animation.fbx' })
   }
+  for (const name of [...new Set(want.textures ?? [])]) {
+    const t = textures.find((x) => x.name.toLowerCase() === name.toLowerCase())
+    if (!t) { missing.push(result('texture', name, '', 'failed', null, `Texture « ${name} » introuvable pour ce modele.`)); continue }
+    out.push({ table: 'model_textures', kind: 'texture', name: t.name, id: t.id, assetType: 'Image', assetName: `${m.title} - ${t.name}`, description: `Texture « ${t.name} » du modele « ${m.title} »`, data: readTexture(t.id), contentType: t.mime, fileName: t.mime === 'image/png' ? 'texture.png' : 'texture.jpg' })
+  }
   void db
   return { items: out, missing }
 }
@@ -79,7 +85,7 @@ export async function publishModelParts(db: Db, client: Client, userId: number, 
   const sleep = opts.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)))
   const m = getModel(db, userId, modelId)
   if (!m) return [result('mesh', '', modelId, 'failed', null, 'Modele introuvable.')]
-  const { items: todo, missing } = items(db, m, listAnimationRows(db, modelId), want)
+  const { items: todo, missing } = items(db, m, listAnimationRows(db, modelId), want, listTextures(db, modelId))
   const results: PartResult[] = [...missing]
   let creds: ReturnType<typeof keyOf> | null = null
   let credError = ''
@@ -124,5 +130,6 @@ export async function syncModelPublishing(db: Db, client: Client, userId: number
   let n = 0
   if (m.roblox_status === 'publishing' && m.roblox_op) { await pollOne(db, client, userId, 'models', 'mesh', '', rowOf(db, 'models', m.id)!); n++ }
   for (const a of listAnimationRows(db, modelId)) if (a.roblox_status === 'publishing' && a.roblox_op) { await pollOne(db, client, userId, 'model_animations', 'animation', a.name, rowOf(db, 'model_animations', a.id)!); n++ }
+  for (const t of listTextures(db, modelId)) if (t.roblox_status === 'publishing' && t.roblox_op) { await pollOne(db, client, userId, 'model_textures', 'texture', t.name, rowOf(db, 'model_textures', t.id)!); n++ }
   return n
 }

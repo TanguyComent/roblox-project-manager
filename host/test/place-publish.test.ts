@@ -107,7 +107,7 @@ async function projectWithPlace(places: PlaceClient) {
 test('bouton « Publish last saved » : publie la place de l\'experience', async () => {
   const { c, log } = (() => { const f = fakePlaces([{ done: true, version: '8', published: true, error: null }]); return { c: f.c, log: f.log } })()
   const p = await projectWithPlace(c)
-  const page = await p.c.call('GET', `/projects/${p.id}`)
+  const page = await p.c.call('GET', `/projects/${p.id}/experiences`)
   assert.match(page.text, new RegExp(`action="/projects/${p.id}/experiences/${p.eid}/publish"`))
   assert.match(page.text, /Publish last saved/)
   const r = await p.c.call('POST', `/projects/${p.id}/experiences/${p.eid}/publish`, { csrf: p.csrf })

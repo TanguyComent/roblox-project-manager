@@ -6,6 +6,8 @@ import { DEFAULT_TITLE, EFFORTS, MAX_FOLDER_NAME, MAX_PROMPT, MAX_TITLE, MODELS,
 import { renderMarkdown } from './markdown.ts'
 import { generatedGalleryHtml } from './generated-views.ts'
 import type { GeneratedRow } from './generated.ts'
+import type { PlaceTest } from './place-leases.ts'
+import type { DevelopPatch } from './develop-patches.ts'
 import { modelBlockHtml } from './models-views.ts'
 import type { ModelRow } from './models.ts'
 import type { PreviewRow } from './previews.ts'
@@ -22,6 +24,7 @@ const ago = (ms: number) => {
 }
 
 const I = {
+  library: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><path d="M17.5 14 21 16v4l-3.5 2-3.5-2v-4z"/></svg>',
   think: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3a6 6 0 0 0-3.6 10.8c.4.4.6.9.6 1.4V16h6v-.8c0-.5.2-1 .6-1.4A6 6 0 0 0 12 3zM10 19.5h4M10.5 22h3"/></svg>',
   tool: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m14.7 6.3 3 3-8.4 8.4H6.3v-3zM13 8l3 3"/></svg>',
   text: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 6h16M4 12h16M4 18h10"/></svg>',
@@ -161,7 +164,42 @@ export function uiBlockHtml(n: number, rows: PreviewRow[] | undefined): string {
   </div>`
 }
 
-function assistantHtml(m: ChatMessage, events: JobEvent[], previews: PreviewRow[] | undefined, models: ModelRow[] | undefined, generated: GeneratedRow[] | undefined) {
+/** Encadre sous la reponse qui a mis une place en test : un bouton ouvre la page du jeu sur roblox.com (pas le Creator Hub). */
+function placeTestHtml(t: PlaceTest | undefined) {
+  if (!t) return ''
+  const url = `https://www.roblox.com/games/${t.place_id}`
+  return `<div class="place-test">
+    <div class="pt-text"><strong>Place prete a tester</strong><span class="muted small">${esc(t.label)}${t.slot ? ` · ${esc(t.slot)}` : ''} · place ${t.place_id}</span>
+    ${t.published ? '' : `<span class="warn-text small">La publication a echoue : le jeu montre peut-etre une ancienne version.</span>`}</div>
+    <a class="button primary" href="${url}" target="_blank" rel="noopener noreferrer">Jouer ↗</a>
+  </div>`
+}
+
+const PATCH_STATE: Record<DevelopPatch['status'], string> = {
+  proposed: 'En attente de ta validation', validated: "Valide : en attente d'application par l'IA", applying: 'Application sur DEVELOP en cours…',
+  applied: 'Applique sur DEVELOP', failed: "Echec : DEVELOP n'a pas ete modifie", rejected: 'Refuse', superseded: 'Remplace par une proposition plus recente',
+}
+
+/** Changement 3D de DEVELOP propose par l'IA : le script, le resultat de sa repetition, et les boutons de decision (l'accord explicite de l'utilisateur). */
+function developPatchHtml(p: DevelopPatch, chatUrl: string, csrf: string | undefined) {
+  const form = (act: string, label: string, cls: string, confirm?: string) => csrf
+    ? `<form method="post" action="${chatUrl}/develop/${p.id}" data-act="develop"${confirm ? ` data-confirm="${esc(confirm)}"` : ''}>${csrfField(csrf)}<input type="hidden" name="do" value="${act}"><button type="submit" class="${cls}">${label}</button></form>`
+    : ''
+  const actions = p.status === 'proposed'
+    ? form('validate', 'Valider et autoriser sur DEVELOP', 'primary', `Autoriser l'IA a appliquer « ${p.title} » sur DEVELOP${p.slot ? ` (${p.slot})` : ''} ? Elle ouvrira DEVELOP quelques minutes au plus, executera ce script, verifiera qu'il ne touche qu'a la 3D, puis sauvegardera. Ferme DEVELOP dans ton Studio avant.`) + form('reject', 'Refuser', 'ghost')
+    : p.status === 'validated' ? form('revoke', 'Retirer mon accord', 'ghost') : ''
+  const cls = p.status === 'applied' ? ' ok' : p.status === 'failed' ? ' failed' : ''
+  return `<div class="develop-patch${cls}">
+    <div class="dp-head"><strong>Changement DEVELOP n°${p.id} : ${esc(p.title)}</strong>${p.slot ? `<span class="chip">${esc(p.slot)}</span>` : ''}<span class="chip${p.status === 'applied' ? ' ok' : p.status === 'proposed' ? ' accent' : ''}">${PATCH_STATE[p.status]}${p.status === 'applied' && p.version ? ` · version ${p.version}` : ''}</span></div>
+    <p class="muted small">${p.status === 'proposed' ? "Script 3D deja repete sur la place de test de l'IA (aucun code, aucun service hors 3D). Teste la place, puis valide : l'IA l'appliquera aussitot sur DEVELOP, en quelques minutes au plus." : p.status === 'applied' ? `Sauvegarde sur la place DEVELOP ${p.place_id ?? ''} (pas publiee : publie-la quand tu veux).` : ''}</p>
+    ${p.error ? `<p class="${p.status === 'applied' ? 'muted' : 'warn-text'} small">${esc(p.error)}</p>` : ''}
+    ${p.rehearsal ? `<details class="small" data-k="dpr${p.id}"><summary>Repetition sur la place de test</summary><pre class="code">${esc(p.rehearsal)}</pre></details>` : ''}
+    <details class="small" data-k="dps${p.id}"><summary>Voir le script (${p.script.split('\n').length} lignes)</summary><pre class="code">${esc(p.script)}</pre></details>
+    ${actions ? `<div class="dp-actions">${actions}</div>` : ''}
+  </div>`
+}
+
+function assistantHtml(m: ChatMessage, events: JobEvent[], previews: PreviewRow[] | undefined, models: ModelRow[] | undefined, generated: GeneratedRow[] | undefined, test?: PlaceTest, patches?: DevelopPatch[], chatUrl = '', csrf?: string) {
   const activity = activityHtml(m, events)
   let body = ''
   if (m.status === 'pending') {
@@ -183,7 +221,7 @@ function assistantHtml(m: ChatMessage, events: JobEvent[], previews: PreviewRow[
   } else {
     body = alert(m.status === 'cancelled' ? 'Reponse annulee.' : m.content)
   }
-  return `<div class="msg assistant" id="m${m.id}"><div class="avatar" aria-hidden="true">C</div><div class="content-col">${activity}${generatedGalleryHtml(generated)}${body}</div></div>`
+  return `<div class="msg assistant" id="m${m.id}"><div class="avatar" aria-hidden="true">C</div><div class="content-col">${activity}${generatedGalleryHtml(generated)}${body}${placeTestHtml(test)}${(patches ?? []).map((p) => developPatchHtml(p, chatUrl, csrf)).join('')}</div></div>`
 }
 
 const fmtSize = (n: number) => (n < 1024 ? `${n} o` : n < 1048576 ? `${Math.round(n / 1024)} Ko` : `${(n / 1048576).toFixed(1)} Mo`)
@@ -193,6 +231,7 @@ function filesHtml(files: Attachment[] | undefined, chatUrl: string) {
   if (!files?.length) return ''
   return `<div class="afiles">${files.map((a) => {
     const url = `${chatUrl}/attachments/${a.id}`
+    if (a.ref_kind === 'model' && a.ref_id) return `<button type="button" class="achip aref" data-model-expand="${esc(a.ref_id)}" title="Modele de ta bibliotheque : ouvrir"><img src="/models/${esc(a.ref_id)}/thumb" alt=""><span class="an">${esc(a.name.replace(/\.glb$/i, ''))}</span><span class="as">Modele 3D</span></button>`
     return isInline(a)
       ? `<a class="athumb" href="${url}" target="_blank" rel="noopener" title="${esc(a.name)}"><img src="${url}" alt="${esc(a.name)}" loading="lazy"></a>`
       : `<a class="achip" href="${url}" download title="Telecharger"><span class="ak">${esc(a.kind === 'pdf' ? 'PDF' : a.kind === 'text' ? 'TXT' : (a.name.split('.').pop() ?? 'FICHIER').slice(0, 5).toUpperCase())}</span><span class="an">${esc(a.name)}</span><span class="as">${fmtSize(a.size)}</span></a>`
@@ -201,11 +240,11 @@ function filesHtml(files: Attachment[] | undefined, chatUrl: string) {
 
 /** Fichiers televerses mais pas encore envoyes (affiches dans le composeur ; retrait par la croix). */
 function stagedHtml(files: Attachment[], chatUrl: string) {
-  return files.map((a) => `<span class="achip staged" data-id="${a.id}">${isInline(a) ? `<img src="${chatUrl}/attachments/${a.id}" alt="">` : `<span class="ak">${esc(a.kind === 'pdf' ? 'PDF' : a.kind === 'text' ? 'TXT' : 'FICHIER')}</span>`}<span class="an">${esc(a.name)}</span><span class="as">${fmtSize(a.size)}</span><button type="button" class="x" data-remove aria-label="Retirer ${esc(a.name)}">×</button></span>`).join('')
+  return files.map((a) => `<span class="achip staged" data-id="${a.id}">${a.ref_kind === 'model' && a.ref_id ? `<img src="/models/${esc(a.ref_id)}/thumb" alt="">` : isInline(a) ? `<img src="${chatUrl}/attachments/${a.id}" alt="">` : `<span class="ak">${esc(a.kind === 'pdf' ? 'PDF' : a.kind === 'text' ? 'TXT' : 'FICHIER')}</span>`}<span class="an">${esc(a.name)}</span><span class="as">${fmtSize(a.size)}</span><button type="button" class="x" data-remove aria-label="Retirer ${esc(a.name)}">×</button></span>`).join('')
 }
 
 /** Fil de la conversation (renvoye tel quel par l'endpoint live). */
-export function threadHtml(o: { files: Map<number, Attachment[]>; chatUrl: string; messages: ChatMessage[]; events: Map<number, JobEvent[]>; previews: Map<number, PreviewRow[]>; models: Map<number, ModelRow[]>; generated?: Map<number, GeneratedRow[]>; noWorker: boolean; workerName: string | null }) {
+export function threadHtml(o: { files: Map<number, Attachment[]>; chatUrl: string; messages: ChatMessage[]; events: Map<number, JobEvent[]>; previews: Map<number, PreviewRow[]>; models: Map<number, ModelRow[]>; generated?: Map<number, GeneratedRow[]>; placeTests?: Map<number, PlaceTest>; patches?: Map<number, DevelopPatch[]>; csrf?: string; noWorker: boolean; workerName: string | null }) {
   const parts: string[] = []
   if (o.noWorker) parts.push(alert(`Aucun Worker connecte${o.workerName ? ` (« ${o.workerName} »)` : ''} ne dispose de Git et de Claude Code : la demande attend. Lance un Worker, ou verifie ses outils sur la page Workers.`))
   if (!o.messages.length) {
@@ -215,13 +254,13 @@ export function threadHtml(o: { files: Map<number, Attachment[]>; chatUrl: strin
   for (const m of o.messages) {
     parts.push(m.role === 'user'
       ? `<div class="msg user" id="m${m.id}"><div class="bubble">${filesHtml(o.files.get(m.id), o.chatUrl)}${esc(m.content)}</div></div>`
-      : assistantHtml(m, m.job_id ? (o.events.get(m.job_id) ?? []) : [], m.job_id ? o.previews.get(m.job_id) : undefined, m.job_id ? o.models.get(m.job_id) : undefined, m.job_id ? o.generated?.get(m.job_id) : undefined))
+      : assistantHtml(m, m.job_id ? (o.events.get(m.job_id) ?? []) : [], m.job_id ? o.previews.get(m.job_id) : undefined, m.job_id ? o.models.get(m.job_id) : undefined, m.job_id ? o.generated?.get(m.job_id) : undefined, m.job_id ? o.placeTests?.get(m.job_id) : undefined, m.job_id ? o.patches?.get(m.job_id) : undefined, o.chatUrl, o.csrf))
   }
   return `<div class="thread">${parts.join('\n')}</div>`
 }
 
 export interface ChatPageData {
-  project: Project; chats: Chat[]; folders: ChatFolder[]; chat: Chat | null; files: Map<number, Attachment[]>; staged: Attachment[]; messages: ChatMessage[]; events: Map<number, JobEvent[]>; previews: Map<number, PreviewRow[]>; models: Map<number, ModelRow[]>; generated: Map<number, GeneratedRow[]>
+  project: Project; chats: Chat[]; folders: ChatFolder[]; chat: Chat | null; files: Map<number, Attachment[]>; staged: Attachment[]; messages: ChatMessage[]; events: Map<number, JobEvent[]>; previews: Map<number, PreviewRow[]>; models: Map<number, ModelRow[]>; generated: Map<number, GeneratedRow[]>; placeTests?: Map<number, PlaceTest>; patches?: Map<number, DevelopPatch[]>
   hasProjectRepo: boolean; noWorker: boolean; pending: boolean; error?: string
   /** Place de test louee par le chat affiche. */
   lease?: { label: string; placeId: number; state: 'working' | 'testing' } | null
@@ -232,6 +271,15 @@ export interface ChatPageData {
  * plusieurs (voir public/chat.js) : rien ici ne depend de l'unicite (pas d'identifiant, tout passe par des classes et des attributs data-*).
  */
 const switchBar = `<button class="switch-bar" type="button" data-switch aria-label="Changer de chat" title="Changer de chat"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="6.5"/><path d="m20 20-4.2-4.2"/></svg><span>Chercher un chat…</span></button>`
+
+/** Pastilles d'un chat (cout, branche ou atelier, fusion, 3D, place, Worker) : rendues avec le volet puis renvoyees par /live (la branche peut s'ouvrir pendant un tour). */
+export function chatMetaHtml(o: { project: Project; chat: Chat; messages: ChatMessage[]; lease?: ChatPageData['lease'] }) {
+  const p = o.project
+  const c = o.chat
+  return `<span class="chip chat-cost" title="Cout estime cumule des reponses de ce chat (estimation du CLI Claude Code ; sur abonnement, ce sont tes limites d'usage qui sont consommees)"${chatCostLabel(o.messages) ? '' : ' hidden'}>${esc(chatCostLabel(o.messages))}</span>${c.branch_open
+            ? `<span class="chip" title="Branche de travail du projet, ouverte par l'IA">${I.branch}${esc(c.branch)}</span>`
+            : '<span class="chip accent" title="Dossier libre de ce chat : l\'IA y discute et y imagine des interfaces. Aucune branche, rien n\'est pousse sur GitHub tant que le projet n\'est pas modifie.">Atelier</span>'}${c.merged_pr && c.merged_url ? `<a class="chip ok" href="${esc(c.merged_url)}" target="_blank" rel="noopener" title="Derniere fusion dans la branche principale (${c.merged_method === 'squash' ? "squash : la prochaine modification repartira d'une nouvelle branche" : 'merge commit'})">Merge · PR #${c.merged_pr}</a>` : ''}${c.three_d ? `<span class="chip accent" title="Modifications 3D : quand l'IA libere sa place de test, l'etat de la place est sauvegarde dans Template.rbxl sur sa branche (sa prochaine place repartira de cet etat au lieu de DEVELOP).">Modifications 3D</span>` : ''}${o.lease ? `<a class="chip${o.lease.state === 'testing' ? ' accent' : ''}" href="/projects/${p.id}" title="${o.lease.state === 'testing' ? "Place de test a tester : l'IA a fini ses modifications (place " + o.lease.placeId + ')' : "Place de test sur laquelle l'IA travaille (place " + o.lease.placeId + ')'}">${o.lease.state === 'testing' ? 'A tester' : 'Place'} : ${esc(o.lease.label)}</a>` : ''}${c.worker_name ? `<span class="chip" title="Worker qui detient ce chat">${I.worker}${esc(c.worker_name)}</span>` : ''}`
+}
 
 export function chatPaneHtml(o: ChatPageData & { csrf: string }) {
   const p = o.project
@@ -253,13 +301,12 @@ export function chatPaneHtml(o: ChatPageData & { csrf: string }) {
       <header class="chat-head">
         <div class="ttl">
           <h1>${esc(c.title)}</h1>
-          <div class="meta"><span class="chip chat-cost" title="Cout estime cumule des reponses de ce chat (estimation du CLI Claude Code ; sur abonnement, ce sont tes limites d'usage qui sont consommees)"${chatCostLabel(o.messages) ? '' : ' hidden'}>${esc(chatCostLabel(o.messages))}</span>${c.branch_open
-            ? `<span class="chip" title="Branche de travail du projet, ouverte par l'IA">${I.branch}${esc(c.branch)}</span>`
-            : '<span class="chip accent" title="Dossier libre de ce chat : l\'IA y discute et y imagine des interfaces. Aucune branche, rien n\'est pousse sur GitHub tant que le projet n\'est pas modifie.">Atelier</span>'}${c.three_d ? `<span class="chip accent" title="Modifications 3D : quand l'IA libere sa place de test, l'etat de la place est sauvegarde dans Template.rbxl sur sa branche (sa prochaine place repartira de cet etat au lieu de DEVELOP).">Modifications 3D</span>` : ''}${o.lease ? `<a class="chip${o.lease.state === 'testing' ? ' accent' : ''}" href="/projects/${p.id}" title="${o.lease.state === 'testing' ? "Place de test a tester : l'IA a fini ses modifications (place " + o.lease.placeId + ')' : "Place de test sur laquelle l'IA travaille (place " + o.lease.placeId + ')'}">${o.lease.state === 'testing' ? 'A tester' : 'Place'} : ${esc(o.lease.label)}</a>` : ''}${c.worker_name ? `<span class="chip" title="Worker qui detient ce chat">${I.worker}${esc(c.worker_name)}</span>` : ''}</div>
+          <div class="meta">${chatMetaHtml({ project: p, chat: c, messages: o.messages, lease: o.lease })}</div>
         </div>
         ${switchBar}
         <div class="tools">
           <button class="ghost toggle-list" type="button" data-toggle-list>Chats</button>
+          ${o.hasProjectRepo ? `<button class="ghost merge-btn" type="button" data-merge title="Fusionner la branche de ce chat dans la branche principale (apercu avant validation)"${c.branch_open ? '' : ' hidden'}>${I.branch}Merger dans main</button>` : ''}
           <details class="pane-menu"><summary aria-label="Options du chat">⋯</summary>
             <div class="menu">
               <form method="post" action="${base}/rename" data-act="rename">${csrfField(o.csrf)}
@@ -284,7 +331,7 @@ export function chatPaneHtml(o: ChatPageData & { csrf: string }) {
           <div class="pane-ctl">${paneControls}</div>
         </div>
       </header>
-      <div class="messages">${threadHtml({ files: o.files, chatUrl: base, messages: o.messages, events: o.events, previews: o.previews, models: o.models, generated: o.generated, noWorker: o.noWorker, workerName: c.worker_name })}</div>
+      <div class="messages">${threadHtml({ files: o.files, chatUrl: base, messages: o.messages, events: o.events, previews: o.previews, models: o.models, generated: o.generated, placeTests: o.placeTests, patches: o.patches, csrf: o.csrf, noWorker: o.noWorker, workerName: c.worker_name })}</div>
       <div class="composer-wrap">
         <div class="composer-error">${alert(o.error)}</div>
         <form class="composer" method="post" action="${base}/messages" autocomplete="off" data-attach="${base}/attachments" data-csrf="${esc(o.csrf)}">
@@ -295,6 +342,7 @@ export function chatPaneHtml(o: ChatPageData & { csrf: string }) {
           <div class="composer-bar">
             <input type="file" class="file-input" multiple hidden>
             <button class="attach ghost" type="button" aria-label="Joindre des fichiers" title="Joindre des fichiers (ou glisser-deposer, ou coller une image)">${I.clip}</button>
+            <button class="libpick ghost" type="button" data-picker="${base}/library-picker" aria-label="Joindre depuis la bibliotheque" title="Joindre une image ou un modele 3D de ta bibliotheque">${I.library}</button>
             ${select('model', 'Modele', MODELS, c.model)}
             ${select('effort', 'Effort de reflexion', EFFORTS, c.effort)}
             <span class="spacer"></span>

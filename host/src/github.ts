@@ -22,8 +22,26 @@ export interface GithubClient {
   createFromTemplate(o: CreateFromTemplateOptions): Promise<CreatedRepo>
   /** Cherche pourquoi une creation depuis un template renvoie 404 (template invisible ? pas marque template ? droit de creation ?). */
   diagnoseTemplate(template: string, owner?: string): Promise<string | null>
+  /** Ce que `head` apporte par rapport a `base` (commits et fichiers), et son retard. */
+  compare(fullName: string, base: string, head: string): Promise<Comparison>
+  /** Pull request ouverte de `head` vers `base`, ou une nouvelle. */
+  ensurePullRequest(fullName: string, o: { head: string; base: string; title: string; body: string }): Promise<PullRequest & { created: boolean }>
+  /** Fusionne la PR, seulement si sa tete est toujours `sha` (GitHub repond 409 sinon) ; 405 : non fusionnable (protection, conflit, methode refusee). */
+  mergePullRequest(fullName: string, n: number, o: { method: MergeMethod; sha: string; title?: string; message?: string }): Promise<{ sha: string }>
 }
 export type GithubFactory = (token: string) => GithubClient
+
+export interface Comparison {
+  /** Commits de `head` absents de `base`, et l'inverse. */
+  aheadBy: number
+  behindBy: number
+  /** Dernier commit de `head` (null si la branche n'a rien de plus que `base`). */
+  headSha: string | null
+  commits: { sha: string; message: string }[]
+  files: { name: string; status: string; additions: number; deletions: number }[]
+}
+export interface PullRequest { number: number; url: string }
+export type MergeMethod = 'squash' | 'merge'
 
 export class GithubError extends Error {
   status: number
@@ -103,6 +121,44 @@ export function createGithubClient(token: string, fetchImpl: Fetch = fetch, slee
 
     listBranches,
     getDefaultBranch,
+
+    async compare(fullName, base, head) {
+      checkRepo(fullName)
+      if (!BRANCH.test(base) || !BRANCH.test(head)) throw new GithubError('Nom de branche invalide.', 400)
+      const r = await json<{
+        ahead_by: number; behind_by: number
+        commits: { sha: string; commit: { message: string } }[]
+        files?: { filename: string; status: string; additions: number; deletions: number }[]
+      }>(await call(`/repos/${fullName}/compare/${enc(base)}...${enc(head)}?per_page=100`))
+      return {
+        aheadBy: r.ahead_by, behindBy: r.behind_by,
+        headSha: r.commits.length ? r.commits[r.commits.length - 1].sha : null,
+        commits: r.commits.map((c) => ({ sha: c.sha, message: c.commit.message })),
+        files: (r.files ?? []).map((f) => ({ name: f.filename, status: f.status, additions: f.additions, deletions: f.deletions })),
+      }
+    },
+
+    async ensurePullRequest(fullName, { head, base, title, body }) {
+      checkRepo(fullName)
+      if (!BRANCH.test(base) || !BRANCH.test(head)) throw new GithubError('Nom de branche invalide.', 400)
+      const owner = fullName.split('/')[0]
+      const q = new URLSearchParams({ state: 'open', head: `${owner}:${head}`, base })
+      const open = await json<{ number: number; html_url: string }[]>(await call(`/repos/${fullName}/pulls?${q}`))
+      if (open.length) return { number: open[0].number, url: open[0].html_url, created: false }
+      const pr = await json<{ number: number; html_url: string }>(await call(`/repos/${fullName}/pulls`, { method: 'POST', body: JSON.stringify({ title, head, base, body }) }))
+      return { number: pr.number, url: pr.html_url, created: true }
+    },
+
+    async mergePullRequest(fullName, n, { method, sha, title, message }) {
+      checkRepo(fullName)
+      if (!Number.isInteger(n) || n < 1) throw new GithubError('Pull request invalide.', 400)
+      if (!/^[0-9a-f]{40}$/.test(sha)) throw new GithubError('Commit invalide.', 400)
+      const r = await json<{ sha: string }>(await call(`/repos/${fullName}/pulls/${n}/merge`, {
+        method: 'PUT',
+        body: JSON.stringify({ merge_method: method, sha, ...(title ? { commit_title: title } : {}), ...(message !== undefined ? { commit_message: message } : {}) }),
+      }))
+      return { sha: r.sha }
+    },
 
     // Explique un « 404 Not Found » : GitHub repond pareil quand le template est invisible pour le jeton, quand il n'est pas marque
     // « template », ou quand le jeton n'a pas le droit de creer un depot chez ce proprietaire.

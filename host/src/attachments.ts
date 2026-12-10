@@ -15,6 +15,8 @@ export type AttachmentKind = 'image' | 'pdf' | 'text' | 'other'
 export interface Attachment {
   id: string; user_id: number; chat_id: number; message_id: number | null
   name: string; kind: AttachmentKind; mime: string; size: number; sha256: string; created_at: number
+  /** Copie d'un element de la bibliotheque : une image (library) ou un modele 3D (model), et son identifiant. */
+  ref_kind: 'library' | 'model' | null; ref_id: string | null
 }
 
 export const STAGED_TTL_MS = 24 * 3600_000
@@ -80,27 +82,29 @@ export class AttachmentError extends Error {
 const used = (db: Db, userId: number) => (db.prepare('SELECT COALESCE(SUM(size), 0) AS b FROM chat_attachments WHERE user_id = ?').get(userId) as { b: number }).b
 
 /** Enregistre un fichier « en attente » dans un chat. Toutes les limites sont verifiees ici. */
-export function saveStaged(db: Db, userId: number, chatId: number, rawName: unknown, data: Buffer): Attachment {
+export function saveStaged(db: Db, userId: number, chatId: number, rawName: unknown, data: Buffer, ref: { kind: 'library' | 'model'; id: string } | null = null): Attachment {
   const a = config.attach
   purgeStaged(db)
-  if (data.length > a.maxFile) throw new AttachmentError(`Fichier trop gros (${Math.round(a.maxFile / 1048576)} Mo maximum).`, 413)
+  // un modele de la bibliotheque peut depasser la limite d'un fichier joint : il a deja passe celle des modeles
+  const maxFile = ref?.kind === 'model' ? Math.max(a.maxFile, config.models.maxFile) : a.maxFile
+  if (data.length > maxFile) throw new AttachmentError(`Fichier trop gros (${Math.round(maxFile / 1048576)} Mo maximum).`, 413)
   const name = cleanName(rawName)
   const s = sniff(data, name)
   if (!s.ok) throw new AttachmentError(s.error)
   const staged = db.prepare('SELECT COUNT(*) AS n, COALESCE(SUM(size), 0) AS b FROM chat_attachments WHERE chat_id = ? AND message_id IS NULL').get(chatId) as { n: number; b: number }
   if (staged.n >= a.maxPerMessage) throw new AttachmentError(`Trop de fichiers pour un message (${a.maxPerMessage} maximum).`, 409)
-  if (staged.b + data.length > a.maxMessage) throw new AttachmentError(`Les fichiers d'un message ne peuvent pas depasser ${Math.round(a.maxMessage / 1048576)} Mo.`, 413)
+  if (staged.b + data.length > Math.max(a.maxMessage, maxFile)) throw new AttachmentError(`Les fichiers d'un message ne peuvent pas depasser ${Math.round(a.maxMessage / 1048576)} Mo.`, 413)
   if (used(db, userId) + data.length > a.userQuota) throw new AttachmentError("Espace de fichiers joints plein : supprime d'anciens chats.", 413)
   const id = randomBytes(16).toString('hex')
   mkdirSync(dir(), { recursive: true })
   writeFileSync(fileOf(id), data)
-  const row: Attachment = { id, user_id: userId, chat_id: chatId, message_id: null, name, kind: s.kind, mime: s.mime, size: data.length, sha256: createHash('sha256').update(data).digest('hex'), created_at: Date.now() }
-  db.prepare('INSERT INTO chat_attachments (id, user_id, chat_id, message_id, name, kind, mime, size, sha256, created_at) VALUES (?, ?, ?, NULL, ?, ?, ?, ?, ?, ?)')
-    .run(id, userId, chatId, name, row.kind, row.mime, row.size, row.sha256, row.created_at)
+  const row: Attachment = { id, user_id: userId, chat_id: chatId, message_id: null, name, kind: s.kind, mime: s.mime, size: data.length, sha256: createHash('sha256').update(data).digest('hex'), created_at: Date.now(), ref_kind: ref?.kind ?? null, ref_id: ref?.id ?? null }
+  db.prepare('INSERT INTO chat_attachments (id, user_id, chat_id, message_id, name, kind, mime, size, sha256, created_at, ref_kind, ref_id) VALUES (?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?)')
+    .run(id, userId, chatId, name, row.kind, row.mime, row.size, row.sha256, row.created_at, row.ref_kind, row.ref_id)
   return row
 }
 
-const COLS = 'id, user_id, chat_id, message_id, name, kind, mime, size, sha256, created_at'
+const COLS = 'id, user_id, chat_id, message_id, name, kind, mime, size, sha256, created_at, ref_kind, ref_id'
 const inList = (n: number) => Array(n).fill('?').join(',')
 
 export const listStaged = (db: Db, chatId: number) =>

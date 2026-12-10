@@ -1,3 +1,8 @@
 worker/start.command text eol=lf
 worker/*.cmd text eol=crlf
 worker/*.vbs text eol=crlf
+# Scripts bash : fins de ligne Unix, sinon bash les refuse apres un clone sous Windows
+*.sh text eol=lf
+# Plugins et places Roblox : binaires
+*.rbxm binary
+*.rbxl binary

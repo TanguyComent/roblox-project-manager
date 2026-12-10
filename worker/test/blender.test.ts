@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import { baseColorImage } from '../src/glb-texture.ts'
 import { existsSync, mkdtempSync, readFileSync, statSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -254,4 +255,97 @@ test('squelette : rig() sans animation (modele pret a animer) ; sans rig ni anim
   assert.deepEqual(plain.animations, [])
   assert.ok(asciiOf(join(plain.dir, plain.files.fbx)).startsWith('Kaydara FBX Binary'))
   assert.equal(plain.stats!.objects, 2, 'sans squelette, les objets restent separes')
+})
+
+// --- maillage de depart (Meshy), squelette cree par le script, retouche de texture -------------------------------------------------------------
+
+/** Un GLB de depart fabrique par Blender : un cylindre subdivise (une seule piece, comme un modele Meshy) avec une texture rouge empaquetee. */
+const BASE_SCRIPT = `
+import bpy, numpy as np
+bpy.ops.mesh.primitive_cylinder_add(vertices=12, radius=0.3, depth=2, location=(0, 0, 1))
+o = bpy.context.active_object
+bpy.ops.object.mode_set(mode='EDIT'); bpy.ops.mesh.subdivide(number_cuts=6); bpy.ops.uv.smart_project(); bpy.ops.object.mode_set(mode='OBJECT')
+img = bpy.data.images.new('peau', 32, 32)
+px = np.zeros((32, 32, 4), np.float32); px[..., 0] = 0.8; px[..., 3] = 1
+img.pixels.foreach_set(px.ravel())
+m = bpy.data.materials.new('m'); m.use_nodes = True
+t = m.node_tree.nodes.new('ShaderNodeTexImage'); t.image = img
+m.node_tree.links.new(t.outputs[0], m.node_tree.nodes['Principled BSDF'].inputs['Base Color'])
+o.data.materials.append(m)
+`
+const pixelsOfGlb = (file: string) => {
+  const raw = readFileSync(file)
+  const n = raw.readUInt32LE(12)
+  const gj = JSON.parse(raw.subarray(20, 20 + n).toString('utf8')) as { images?: { bufferView: number }[]; bufferViews: { byteOffset?: number; byteLength: number }[] }
+  const bin = raw.subarray(20 + n + 8)
+  const v = gj.bufferViews[gj.images![0].bufferView]
+  return bin.subarray(v.byteOffset ?? 0, (v.byteOffset ?? 0) + v.byteLength)
+}
+
+test('maillage de depart : importe avant le script, armature du script gardee (poids automatiques), cles par nom d os, texture retouchee exportee', { skip, timeout: 300_000 }, async () => {
+  const src = await build(BASE_SCRIPT)
+  assert.equal(src.ok, true, String(src.error))
+  const base = join(src.dir, src.files.glb)
+  const before = pixelsOfGlb(base)
+  const script = `
+import numpy as np
+m = base_mesh
+arm = bpy.data.objects.new('Rig', bpy.data.armatures.new('Rig'))
+bpy.context.scene.collection.objects.link(arm)
+bpy.context.view_layer.objects.active = arm
+bpy.ops.object.mode_set(mode='EDIT')
+a = arm.data.edit_bones.new('Bas'); a.head = (0, 0, 0); a.tail = (0, 0, 1)
+b = arm.data.edit_bones.new('Haut'); b.head = (0, 0, 1); b.tail = (0, 0, 2); b.parent = a
+bpy.ops.object.mode_set(mode='OBJECT')
+bpy.ops.object.select_all(action='DESELECT')
+m.select_set(True); arm.select_set(True); bpy.context.view_layer.objects.active = arm
+bpy.ops.object.parent_set(type='ARMATURE_AUTO')
+plie = animation('Plie')
+plie.key('Haut', 1, rotation=(0, 0, 0)); plie.key('Haut', 12, rotation=(60, 0, 0)); plie.key('Haut', 24, rotation=(0, 0, 0))
+for im in bpy.data.images:
+    if im.size[0]:
+        p = np.empty(im.size[0] * im.size[1] * 4, np.float32); im.pixels.foreach_get(p); p = p.reshape(-1, 4); p[:, [0, 2]] = p[:, [2, 0]]; im.pixels.foreach_set(p.ravel())
+`
+  const r = await buildModel({ blender: blender!, script, dir: tmp(), signal: new AbortController().signal, name: 'tube', base })
+  assert.equal(r.ok, true, String(r.error))
+  assert.deepEqual(r.rig!.bones, [{ name: 'Bas', parent: null }, { name: 'Haut', parent: 'Bas' }])
+  assert.equal(r.rig!.armature, 'Rig')
+  assert.equal(r.warnings, undefined, 'tous les sommets ont des poids')
+  assert.ok((r.motion?.Plie ?? 0) > 0.01, 'le haut du tube se plie')
+  assert.ok(asciiOf(join(r.dir, r.animations![0].fbx!)).includes('AnimationStack'))
+  assert.ok(!pixelsOfGlb(join(r.dir, r.files.glb)).equals(before), 'la texture modifiee est dans le GLB')
+  const variant = baseColorImage(readFileSync(join(r.dir, r.files.glb)))
+  assert.equal(variant.count, 1, 'une seule texture : model_texture peut en faire une variante')
+  assert.ok(variant.image && !variant.image.data.equals(before))
+  // sans script : simple reimport (modele Meshy tel quel)
+  const plain = await buildModel({ blender: blender!, script: '', dir: tmp(), signal: new AbortController().signal, name: 'tube', base })
+  assert.equal(plain.ok, true, String(plain.error))
+  assert.equal(plain.rig, null)
+})
+
+test('squelette du script : erreurs claires (os inconnu, cle par nom sans armature) ; numpy sans acces aux fichiers', { skip, timeout: 240_000 }, async () => {
+  const noArm = await build(`${EPEE}\na = animation('X')\na.key('Lame', 1, rotation=(0, 0, 0))\n`)
+  assert.equal(noArm.ok, false)
+  assert.match(String(noArm.error), /n'a pas cree d'armature/)
+  const unknown = await build(`
+import bpy
+bpy.ops.mesh.primitive_cube_add()
+m = bpy.context.active_object
+arm = bpy.data.objects.new('Rig', bpy.data.armatures.new('Rig'))
+bpy.context.scene.collection.objects.link(arm)
+bpy.context.view_layer.objects.active = arm
+bpy.ops.object.mode_set(mode='EDIT')
+b = arm.data.edit_bones.new('Os'); b.head = (0, 0, 0); b.tail = (0, 0, 1)
+bpy.ops.object.mode_set(mode='OBJECT')
+m.select_set(True); arm.select_set(True)
+bpy.ops.object.parent_set(type='ARMATURE_AUTO')
+a = animation('X'); a.key('Fantome', 1, rotation=(10, 0, 0))
+`)
+  assert.equal(unknown.ok, false)
+  assert.match(String(unknown.error), /os inconnu « Fantome »/)
+  for (const bad of ['import numpy as np\nnp.fromfile("x")', 'import numpy as np\nnp.save("x", [1])', 'import numpy\nnumpy.ctypeslib']) {
+    const r = await build(bad)
+    assert.equal(r.ok, false)
+    assert.match(String(r.error), /Script refuse/, bad)
+  }
 })

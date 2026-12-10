@@ -10,6 +10,7 @@
 import { execFile } from 'node:child_process'
 import { existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { join, sep } from 'node:path'
+import { npmScript, runNpm } from './scripts.ts'
 import { JobCancelled, type JobContext, type JobHandler } from './jobs.ts'
 
 export interface GitOptions {
@@ -40,6 +41,8 @@ export interface Git {
   projectPaths(project: string, branch: string): { repo: string; worktree: string }
   /** Copie en lecture seule du projet (branche principale a jour, remise a zero a chaque appel). */
   reference(project: string, url: string, ctx: RunCtxLike, token?: string | null): Promise<{ path: string; defaultBranch: string; cloned: boolean }>
+  /** Fin de tour : termine (commit) une fusion de la branche principale dont les conflits sont resolus, sinon l'annule. Jamais de marqueur commite. */
+  finishMerge(project: string, branch: string, ctx: RunCtxLike): Promise<{ state: 'none' | 'committed' | 'aborted'; files: string[] }>
   /** Remet la copie de reference a zero ; renvoie le nombre de fichiers qui avaient ete touches. */
   cleanReference(project: string, ctx: RunCtxLike): Promise<number>
   atelierPath(chatId: number): string
@@ -200,6 +203,34 @@ export function createGit(o: GitOptions): Git {
     head: (await run(['rev-parse', '--short', 'HEAD'], { cwd, ctx }).catch(() => '')).trim() || null,
   })
 
+  // Fusion en cours dans un dossier de travail : null si aucune, sinon les fichiers encore marques « en conflit » par git (vide : tous resolus et
+  // indexes, il ne manque que le commit).
+  async function mergeConflicts(cwd: string, ctx: RunCtx): Promise<string[] | null> {
+    if (!(await run(['rev-parse', '-q', '--verify', 'MERGE_HEAD'], { cwd, ctx, quiet: true }).then(() => true, () => false))) return null
+    return (await run(['diff', '--name-only', '--diff-filter=U'], { cwd, ctx, quiet: true })).split('\n').map((x) => x.trim()).filter(Boolean)
+  }
+  const CONFLICT_MARKER = /^(<{7}|>{7}) /m
+  // Fin de tour : une fusion laissee en cours est terminee si plus aucun fichier ne contient de marqueur de conflit (commit de fusion), sinon annulee :
+  // un conflit non resolu n'est JAMAIS commite.
+  async function finishMerge(project: string, branch: string, ctx: RunCtx): Promise<{ state: 'none' | 'committed' | 'aborted'; files: string[] }> {
+    const ws = workspaceOf()
+    const cwd = worktree(ws, project, branch)
+    const conflicts = await mergeConflicts(cwd, ctx)
+    if (!conflicts) return { state: 'none', files: [] }
+    const unresolved = conflicts.filter((f) => {
+      const p = join(cwd, f)
+      try { return !existsSync(p) ? false : CONFLICT_MARKER.test(readFileSync(p, 'utf8')) } catch { return true }
+    })
+    if (unresolved.length) {
+      await run(['merge', '--abort'], { cwd, ctx })
+      return { state: 'aborted', files: unresolved }
+    }
+    const identity = (await run(['config', 'user.email'], { cwd, ctx }).catch(() => '')).trim() ? [] : ['-c', 'user.name=RPM Worker', '-c', 'user.email=worker@rpm.local']
+    await run(['add', '-A'], { cwd, ctx })
+    await run([...identity, 'commit', '-q', '--no-edit'], { cwd, ctx })
+    return { state: 'committed', files: conflicts }
+  }
+
   // Clone principal d'un projet (cree a la demande, mis a jour sinon) : un seul par projet, en HEAD detache. Sert de base aux dossiers de travail
   // des branches ET de copie en lecture seule du projet (reference).
   async function ensureRepo(project: string, url: string, ctx: RunCtx, token: string | null) {
@@ -323,6 +354,37 @@ export function createGit(o: GitOptions): Git {
       }))
     },
 
+    // Fusionne la branche principale (a jour) dans la branche de travail, pour resoudre les conflits AVANT que l'utilisateur ne la fusionne dans main.
+    // Jamais l'inverse : la branche principale n'est jamais modifiee ici. En cas de conflits, la fusion reste en cours dans le dossier de la branche
+    // (l'IA les resout puis commite) ; `finishTurn` l'annule si elle est laissee en plan.
+    async 'git.syncMain'(ctx) {
+      const project = projectName(ctx.payload)
+      const branch = branchName(ctx.payload, 'branch')!
+      const token = optToken(ctx.payload)
+      return withProject(project, () => exclusive(project, async () => {
+        const ws = workspaceOf()
+        const repo = join(ws, project, 'repo')
+        const cwd = worktree(ws, project, branch)
+        const pending = await mergeConflicts(cwd, ctx)
+        if (pending) return { project, base: null, upToDate: false, merged: false, conflicts: pending, inProgress: true, ...(await summary(cwd, ctx)) }
+        if ((await run(['status', '--porcelain'], { cwd, ctx })).trim()) fail('Des modifications ne sont pas commitees : commite-les avant de synchroniser avec la branche principale.')
+        await run(['fetch', '--prune', 'origin'], { cwd: repo, ctx, token, timeoutMs: 600_000 })
+        const def = await defaultBranch(repo, ctx)
+        const behind = Number((await run(['rev-list', '--count', `HEAD..origin/${def}`], { cwd, ctx })).trim()) || 0
+        touch(ws, project, branch)
+        if (!behind) return { project, base: def, upToDate: true, merged: false, conflicts: [], inProgress: false, ...(await summary(cwd, ctx)) }
+        const identity = (await run(['config', 'user.email'], { cwd, ctx }).catch(() => '')).trim() ? [] : ['-c', 'user.name=RPM Worker', '-c', 'user.email=worker@rpm.local']
+        try {
+          await run([...identity, 'merge', '--no-ff', '--no-edit', '-m', `Merge ${def} into ${branch}`, `origin/${def}`], { cwd, ctx })
+        } catch (e) {
+          const conflicts = await mergeConflicts(cwd, ctx)
+          if (!conflicts) throw e
+          return { project, base: def, upToDate: false, merged: false, conflicts, inProgress: true, behind, ...(await summary(cwd, ctx)) }
+        }
+        return { project, base: def, upToDate: false, merged: true, conflicts: [], inProgress: false, behind, ...(await summary(cwd, ctx)) }
+      }))
+    },
+
     async 'git.status'(ctx) {
       const project = projectName(ctx.payload)
       const branch = branchName(ctx.payload, 'branch')!
@@ -339,6 +401,53 @@ export function createGit(o: GitOptions): Git {
         touch(ws, project, branch)
         return { project, ...(await summary(cwd, ctx)), dirtyFiles: dirty, ahead, behind }
       })
+    },
+
+    // Emplacement du jeu (template multi-places) : cree places/<nom> avec le script du template (« npm run createPlace -- <nom> <port> ») ou le supprime,
+    // puis commite et pousse sur la BRANCHE PRINCIPALE (demande explicite de l'utilisateur, depuis la page du projet). Travaille dans le clone principal,
+    // remis a l'etat de origin/<principale> avant ; jamais de push force : si la branche a bouge entre-temps, le push echoue et rien n'est perdu.
+    async 'git.slot'(ctx) {
+      const project = projectName(ctx.payload)
+      const url = str(ctx.payload, 'url')!
+      if (url.startsWith('-') || !allow(url)) fail("Adresse de depot refusee (https ou ssh uniquement, sans identifiants dans l'URL).")
+      const action = str(ctx.payload, 'action')
+      if (action !== 'add' && action !== 'remove') fail('Action inconnue (add ou remove).')
+      const name = str(ctx.payload, 'name')!
+      if (!/^[A-Za-z][A-Za-z0-9_-]{0,31}$/.test(name) || /^(common|place_name)$/i.test(name)) fail("Nom d'emplacement invalide.")
+      const port = field(ctx.payload, 'port')
+      if (typeof port !== 'number' || !Number.isInteger(port) || port < 1 || port > 65535) fail('Port Rojo invalide.')
+      const token = optToken(ctx.payload)
+      return withProject(project, () => exclusive(project, async () => {
+        const { ws, repo } = await ensureRepo(project, url, ctx, token)
+        const def = await defaultBranch(repo, ctx)
+        await run(['checkout', '-f', '--detach', `origin/${def}`], { cwd: repo, ctx })
+        await run(['clean', '-fdq'], { cwd: repo, ctx })
+        registerProject(ws, project, url)
+        const rel = `places/${name}`
+        const dir = join(repo, 'places', name)
+        let message: string
+        if (action === 'add') {
+          if (existsSync(dir)) fail(`${rel} existe deja dans le depot.`)
+          if (!npmScript(repo, 'createPlace')) fail("Le depot n'a pas de script npm « createPlace » (template multi-places).")
+          ctx.event('info', `Creation de ${rel} (npm run createPlace -- ${name} ${port})…`)
+          await runNpm(repo, ['run', 'createPlace', '--', name, String(port)], ctx, 300_000)
+          if (!existsSync(dir)) fail(`Le script createPlace n'a pas cree ${rel}.`)
+          await run(['add', '-A', '--', rel], { cwd: repo, ctx })
+          message = `feat(${name}): Added place ${name} to the project`
+        } else {
+          if (!existsSync(dir)) return { branch: def, commit: null, note: `${rel} n'existe deja plus dans le depot.` }
+          await run(['rm', '-r', '-q', '--', rel], { cwd: repo, ctx })
+          if (existsSync(dir)) rmSync(dir, { recursive: true, force: true }) // fichiers ignores par git restes dans le dossier
+          message = `feat(${name}): Removed place ${name} from the project`
+        }
+        // identite de commit : celle de la machine si elle est configuree, sinon celle du Worker
+        const identity = (await run(['config', 'user.email'], { cwd: repo, ctx }).catch(() => '')).trim() ? [] : ['-c', 'user.name=RPM Worker', '-c', 'user.email=worker@rpm.local']
+        await run([...identity, 'commit', '-q', '-m', message], { cwd: repo, ctx })
+        ctx.event('info', `Push de « ${message} » sur ${def}…`)
+        await run(['push', 'origin', `HEAD:refs/heads/${def}`], { cwd: repo, ctx, token, timeoutMs: 600_000 })
+        await run(['fetch', 'origin'], { cwd: repo, ctx, token, timeoutMs: 600_000 }).catch(() => '')
+        return { branch: def, commit: (await run(['rev-parse', '--short', 'HEAD'], { cwd: repo, ctx })).trim(), message }
+      }))
     },
 
     async 'git.cleanup'(ctx) {
@@ -403,6 +512,7 @@ export function createGit(o: GitOptions): Git {
   }
 
   return {
+    finishMerge,
     /** Dossiers d'un projet (sans les creer) : clone principal et dossier de travail de la branche. */
     projectPaths(project: string, branch: string) {
       projectName({ project }) // valides AVANT de construire un chemin : un nom comme « ../x » ne doit jamais atteindre le disque

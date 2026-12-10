@@ -11,18 +11,29 @@ import type { ModelStats, RigInfo } from './blender.ts'
 
 export const MODELS_DIR = '_models'
 export const MAX_MODEL_BLOCKS = 6
-export const MAX_GLB_BYTES = 40 * 1024 * 1024
+export const MAX_GLB_BYTES = 150 * 1024 * 1024 // un maillage Meshy non reduit peut peser des dizaines de Mo
 /** Roblox refuse un fichier de plus de 20 Mo. */
 export const MAX_FBX_BYTES = 20 * 1024 * 1024
 const SLUG = /^[a-z0-9][a-z0-9-]{0,39}$/
 
 export interface AnimationMeta { name: string; duration: number; fps: number }
-export interface ModelMeta { slug: string; title: string; description: string; tags: string[]; stats: ModelStats; blender: string | null; animations?: AnimationMeta[]; rig?: RigInfo | null }
+/** Modele issu de Meshy : la tache (identifiant du Host) et l'etape (maillage seul, ou texture appliquee). */
+/** Etapes Meshy : maillage brut (non reduit), puis texture (non reduit), puis reduction (« remesh » : modele final, pour Roblox). */
+export interface MeshyOrigin { task: string; stage: 'mesh' | 'texture' | 'remesh' }
+/** Etape intermediaire de Meshy (maillage non reduit) : pas de FBX, pas d'import sur Roblox. */
+export const isMeshyDraft = (m: MeshyOrigin | null | undefined) => !!m && m.stage !== 'remesh'
+export interface ModelMeta { slug: string; title: string; description: string; tags: string[]; stats: ModelStats; blender: string | null; animations?: AnimationMeta[]; rig?: RigInfo | null; meshy?: MeshyOrigin | null }
 export const isSlug = (s: unknown): s is string => typeof s === 'string' && SLUG.test(s)
 export const modelPaths = (atelier: string, slug: string) => {
   const dir = join(atelier, MODELS_DIR)
   return { dir, glb: join(dir, `${slug}.glb`), png: join(dir, `${slug}.png`), json: join(dir, `${slug}.json`), fbx: join(dir, `${slug}.fbx`), py: join(dir, `${slug}.py`), anim: (i: number) => join(dir, `${slug}.anim${i}.fbx`) }
 }
+/** Identifiant (sur le Host) du dernier envoi de ce modele, garde d'un tour a l'autre : meshy_texture vise le modele que l'utilisateur a valide. */
+const hostIdFile = (atelier: string, slug: string) => join(atelier, MODELS_DIR, `${slug}.host`)
+export function persistedModelId(atelier: string, slug: string): string | null {
+  try { const id = readFileSync(hostIdFile(atelier, slug), 'utf8').trim(); return /^[0-9a-f]{32}$/.test(id) ? id : null } catch { return null }
+}
+
 /** Nom d'atelier d'un modele de la bibliotheque : stable, pour qu'une nouvelle construction du meme nom le mette a jour. */
 export const slugOfModel = (id: string) => `m-${id.slice(0, 8)}`
 
@@ -78,6 +89,8 @@ export interface ModelUpload {
   script: string
   /** Modele deja connu du Host : il est MIS A JOUR (meme squelette exige) au lieu d'etre cree. */
   modelId: string | null
+  /** Tache Meshy dont vient le modele (le Host le relie a la tache : validation du maillage, puis texture). */
+  meshyTask?: string | null
 }
 export interface AnimationUpload { name: string; duration: number; fps: number; fbx: string }
 
@@ -125,13 +138,14 @@ export class ModelSync {
     if (statSync(p.glb).size > MAX_GLB_BYTES) throw new Error('modele trop gros')
     const meta = JSON.parse(readFileSync(p.json, 'utf8')) as ModelMeta
     const fbx = existsSync(p.fbx) ? readFileSync(p.fbx) : null
-    if (fbx && fbx.length > MAX_FBX_BYTES) throw new Error(`maillage trop gros pour Roblox (${Math.round(fbx.length / 1048576)} Mo, ${MAX_FBX_BYTES / 1048576} Mo au plus) : simplifie la geometrie`)
+    if (fbx && fbx.length > MAX_FBX_BYTES && !isMeshyDraft(meta.meshy)) throw new Error(`maillage trop gros pour Roblox (${Math.round(fbx.length / 1048576)} Mo, ${MAX_FBX_BYTES / 1048576} Mo au plus) : simplifie la geometrie`)
     const id = await this.sink.upload({
       n, title: title || meta.title, description: meta.description, tags: meta.tags, stats: meta.stats, blender: meta.blender,
       glb: readFileSync(p.glb).toString('base64'), thumb: existsSync(p.png) ? readFileSync(p.png).toString('base64') : null,
-      fbx: fbx ? fbx.toString('base64') : null, rig: meta.rig ?? null, script: existsSync(p.py) ? readFileSync(p.py, 'utf8') : '', modelId: this.idOf(slug),
+      fbx: fbx && !isMeshyDraft(meta.meshy) ? fbx.toString('base64') : null, rig: meta.rig ?? null, script: existsSync(p.py) ? readFileSync(p.py, 'utf8') : '', modelId: this.idOf(slug), meshyTask: meta.meshy?.task ?? null,
     })
     this.done.set(slug, { id, stamp })
+    try { writeFileSync(hostIdFile(this.atelier, slug), id) } catch { /* sans consequence : seul meshy_texture s'en sert */ }
     const animations: SyncResult['animations'] = []
     for (const [i, a] of (meta.animations ?? []).entries()) {
       const f = p.anim(i)

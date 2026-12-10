@@ -1,6 +1,6 @@
 // Les outils donnes a l'IA d'un chat (voir tools.ts) :
 //   ui_preview  prendre une « photo » du rendu d'une story (l'IA VOIT l'image, les erreurs et les modules remplaces) ;
-//   project     lire le projet (copie en lecture seule) ou ouvrir la branche de travail pour le modifier.
+//   project     lire le projet (copie en lecture seule), ouvrir la branche de travail pour le modifier, y fusionner la branche principale.
 // Rien de tout cela n'existe au debut d'un chat : l'atelier (dossier libre) suffit pour discuter ou imaginer une interface ; le projet n'est clone que
 // si l'IA en a besoin, et la branche n'est creee que quand elle doit vraiment modifier le projet.
 import { join } from 'node:path'
@@ -79,8 +79,9 @@ export function chatTools(s: ChatToolsState): ToolDef[] {
   const project: ToolDef = {
     name: 'project',
     description: "Acces au projet (depot GitHub) de ce chat. action « read » : prepare une copie en LECTURE SEULE de la branche principale (tu y lis le code et l'UI existants ; ne la modifie jamais, elle est restauree apres ton tour). "
-      + "action « open_branch » : cree la branche de travail de ce chat et son dossier, ou ouvre celle qui existe deja ; c'est la qu'on modifie le vrai projet (commit et push automatiques). A appeler SANS demander la permission des que l'utilisateur te demande de coder ou de modifier quelque chose dans le projet.",
-    inputSchema: { type: 'object', properties: { action: { type: 'string', enum: ['read', 'open_branch'] } }, required: ['action'] },
+      + "action « open_branch » : cree la branche de travail de ce chat et son dossier, ou ouvre celle qui existe deja ; c'est la qu'on modifie le vrai projet (commit et push automatiques). A appeler SANS demander la permission des que l'utilisateur te demande de coder ou de modifier quelque chose dans le projet. "
+      + "action « sync_main » : fusionne la branche principale a jour DANS ta branche (jamais l'inverse). En cas de conflits, la fusion reste en cours : corrige chaque fichier liste (retire les marqueurs <<<<<<< ======= >>>>>>>), puis git -C \"<dossier>\" add -A et git -C \"<dossier>\" commit --no-edit. Une fusion laissee avec des conflits est annulee a la fin du tour.",
+    inputSchema: { type: 'object', properties: { action: { type: 'string', enum: ['read', 'open_branch', 'sync_main'] } }, required: ['action'] },
     async run(args): Promise<ToolResult> {
       if (!s.project) return text("Ce projet n'a pas de depot GitHub : tu ne disposes que de l'atelier.", true)
       const { slug, url, branch, base } = s.project
@@ -98,7 +99,19 @@ export function chatTools(s: ChatToolsState): ToolDef[] {
         const paths = s.git.projectPaths(slug, branch)
         return text(`Branche de travail « ${branch} » ${prep.created ? 'creee' : 'ouverte'} : ${paths.worktree}\nModifie les fichiers du projet DANS ce dossier (chemins absolus). Les commits et le push sont faits automatiquement a la fin ; pour commiter toi-meme : git -C "${paths.worktree}" add -A puis git -C "${paths.worktree}" commit -m "...". Ne fais jamais de git push.`)
       }
-      return text('Action inconnue : « read » ou « open_branch ».', true)
+      if (args.action === 'sync_main') {
+        if (!s.branchOpen) return text("La branche de travail n'est pas ouverte : appelle d'abord project avec l'action « open_branch ».", true)
+        const r = await s.git.handlers['git.syncMain']({ ...s.ctx, jobId: 0, payload: { project: slug, branch, ...(s.token ? { token: s.token } : {}) } }) as
+          { base: string | null; upToDate: boolean; merged: boolean; conflicts: string[]; inProgress: boolean; behind?: number }
+        const dir = s.git.projectPaths(slug, branch).worktree
+        if (r.inProgress) {
+          return text(`Fusion de la branche principale${r.base ? ` « ${r.base} »` : ''} EN COURS dans ${dir}, avec ${r.conflicts.length} fichier(s) en conflit :\n${r.conflicts.map((f) => `- ${f}`).join('\n') || '(aucun : il ne manque que le commit)'}\n`
+            + `Resous chaque conflit (garde le travail des deux cotes quand c'est possible, retire les marqueurs), verifie que le projet compile, puis : git -C "${dir}" add -A et git -C "${dir}" commit --no-edit.`)
+        }
+        if (r.upToDate) return text(`Ta branche contient deja tout le travail de la branche principale « ${r.base} » : rien a fusionner.`)
+        return text(`Branche principale « ${r.base} » fusionnee dans ta branche (${r.behind ?? '?'} commit(s) recupere(s)), sans conflit. Verifie que le projet compile toujours.`)
+      }
+      return text('Action inconnue : « read », « open_branch » ou « sync_main ».', true)
     },
   }
 

@@ -436,6 +436,141 @@ export const MIGRATIONS = [
      updated_at INTEGER NOT NULL
    );
    ALTER TABLE chats ADD COLUMN three_d INTEGER NOT NULL DEFAULT 0;`,
+  // 29 : emplacements du jeu (lobby, game... : un dossier places/<nom> du depot, cree par le script du template) et, pour chaque experience, quelle
+  // place de son univers correspond a quel emplacement. Un bail de place de test porte l'emplacement et la place reellement utilisee.
+  `CREATE TABLE project_slots (
+     id INTEGER PRIMARY KEY,
+     project_id INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+     name TEXT NOT NULL,
+     rojo_port INTEGER NOT NULL,       -- servePort du projet Rojo de l'emplacement (usage a la main ; les agents prennent un port libre)
+     status TEXT NOT NULL CHECK (status IN ('creating', 'ready', 'removing', 'failed')),
+     error TEXT,
+     job_id INTEGER,                   -- tache git (creation / suppression du dossier dans le depot) en cours ou derniere
+     created_at INTEGER NOT NULL,
+     UNIQUE (project_id, name)
+   );
+   CREATE TABLE experience_places (
+     experience_id INTEGER NOT NULL REFERENCES experiences(id) ON DELETE CASCADE,
+     place_id INTEGER NOT NULL,
+     slot_id INTEGER NOT NULL REFERENCES project_slots(id) ON DELETE CASCADE,
+     PRIMARY KEY (experience_id, place_id),
+     UNIQUE (experience_id, slot_id)
+   );
+   ALTER TABLE place_leases ADD COLUMN slot TEXT;
+   ALTER TABLE place_leases ADD COLUMN target_place_id INTEGER;`,
+  // 30 : reponses d'IA qui ont mis une place de test en « testing » : un encadre sous la reponse emmene l'utilisateur sur le jeu.
+  `CREATE TABLE place_tests (
+     job_id INTEGER PRIMARY KEY,
+     chat_id INTEGER NOT NULL REFERENCES chats(id) ON DELETE CASCADE,
+     place_id INTEGER NOT NULL,
+     label TEXT NOT NULL,
+     slot TEXT,
+     published INTEGER NOT NULL,
+     created_at INTEGER NOT NULL
+   );`,
+  // 31 : fusion de la branche d'un chat dans la branche principale (bouton « Merger dans main ») : derniere PR fusionnee et sa methode.
+  `ALTER TABLE chats ADD COLUMN merged_pr INTEGER;
+   ALTER TABLE chats ADD COLUMN merged_url TEXT;
+   ALTER TABLE chats ADD COLUMN merged_method TEXT;
+   ALTER TABLE chats ADD COLUMN merged_at INTEGER;`,
+  // 32 : changements 3D de DEVELOP proposes par un agent (script Luau repete sur sa place de test), valides ou refuses par l'utilisateur, puis
+  // appliques par le Worker sous un verrou court (lock_until : un seul a la fois par projet, perime tout seul). Voir develop-patches.ts.
+  `CREATE TABLE develop_patches (
+     id INTEGER PRIMARY KEY,
+     project_id INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+     chat_id INTEGER NOT NULL REFERENCES chats(id) ON DELETE CASCADE,
+     job_id INTEGER NOT NULL,          -- reponse de l'IA qui l'a propose (l'encadre s'affiche dessous)
+     slot TEXT,
+     title TEXT NOT NULL,
+     script TEXT NOT NULL,
+     rehearsal TEXT NOT NULL DEFAULT '',
+     status TEXT NOT NULL CHECK (status IN ('proposed', 'validated', 'applying', 'applied', 'failed', 'rejected', 'superseded')),
+     error TEXT,
+     lock_until INTEGER,
+     place_id INTEGER,                 -- place DEVELOP modifiee
+     version INTEGER,                  -- version de la place sauvegardee
+     created_at INTEGER NOT NULL,
+     decided_at INTEGER,
+     applied_at INTEGER
+   );
+   CREATE INDEX develop_patches_chat ON develop_patches(chat_id, id);
+   CREATE INDEX develop_patches_job ON develop_patches(job_id);
+   CREATE INDEX develop_patches_project ON develop_patches(project_id, status);`,
+  // 33 : Meshy (generation de modeles 3D a partir d'une image) : une cle d'API par compte (chiffree), les taches lancees par les IA des chats (maillage seul, puis texture),
+  // et, sur un modele, la tache Meshy dont il vient et la validation de son maillage par l'utilisateur (exigee avant de payer une texture). Voir meshy.ts.
+  `CREATE TABLE meshy_keys (
+     user_id INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+     key_enc TEXT NOT NULL,
+     key_hint TEXT NOT NULL,
+     updated_at INTEGER NOT NULL
+   );
+   CREATE TABLE meshy_tasks (
+     id TEXT PRIMARY KEY,
+     user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+     chat_id INTEGER REFERENCES chats(id) ON DELETE SET NULL,
+     job_id INTEGER,
+     kind TEXT NOT NULL CHECK (kind IN ('mesh', 'texture')),
+     meshy_id TEXT NOT NULL,
+     image_id TEXT,                    -- image validee dont part le maillage (tache « mesh »)
+     model_id TEXT,                    -- modele valide qui recoit la texture (tache « texture »)
+     status TEXT NOT NULL CHECK (status IN ('pending', 'running', 'succeeded', 'failed')),
+     progress INTEGER NOT NULL DEFAULT 0,
+     error TEXT,
+     credits INTEGER,
+     created_at INTEGER NOT NULL,
+     finished_at INTEGER
+   );
+   CREATE INDEX meshy_tasks_user ON meshy_tasks(user_id, created_at DESC);
+   ALTER TABLE models ADD COLUMN meshy_task TEXT;
+   ALTER TABLE models ADD COLUMN meshy_approved INTEGER NOT NULL DEFAULT 0;`,
+  // 34 : piece jointe qui REFERENCE un element de la bibliotheque (image ou modele 3D) : une copie, avec l'identifiant de l'original (l'IA peut s'en servir : library_get,
+  // meshy_generate, ou mettre a jour le modele de la bibliotheque).
+  `ALTER TABLE chat_attachments ADD COLUMN ref_kind TEXT CHECK (ref_kind IN ('library', 'model'));
+   ALTER TABLE chat_attachments ADD COLUMN ref_id TEXT;`,
+  // 35 : variantes de texture d'un modele 3D (meme maillage, autre image de couleur), chacune importable sur Roblox (asset Image) ; voir model-textures.ts.
+  `CREATE TABLE model_textures (
+     id TEXT PRIMARY KEY,
+     model_id TEXT NOT NULL REFERENCES models(id) ON DELETE CASCADE,
+     user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+     name TEXT NOT NULL COLLATE NOCASE,
+     mime TEXT NOT NULL,
+     width INTEGER NOT NULL,
+     height INTEGER NOT NULL,
+     size INTEGER NOT NULL,
+     sha256 TEXT NOT NULL,
+     created_at INTEGER NOT NULL,
+     roblox_status TEXT NOT NULL DEFAULT 'unpublished',
+     roblox_asset_id TEXT,
+     roblox_op TEXT,
+     roblox_error TEXT,
+     roblox_owner TEXT,
+     roblox_account_id INTEGER,
+     published_by TEXT,
+     published_at INTEGER,
+     UNIQUE (model_id, name)
+   );
+   CREATE INDEX model_textures_user ON model_textures(user_id);`,
+  // 36 : troisieme etape Meshy : la REDUCTION (remesh) du modele texture valide vers un nombre de triangles. SQLite ne modifie pas un CHECK : la table est recopiee.
+  `CREATE TABLE meshy_tasks_new (
+     id TEXT PRIMARY KEY,
+     user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+     chat_id INTEGER REFERENCES chats(id) ON DELETE SET NULL,
+     job_id INTEGER,
+     kind TEXT NOT NULL CHECK (kind IN ('mesh', 'texture', 'remesh')),
+     meshy_id TEXT NOT NULL,
+     image_id TEXT,
+     model_id TEXT,
+     status TEXT NOT NULL CHECK (status IN ('pending', 'running', 'succeeded', 'failed')),
+     progress INTEGER NOT NULL DEFAULT 0,
+     error TEXT,
+     credits INTEGER,
+     created_at INTEGER NOT NULL,
+     finished_at INTEGER
+   );
+   INSERT INTO meshy_tasks_new SELECT id, user_id, chat_id, job_id, kind, meshy_id, image_id, model_id, status, progress, error, credits, created_at, finished_at FROM meshy_tasks;
+   DROP TABLE meshy_tasks;
+   ALTER TABLE meshy_tasks_new RENAME TO meshy_tasks;
+   CREATE INDEX meshy_tasks_user ON meshy_tasks(user_id, created_at DESC);`,
 ]
 
 export function openDb(file?: string): Db {

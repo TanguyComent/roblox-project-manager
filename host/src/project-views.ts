@@ -3,6 +3,7 @@ import { alert, appPage, csrfField, esc, type Viewer } from './views.ts'
 import { KIND_LABEL, type Experience, type ExperienceKind, type Project } from './projects.ts'
 import type { KnownPlace } from './roblox-accounts.ts'
 import type { BenchEntry } from './place-leases.ts'
+import type { Slot } from './slots.ts'
 
 const groupText = (p: Pick<Project, 'roblox_group_id' | 'roblox_group_name'>) =>
   p.roblox_group_id ? `${p.roblox_group_name ? `${esc(p.roblox_group_name)} · ` : ''}groupe ${p.roblox_group_id}` : 'Aucun groupe'
@@ -172,7 +173,7 @@ function benchLease(b: BenchEntry | undefined, v: Viewer, projectId: number) {
   const l = b.lease
   if (!l) return { line: '<p class="lease muted small"><span class="chip">Available</span> Un agent peut la reserver.</p>', actions: '' }
   const chat = `<a href="/projects/${projectId}/chats/${l.chat_id}">${esc(l.chat_title)}</a>`
-  const from = l.source === 'template' ? 'Template.rbxl de sa branche' : 'DEVELOP'
+  const from = `${l.source === 'template' ? 'Template.rbxl de sa branche' : 'DEVELOP'}${l.slot ? ` · emplacement ${esc(l.slot)}${l.target_place_id && l.target_place_id !== b.experience.place_id ? ` (place ${l.target_place_id})` : ''}` : ''}`
   const state = l.state === 'testing'
     ? `<span class="chip accent" title="L'IA a fini : la place est publiee pour que tu la testes. Seul ce chat peut la reprendre.">Testing</span>`
     : `<span class="chip" title="Une IA travaille sur cette place (Studio est ouvert sur son Worker)">Working</span>`
@@ -181,9 +182,52 @@ function benchLease(b: BenchEntry | undefined, v: Viewer, projectId: number) {
   return { line, actions }
 }
 
-function experienceSection(kind: ExperienceKind, items: Experience[], v: Viewer, projectId: number, places: PlacesByAccount[], benches: BenchEntry[] = []) {
+/** Places de l'univers d'une experience, et l'emplacement associe a chacune (onglet Experiences). */
+export interface ExperiencePlaces { places: { placeId: string; name: string }[]; bySlot: Map<number, string>; slotOf: Map<string, number> }
+
+/** Bandeau d'onglets d'un projet. */
+export function projectTabs(p: { id: number }, active: 'overview' | 'experiences' | 'chats' | 'context') {
+  const tab = (key: typeof active, href: string, label: string) => `<a href="${href}"${key === active ? ' class="active" aria-current="page"' : ''}>${label}</a>`
+  return `<nav class="tabs" aria-label="Sections du projet">${tab('overview', `/projects/${p.id}`, 'Apercu')}${tab('experiences', `/projects/${p.id}/experiences`, 'Experiences')}${tab('chats', `/projects/${p.id}/chats`, 'Chats IA')}${tab('context', `/projects/${p.id}/context`, 'Contexte')}</nav>`
+}
+
+/** Les places de l'univers d'une experience : une puce par place (nom et emplacement) ; un clic ouvre la modale d'association (voir public/app.js). */
+function placesBlock(e: Experience, projectId: number, slots: Slot[], info: ExperiencePlaces | undefined) {
+  if (!info) return ''
+  const nameOf = (id: number | undefined) => (id === undefined ? null : slots.find((s) => s.id === id)?.name ?? null)
+  const chips = info.places.length ? info.places.map((pl) => {
+    const slotId = info.slotOf.get(pl.placeId)
+    const slot = nameOf(slotId)
+    const start = pl.placeId === String(e.place_id)
+    return `<button type="button" class="place-chip${slot ? ' linked' : ''}" data-place-modal data-action="/projects/${projectId}/experiences/${e.id}/places/${pl.placeId}" data-place-name="${esc(pl.name)}" data-place-id="${pl.placeId}" data-experience="${esc(e.label)}" data-slot="${slotId ?? ''}"${start ? ' data-start' : ''} aria-haspopup="dialog">
+          <span class="place-name">${esc(pl.name)}</span><span class="place-slot-name">${slot ? esc(slot) : '— aucun emplacement —'}</span>${start ? '<span class="muted small">place de depart</span>' : ''}
+        </button>`
+  }).join('') : '<p class="muted small">Roblox ne liste aucune place pour cet univers.</p>'
+  return `<div class="places-of"><span class="label small">Places</span><div class="place-chips">${chips}</div></div>`
+}
+
+/** Modale d'association place -> emplacement (une par page, remplie par public/app.js selon la place cliquee). */
+function placeModal(v: Viewer, slots: Slot[]) {
+  const ready = slots.filter((s) => s.status === 'ready')
+  return `<dialog id="place-modal" aria-labelledby="place-modal-title">
+  <button type="button" class="modal-close" aria-label="Fermer" data-close>×</button>
+  <form method="post" action="" class="modal-content">
+    ${csrfField(v.csrf)}
+    <h2 id="place-modal-title" data-field="name">Place</h2>
+    <p class="muted small"><span data-field="experience"></span> · place <a data-field="link" target="_blank" rel="noopener noreferrer"></a><span data-field="start"> · place de depart de l'experience</span></p>
+    ${ready.length
+      ? `<label>Emplacement du jeu <select name="slot"><option value="">— Aucun —</option>${ready.map((s) => `<option value="${s.id}">${esc(s.name)}</option>`).join('')}</select></label>
+    <p class="muted small">Un emplacement n'a qu'une place par experience : la choisir ici retire l'emplacement a l'ancienne place. Pour une place de test, l'agent qui choisit cet emplacement recoit la place du banc d'essai associee (sinon sa place de depart), remplie avec la place DEVELOP du meme emplacement.</p>
+    <div class="actions"><button class="primary" type="submit">Enregistrer</button><button type="button" class="ghost" data-close>Annuler</button></div>`
+      : `<p class="muted">Ce projet n'a encore aucun emplacement : ajoute-en (lobby, game…) sur l'apercu du projet.</p>
+    <div class="actions"><button type="button" data-close>Fermer</button></div>`}
+  </form>
+</dialog>`
+}
+
+function experienceSection(kind: ExperienceKind, items: Experience[], v: Viewer, projectId: number, places: PlacesByAccount[], benches: BenchEntry[] = [], slots: Slot[] = [], expPlaces: Map<number, ExperiencePlaces> = new Map()) {
   const title = kind === 'release' ? 'Release' : kind === 'dev' ? 'Dev' : 'Bancs d\'essai'
-  const hint = kind === 'release' ? 'L\'experience publiee aux joueurs.' : kind === 'dev' ? 'L\'experience de developpement partagee.' : 'Places de test reservees par les agents : a la reservation, on y publie DEVELOP (ou le Template.rbxl de la branche du chat).'
+  const hint = kind === 'release' ? 'L\'experience publiee aux joueurs.' : kind === 'dev' ? 'L\'experience de developpement partagee (DEVELOP : la reference de chaque emplacement).' : 'Places de test reservees par les agents : a la reservation, on y publie la place DEVELOP de l\'emplacement choisi (ou le Template.rbxl de la branche du chat).'
   const rows = items.map((e) => {
     const lease = benchLease(benches.find((b) => b.experience.id === e.id), v, projectId)
     return `
@@ -193,6 +237,7 @@ function experienceSection(kind: ExperienceKind, items: Experience[], v: Viewer,
         <form method="post" action="/projects/${projectId}/experiences/${e.id}/publish" class="inline" data-publish-confirm="${esc(`Publier la derniere version sauvegardee de « ${e.label} » (place ${e.place_id}) ? Elle remplacera la version publiee.`)}">${csrfField(v.csrf)}<button type="submit" title="Recupere la derniere version sauvegardee de la place et la publie">Publish last saved</button></form>
         <form method="post" action="/projects/${projectId}/experiences/${e.id}/delete" class="inline">${csrfField(v.csrf)}<button class="ghost danger" type="submit">Retirer</button></form>
       </div>${lease.line}
+      ${placesBlock(e, projectId, slots, expPlaces.get(e.id))}
       <details class="change"><summary>Changer la place</summary>
         <form method="post" action="/projects/${projectId}/experiences/${e.id}/place" autocomplete="off">${csrfField(v.csrf)}
           ${placePicker({ known: 'known', universeId: 'universeId', placeId: 'placeId' }, places, {}, '— Choisir une place —')}
@@ -208,15 +253,38 @@ function experienceSection(kind: ExperienceKind, items: Experience[], v: Viewer,
   </div>`
 }
 
-export function projectPage(o: Viewer & { project: Project; experiences: Experience[]; benches?: BenchEntry[]; accounts: AccountChoice[]; places: PlacesByAccount[]; error?: string; notice?: string; experienceError?: string }) {
+/** Emplacements du jeu (apercu du projet) : liste, etat de la tache git, ajout, retrait. */
+function slotsCard(p: Project, v: Viewer, slots: Slot[], error?: string) {
+  const state = (s: Slot) => s.status === 'creating' ? '<span class="chip">Creation dans le depot…</span>'
+    : s.status === 'removing' ? '<span class="chip">Suppression du depot…</span>'
+    : s.status === 'failed' ? '<span class="chip warn">Creation echouee</span>' : ''
+  const rows = slots.map((s) => `
+    <li class="slot">
+      <div class="row-main"><strong>${esc(s.name)}</strong><span class="muted small"><code>places/${esc(s.name)}</code> · port Rojo ${s.rojo_port}</span> ${state(s)}</div>
+      ${s.error ? `<p class="small err-line">${esc(s.error)}</p>` : ''}
+      <div class="exp-actions">${s.status === 'ready'
+        ? `<form method="post" action="/projects/${p.id}/slots/${s.id}/delete" class="inline" data-busy="Suppression…" data-publish-confirm="${esc(`Retirer l'emplacement « ${s.name} » ? Le dossier places/${s.name} sera supprime du depot (commit et push sur la branche principale).`)}">${csrfField(v.csrf)}<button class="ghost danger" type="submit">Retirer</button></form>`
+        : s.status === 'failed' ? `<form method="post" action="/projects/${p.id}/slots/${s.id}/forget" class="inline">${csrfField(v.csrf)}<button class="ghost" type="submit">Oublier</button></form>` : ''}</div>
+    </li>`).join('')
+  const busy = slots.some((s) => s.status === 'creating' || s.status === 'removing')
+  return `
+<section class="card" id="slots"${busy ? ' data-refresh="5"' : ''}>
+  <h2>Emplacements du jeu</h2>
+  <p class="muted">Les places du jeu (lobby, game, tutorial…). Ajouter un emplacement cree son dossier <code>places/&lt;nom&gt;</code> dans le depot avec le script du template, puis commite et pousse sur la branche principale.</p>
+  ${alert(error)}
+  ${slots.length ? `<ul class="exps slots">${rows}</ul>` : '<p class="muted small empty-line">Aucun emplacement.</p>'}
+  ${p.github_repo ? `<form method="post" action="/projects/${p.id}/slots" class="add-exp inline-form" autocomplete="off">${csrfField(v.csrf)}
+    <label>Nouvel emplacement <input type="text" name="name" maxlength="32" pattern="[A-Za-z][A-Za-z0-9_-]{0,31}" placeholder="lobby" required></label>
+    <div class="actions"><button class="primary" type="submit">Ajouter</button></div>
+  </form>` : '<p class="muted small">Rattache un depot GitHub au projet pour lui ajouter des emplacements.</p>'}
+</section>`
+}
+
+export function projectPage(o: Viewer & { project: Project; accounts: AccountChoice[]; slots: Slot[]; error?: string; notice?: string; slotError?: string }) {
   const p = o.project
-  const by = (k: ExperienceKind) => o.experiences.filter((e) => e.kind === k)
-  const has = (k: ExperienceKind) => by(k).length > 0
-  const options = (['release', 'dev', 'bench'] as ExperienceKind[])
-    .map((k) => `<option value="${k}"${(k === 'release' || k === 'dev') && has(k) ? ' disabled' : ''}>${KIND_LABEL[k]}${(k === 'release' || k === 'dev') && has(k) ? ' (deja ajoutee)' : ''}</option>`).join('')
   return appPage(p.name, o, 'projects', `
 <p class="crumbs"><a href="/projects">Projets</a> <span aria-hidden="true">/</span> ${esc(p.name)}</p>
-<nav class="tabs" aria-label="Sections du projet"><a href="/projects/${p.id}" class="active" aria-current="page">Apercu</a><a href="/projects/${p.id}/chats">Chats IA</a><a href="/projects/${p.id}/context">Contexte</a></nav>
+${projectTabs(p, 'overview')}
 <section class="card">
   <div class="card-head">
     <div><h1>${esc(p.name)}</h1><p class="muted">${groupText(p)}</p></div>
@@ -240,25 +308,7 @@ export function projectPage(o: Viewer & { project: Project; experiences: Experie
     </form>
   </details>
 </section>
-
-<section class="card">
-  <h2>Experiences</h2>
-  ${alert(o.experienceError)}
-  ${experienceSection('release', by('release'), o, p.id, o.places)}
-  ${experienceSection('dev', by('dev'), o, p.id, o.places)}
-  ${experienceSection('bench', by('bench'), o, p.id, o.places, o.benches)}
-  <form method="post" action="/projects/${p.id}/experiences" class="add-exp" autocomplete="off">
-    ${csrfField(o.csrf)}
-    <h3>Ajouter une experience</h3>
-    <label>Type <select name="kind">${options}</select></label>
-    <div class="field"><span class="label">Place</span>${placePicker({ known: 'known', universeId: 'universeId', placeId: 'placeId' }, o.places, {}, '— Choisir une place —')}</div>
-    <label>Nom <span class="hint">facultatif, « Bench 1 », « Bench 2 »… par defaut</span>
-      <input type="text" name="label" maxlength="60">
-    </label>
-    <div class="actions"><button class="primary" type="submit">Ajouter</button></div>
-  </form>
-</section>
-
+${slotsCard(p, o, o.slots, o.slotError)}
 <section class="card danger-zone">
   <h2>Supprimer le projet</h2>
   <p class="muted">Retire le projet et ses experiences d'ici. Le depot GitHub et les experiences Roblox ne sont pas touches.</p>
@@ -270,4 +320,33 @@ export function projectPage(o: Viewer & { project: Project; experiences: Experie
     <div class="actions"><button class="ghost danger" type="submit">Supprimer definitivement</button></div>
   </form>
 </section>`)
+}
+
+export function experiencesPage(o: Viewer & { project: Project; experiences: Experience[]; benches?: BenchEntry[]; places: PlacesByAccount[]; slots: Slot[]; expPlaces: Map<number, ExperiencePlaces>; notice?: string; experienceError?: string }) {
+  const p = o.project
+  const by = (k: ExperienceKind) => o.experiences.filter((e) => e.kind === k)
+  const has = (k: ExperienceKind) => by(k).length > 0
+  const options = (['release', 'dev', 'bench'] as ExperienceKind[])
+    .map((k) => `<option value="${k}"${(k === 'release' || k === 'dev') && has(k) ? ' disabled' : ''}>${KIND_LABEL[k]}${(k === 'release' || k === 'dev') && has(k) ? ' (deja ajoutee)' : ''}</option>`).join('')
+  return appPage(`${p.name} · Experiences`, o, 'projects', `
+<p class="crumbs"><a href="/projects">Projets</a> <span aria-hidden="true">/</span> <a href="/projects/${p.id}">${esc(p.name)}</a> <span aria-hidden="true">/</span> Experiences</p>
+${projectTabs(p, 'experiences')}
+<section class="card">
+  <h1>Experiences</h1>
+  ${alert(o.notice, 'ok')}${alert(o.experienceError)}
+  ${experienceSection('release', by('release'), o, p.id, o.places, [], o.slots, o.expPlaces)}
+  ${experienceSection('dev', by('dev'), o, p.id, o.places, [], o.slots, o.expPlaces)}
+  ${experienceSection('bench', by('bench'), o, p.id, o.places, o.benches, o.slots, o.expPlaces)}
+  <form method="post" action="/projects/${p.id}/experiences" class="add-exp" autocomplete="off">
+    ${csrfField(o.csrf)}
+    <h3>Ajouter une experience</h3>
+    <label>Type <select name="kind">${options}</select></label>
+    <div class="field"><span class="label">Place</span>${placePicker({ known: 'known', universeId: 'universeId', placeId: 'placeId' }, o.places, {}, '— Choisir une place —')}</div>
+    <label>Nom <span class="hint">facultatif, « Bench 1 », « Bench 2 »… par defaut</span>
+      <input type="text" name="label" maxlength="60">
+    </label>
+    <div class="actions"><button class="primary" type="submit">Ajouter</button></div>
+  </form>
+</section>
+${placeModal(o, o.slots)}`)
 }

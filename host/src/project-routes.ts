@@ -3,7 +3,7 @@ import type { Env } from './app.ts'
 import type { Db } from './db.ts'
 import { getConnection, getToken } from './github-connection.ts'
 import { GithubError, type GithubFactory } from './github.ts'
-import { newProjectPage, projectPage, projectsPage, type NewProjectForm, type PlacesByAccount } from './project-views.ts'
+import { experiencesPage, newProjectPage, projectPage, projectsPage, type ExperiencePlaces, type NewProjectForm, type PlacesByAccount } from './project-views.ts'
 import {
   addExperience, createProject, deleteExperience, deleteProject, getExperience, getProject, listExperiences, listProjects, parseRepo, parseRobloxId,
   slugify, updateExperiencePlace, updateProject, type ExperienceKind, type Project,
@@ -13,15 +13,18 @@ import { publishLastSaved } from './place-publish.ts'
 import { listBenches, releaseTestingBench } from './place-leases.ts'
 import { checkGroupAccess, getAccount, listAccounts, listAuthorizedGroups, listKnownPlaces, manageableGroups, ownerKey, usableKey, type RobloxAccount } from './roblox-accounts.ts'
 import type { RobloxClient } from './roblox.ts'
+import { SlotError, addSlot, forgetSlot, getSlot, listSlots, placeSlots, setPlaceSlot, setSlotJob, syncSlots } from './slots.ts'
 import { messagePage } from './views.ts'
+import type { WorkerHub } from './worker-hub.ts'
 
-type Status = 200 | 400 | 403 | 404 | 502
+type Status = 200 | 400 | 403 | 404 | 409 | 502
 type Auth = NonNullable<Context<Env>['var']['auth']>
 
 interface Ctx {
   db: Db
   githubFor: GithubFactory
   roblox: RobloxClient
+  hub: WorkerHub
   html: (c: Context, body: string, status?: Status) => Response
   form: (c: Context) => Promise<{ s: (k: string) => string }>
   csrfOk: (c: Context, given: string) => boolean
@@ -31,6 +34,7 @@ interface Ctx {
 const GROUP_UNVERIFIED = "Projet cree. L'acces du compte au groupe n'a pas pu etre verifie (sa cle n'a pas le droit de lire les appartenances) : verifie que ce compte est bien membre du groupe."
 
 const NOTICES: Record<string, string> = {
+  slotadding: 'Emplacement enregistre : son dossier est en cours de creation dans le depot par un Worker.', slotremoving: "Suppression de l'emplacement en cours dans le depot.", slotforgotten: 'Emplacement oublie.', slotlinked: 'Association enregistree.',
   created: 'Projet cree.', updated: 'Projet mis a jour.', added: 'Experience ajoutee.', placechanged: 'Place mise a jour.', removed: 'Experience retiree.', deleted: 'Projet supprime.',
   leasereleased: 'Place de test liberee : elle est de nouveau disponible.',
   publishing: "Publication envoyee a Roblox, encore en cours de traitement : verifie l'historique des versions de la place dans quelques instants.",
@@ -40,7 +44,7 @@ const publishedNotice = (place: string | undefined, version: string | undefined)
   `Derniere version sauvegardee publiee${/^\d{1,20}$/.test(place ?? '') ? ` sur la place ${place}` : ''}${/^\d{1,12}$/.test(version ?? '') ? ` (version ${version})` : ''}.`
 
 export function projectRoutes(app: Hono<Env>, ctx: Ctx) {
-  const { db, githubFor, roblox, html, form, csrfOk, requireFull } = ctx
+  const { db, githubFor, roblox, hub, html, form, csrfOk, requireFull } = ctx
 
   // Garde commune : session complete + jeton CSRF (pour les POST) + projet appartenant a l'utilisateur.
   const guard = async (c: Context, opts: { post?: boolean; project?: boolean } = {}) => {
@@ -184,11 +188,40 @@ export function projectRoutes(app: Hono<Env>, ctx: Ctx) {
   const takeWarning = (id: number) => { const w = pendingWarnings.get(id); pendingWarnings.delete(id); return w }
 
   // --- detail ---------------------------------------------------------------------------------------------------------------
-  const detail = async (c: Context, a: Auth, project: Project, extra: { error?: string; experienceError?: string; notice?: string } = {}, status: Status = 200) =>
-    html(c, projectPage({
-      ...viewer(a), project, experiences: listExperiences(db, project.id), benches: listBenches(db, project.id), accounts: await robloxChoices(a.user.id), places: await placeChoices(a.user.id, project.roblox_account_id ?? -1, project.roblox_group_id ? `group:${project.roblox_group_id}` : 'user'),
-      notice: extra.notice ?? (c.req.query('n') === 'published' ? publishedNotice(c.req.query('p'), c.req.query('v')) : NOTICES[c.req.query('n') ?? '']), error: extra.error ?? takeWarning(project.id), experienceError: extra.experienceError,
+  const notice = (c: Context) => (c.req.query('n') === 'published' ? publishedNotice(c.req.query('p'), c.req.query('v')) : NOTICES[c.req.query('n') ?? ''])
+  const detail = async (c: Context, a: Auth, project: Project, extra: { error?: string; slotError?: string; notice?: string } = {}, status: Status = 200) => {
+    syncSlots(db, project.id)
+    return html(c, projectPage({
+      ...viewer(a), project, accounts: await robloxChoices(a.user.id), slots: listSlots(db, project.id),
+      notice: extra.notice ?? notice(c), error: extra.error ?? takeWarning(project.id), slotError: extra.slotError,
     }), status)
+  }
+
+  // Onglet Experiences : les places de chaque univers (API publique de Roblox, gardee une minute) et leur emplacement.
+  const placesCache = new Map<string, { at: number; places: { placeId: string; name: string }[] }>()
+  const universePlaces = async (universeId: string) => {
+    const hit = placesCache.get(universeId)
+    if (hit && Date.now() - hit.at < 60_000) return hit.places
+    const places = await roblox.listUniversePlaces(universeId)
+    placesCache.set(universeId, { at: Date.now(), places })
+    return places
+  }
+  const expPage = async (c: Context, a: Auth, project: Project, extra: { experienceError?: string; notice?: string } = {}, status: Status = 200) => {
+    syncSlots(db, project.id)
+    const experiences = listExperiences(db, project.id)
+    const expPlaces = new Map<number, ExperiencePlaces>()
+    await Promise.all(experiences.map(async (e) => {
+      const links = placeSlots(db, e.id)
+      let places = await universePlaces(String(e.universe_id))
+      if (!places.some((p) => p.placeId === String(e.place_id))) places = [{ placeId: String(e.place_id), name: e.label }, ...places] // l'API n'a pas tout liste
+      expPlaces.set(e.id, { places, bySlot: new Map(links.map((l) => [l.slot_id, String(l.place_id)])), slotOf: new Map(links.map((l) => [String(l.place_id), l.slot_id])) })
+    }))
+    return html(c, experiencesPage({
+      ...viewer(a), project, experiences, benches: listBenches(db, project.id), slots: listSlots(db, project.id), expPlaces,
+      places: await placeChoices(a.user.id, project.roblox_account_id ?? -1, project.roblox_group_id ? `group:${project.roblox_group_id}` : 'user'),
+      notice: extra.notice ?? notice(c), experienceError: extra.experienceError,
+    }), status)
+  }
 
   app.get('/projects/:id{[0-9]+}', async (c) => {
     const g = await guard(c, { project: true })
@@ -231,9 +264,73 @@ export function projectRoutes(app: Hono<Env>, ctx: Ctx) {
     return c.redirect('/projects?n=deleted', 303)
   })
 
+  // --- emplacements du jeu (lobby, game...) : une tache git sur un Worker cree ou supprime places/<nom> dans le depot, commite et pousse -------------
+  const slotJob = (a: Auth, project: Project, action: 'add' | 'remove', name: string, port: number) =>
+    hub.enqueue(a.user.id, 'git.slot', { project: project.slug, url: `https://github.com/${project.github_repo}.git`, action, name, port }, { requires: ['git'] })
+
+  app.post('/projects/:id{[0-9]+}/slots', async (c) => {
+    const g = await guard(c, { post: true, project: true })
+    if ('res' in g) return g.res
+    const { a, f, project } = g
+    if (!project!.github_repo) return detail(c, a, project!, { slotError: "Ce projet n'a pas de depot GitHub." }, 400)
+    let slot
+    try { slot = addSlot(db, project!.id, f.s('name').trim()) } catch (e) {
+      if (e instanceof SlotError) return detail(c, a, project!, { slotError: e.message }, e.status)
+      throw e
+    }
+    setSlotJob(db, slot.id, 'creating', slotJob(a, project!, 'add', slot.name, slot.rojo_port))
+    return c.redirect(`/projects/${project!.id}?n=slotadding#slots`, 303)
+  })
+
+  app.post('/projects/:id{[0-9]+}/slots/:sid{[0-9]+}/delete', async (c) => {
+    const g = await guard(c, { post: true, project: true })
+    if ('res' in g) return g.res
+    const { a, project } = g
+    syncSlots(db, project!.id)
+    const slot = getSlot(db, project!.id, Number(c.req.param('sid')))
+    if (!slot) return detail(c, a, project!, { slotError: 'Emplacement introuvable.' }, 404)
+    if (slot.status !== 'ready') return detail(c, a, project!, { slotError: 'Cet emplacement a deja une operation en cours.' }, 409)
+    if (!project!.github_repo) return detail(c, a, project!, { slotError: "Ce projet n'a pas de depot GitHub." }, 400)
+    setSlotJob(db, slot.id, 'removing', slotJob(a, project!, 'remove', slot.name, slot.rojo_port))
+    return c.redirect(`/projects/${project!.id}?n=slotremoving#slots`, 303)
+  })
+
+  // Une creation echouee : rien n'a ete pousse, on oublie simplement l'emplacement.
+  app.post('/projects/:id{[0-9]+}/slots/:sid{[0-9]+}/forget', async (c) => {
+    const g = await guard(c, { post: true, project: true })
+    if ('res' in g) return g.res
+    if (!forgetSlot(db, g.project!.id, Number(c.req.param('sid')))) return detail(c, g.a, g.project!, { slotError: 'Seul un emplacement dont la creation a echoue peut etre oublie.' }, 404)
+    return c.redirect(`/projects/${g.project!.id}?n=slotforgotten#slots`, 303)
+  })
+
   // --- experiences ----------------------------------------------------------------------------------------------------------
   // La place se choisit dans la liste des places du compte du projet, ou par identifiants saisis a la main.
   const accountOf = (a: Auth, project: Project) => (project.roblox_account_id ? getAccount(db, a.user.id, project.roblox_account_id) : undefined)
+
+  app.get('/projects/:id{[0-9]+}/experiences', async (c) => {
+    const g = await guard(c, { project: true })
+    if ('res' in g) return g.res
+    return expPage(c, g.a, g.project!)
+  })
+
+  // Quelle place de l'univers de l'experience correspond a quel emplacement (slot vide : retire l'association de cette place).
+  app.post('/projects/:id{[0-9]+}/experiences/:eid{[0-9]+}/places/:pid{[0-9]+}', async (c) => {
+    const g = await guard(c, { post: true, project: true })
+    if ('res' in g) return g.res
+    const { a, f, project } = g
+    const e = getExperience(db, project!.id, Number(c.req.param('eid')))
+    if (!e) return expPage(c, a, project!, { experienceError: 'Experience introuvable.' }, 404)
+    const placeId = Number(c.req.param('pid'))
+    const known = placeId === e.place_id || (await universePlaces(String(e.universe_id))).some((p) => p.placeId === String(placeId))
+    if (!known) return expPage(c, a, project!, { experienceError: "Cette place n'appartient pas a l'univers de l'experience." }, 400)
+    const raw = f.s('slot')
+    if (raw !== '' && !/^\d{1,12}$/.test(raw)) return expPage(c, a, project!, { experienceError: 'Emplacement inconnu.' }, 400)
+    try { setPlaceSlot(db, project!.id, e.id, placeId, raw === '' ? null : Number(raw)) } catch (err) {
+      if (err instanceof SlotError) return expPage(c, a, project!, { experienceError: err.message }, 404)
+      throw err
+    }
+    return c.redirect(`/projects/${project!.id}/experiences?n=slotlinked`, 303)
+  })
 
   app.post('/projects/:id{[0-9]+}/experiences', async (c) => {
     const g = await guard(c, { post: true, project: true })
@@ -241,11 +338,11 @@ export function projectRoutes(app: Hono<Env>, ctx: Ctx) {
     const { a, f, project } = g
     const kind = f.s('kind') as ExperienceKind
     const r = await resolvePlace(db, roblox, accountOf(a, project!), { known: f.s('known'), universeId: f.s('universeId'), placeId: f.s('placeId') }, 'Place', project!.roblox_group_id)
-    if (!r.ok) return detail(c, a, project!, { experienceError: r.error }, r.status)
-    if (!r.place) return detail(c, a, project!, { experienceError: 'Choisis une place dans la liste ou saisis ses identifiants.' }, 400)
+    if (!r.ok) return expPage(c, a, project!, { experienceError: r.error }, r.status)
+    if (!r.place) return expPage(c, a, project!, { experienceError: 'Choisis une place dans la liste ou saisis ses identifiants.' }, 400)
     const added = addExperience(db, project!.id, { kind, universeId: r.place.universeId, placeId: r.place.placeId, label: f.s('label') })
-    if (!added.ok) return detail(c, a, project!, { experienceError: added.error }, 400)
-    return c.redirect(`/projects/${project!.id}?n=added`, 303)
+    if (!added.ok) return expPage(c, a, project!, { experienceError: added.error }, 400)
+    return c.redirect(`/projects/${project!.id}/experiences?n=added`, 303)
   })
 
   // Changer la place d'une experience existante (release, dev ou banc d'essai).
@@ -254,13 +351,13 @@ export function projectRoutes(app: Hono<Env>, ctx: Ctx) {
     if ('res' in g) return g.res
     const { a, f, project } = g
     const eid = Number(c.req.param('eid'))
-    if (!getExperience(db, project!.id, eid)) return detail(c, a, project!, { experienceError: 'Experience introuvable.' }, 404)
+    if (!getExperience(db, project!.id, eid)) return expPage(c, a, project!, { experienceError: 'Experience introuvable.' }, 404)
     const r = await resolvePlace(db, roblox, accountOf(a, project!), { known: f.s('known'), universeId: f.s('universeId'), placeId: f.s('placeId') }, 'Place', project!.roblox_group_id)
-    if (!r.ok) return detail(c, a, project!, { experienceError: r.error }, r.status)
-    if (!r.place) return detail(c, a, project!, { experienceError: 'Choisis une place dans la liste ou saisis ses identifiants.' }, 400)
+    if (!r.ok) return expPage(c, a, project!, { experienceError: r.error }, r.status)
+    if (!r.place) return expPage(c, a, project!, { experienceError: 'Choisis une place dans la liste ou saisis ses identifiants.' }, 400)
     const u = updateExperiencePlace(db, project!.id, eid, r.place.universeId, r.place.placeId)
-    if (!u.ok) return detail(c, a, project!, { experienceError: u.error }, 400)
-    return c.redirect(`/projects/${project!.id}?n=placechanged`, 303)
+    if (!u.ok) return expPage(c, a, project!, { experienceError: u.error }, 400)
+    return c.redirect(`/projects/${project!.id}/experiences?n=placechanged`, 303)
   })
 
   // « Publish last saved » : la derniere version sauvegardee de la place devient la version publiee (voir place-publish.ts).
@@ -270,8 +367,8 @@ export function projectRoutes(app: Hono<Env>, ctx: Ctx) {
     if ('res' in g) return g.res
     const { a, project } = g
     const e = getExperience(db, project!.id, Number(c.req.param('eid')))
-    if (!e) return detail(c, a, project!, { experienceError: 'Experience introuvable.' }, 404)
-    const fail = (msg: string, status: Status = 502) => detail(c, a, project!, { experienceError: `Publication de « ${e.label} » impossible : ${msg}` }, status)
+    if (!e) return expPage(c, a, project!, { experienceError: 'Experience introuvable.' }, 404)
+    const fail = (msg: string, status: Status = 502) => expPage(c, a, project!, { experienceError: `Publication de « ${e.label} » impossible : ${msg}` }, status)
     const account = accountOf(a, project!)
     if (!account) return fail('ce projet n\'a pas de compte Roblox rattache.', 400)
     let key: string
@@ -281,8 +378,8 @@ export function projectRoutes(app: Hono<Env>, ctx: Ctx) {
     try {
       const r = await publishLastSaved(roblox, key, String(e.place_id))
       if (r.status === 'failed') return fail(r.error)
-      if (r.status === 'publishing') return c.redirect(`/projects/${project!.id}?n=publishing`, 303)
-      return c.redirect(`/projects/${project!.id}?n=published&p=${e.place_id}${r.version ? `&v=${r.version}` : ''}`, 303)
+      if (r.status === 'publishing') return c.redirect(`/projects/${project!.id}/experiences?n=publishing`, 303)
+      return c.redirect(`/projects/${project!.id}/experiences?n=published&p=${e.place_id}${r.version ? `&v=${r.version}` : ''}`, 303)
     } finally { publishing.delete(e.id) }
   })
 
@@ -291,14 +388,14 @@ export function projectRoutes(app: Hono<Env>, ctx: Ctx) {
     const g = await guard(c, { post: true, project: true })
     if ('res' in g) return g.res
     const { a, project } = g
-    if (!releaseTestingBench(db, project!.id, Number(c.req.param('eid')))) return detail(c, a, project!, { experienceError: "Cette place n'est pas en test." }, 404)
-    return c.redirect(`/projects/${project!.id}?n=leasereleased`, 303)
+    if (!releaseTestingBench(db, project!.id, Number(c.req.param('eid')))) return expPage(c, a, project!, { experienceError: "Cette place n'est pas en test." }, 404)
+    return c.redirect(`/projects/${project!.id}/experiences?n=leasereleased`, 303)
   })
 
   app.post('/projects/:id{[0-9]+}/experiences/:eid{[0-9]+}/delete', async (c) => {
     const g = await guard(c, { post: true, project: true })
     if ('res' in g) return g.res
     deleteExperience(db, g.project!.id, Number(c.req.param('eid')))
-    return c.redirect(`/projects/${g.project!.id}?n=removed`, 303)
+    return c.redirect(`/projects/${g.project!.id}/experiences?n=removed`, 303)
   })
 }

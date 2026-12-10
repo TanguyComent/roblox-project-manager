@@ -6,6 +6,9 @@ import { OrbitControls } from 'three/addons/controls/OrbitControls.js'
 
 const root = document.getElementById('viewer')
 const withControls = !!root && root.dataset.controls === '1'
+// variantes de texture du modele (version agrandie) : [{ name, url }] ; meme origine uniquement
+let textures = []
+try { textures = JSON.parse((root && root.dataset.textures) || '[]').filter((t) => t && typeof t.name === 'string' && typeof t.url === 'string' && t.url.startsWith('/')) } catch (e) { textures = [] }
 const note = document.getElementById('viewer-note')
 const say = (t) => { if (note) { note.textContent = t; note.hidden = !t } }
 
@@ -77,14 +80,66 @@ function start() {
         mixer = new THREE.AnimationMixer(model)
         if (withControls) buildControls(gltf.animations)
       }
+      if (withControls && textures.length) buildTextures(model)
     },
     undefined,
     () => say("Ce modele n'a pas pu etre charge (fichier illisible ?)."),
   )
 
+  // --- barre du bas (version agrandie) : animations, textures ---
+  let barEl = null
+  const bar = () => {
+    if (!barEl) { barEl = document.createElement('div'); barEl.className = 'mv-controls'; root.append(barEl) }
+    return barEl
+  }
+
+  // --- textures : l'image de couleur de base est remplacee par la variante choisie (memes UV) ---
+  function buildTextures(model) {
+    const originals = new Map() // materiau -> texture d'origine
+    model.traverse((o) => {
+      if (!o.isMesh) return
+      for (const m of Array.isArray(o.material) ? o.material : [o.material]) if (m && m.map && !originals.has(m)) originals.set(m, m.map)
+    })
+    if (!originals.size) return
+    const ref = originals.values().next().value
+    const select = document.createElement('select')
+    select.setAttribute('aria-label', 'Texture')
+    select.title = 'Texture'
+    const first = document.createElement('option')
+    first.value = ''
+    first.textContent = 'Texture : originale'
+    select.append(first)
+    textures.forEach((t, i) => { const o = document.createElement('option'); o.value = String(i); o.textContent = 'Texture : ' + t.name; select.append(o) })
+    const cache = new Map()
+    const loader = new THREE.TextureLoader()
+    const apply = (tex) => { for (const [m, orig] of originals) { m.map = tex || orig; m.needsUpdate = true } }
+    select.addEventListener('change', () => {
+      const i = select.value
+      if (i === '') { apply(null); say(''); return }
+      const t = textures[Number(i)]
+      if (cache.has(i)) { apply(cache.get(i)); return }
+      say('Chargement de la texture…')
+      loader.load(t.url, (tex) => {
+        tex.flipY = ref.flipY
+        tex.colorSpace = THREE.SRGBColorSpace
+        tex.wrapS = ref.wrapS
+        tex.wrapT = ref.wrapT
+        tex.channel = ref.channel
+        tex.magFilter = ref.magFilter
+        tex.minFilter = ref.minFilter
+        tex.anisotropy = renderer.capabilities.getMaxAnisotropy()
+        if (ref.matrixAutoUpdate === false) { tex.matrixAutoUpdate = false; tex.matrix.copy(ref.matrix) } else { tex.offset.copy(ref.offset); tex.repeat.copy(ref.repeat); tex.rotation = ref.rotation; tex.center.copy(ref.center) }
+        cache.set(i, tex)
+        if (select.value === i) apply(tex)
+        say('')
+      }, undefined, () => say('Texture illisible.'))
+    })
+    bar().prepend(select)
+  }
+
   // --- animations : liste, lecture / pause, boucle (version agrandie seulement) ---
   function buildControls(clips) {
-    const bar = document.createElement('div')
+    const bar = barEl = barEl || document.createElement('div')
     bar.className = 'mv-controls'
     const select = document.createElement('select')
     select.setAttribute('aria-label', 'Animation')
@@ -111,7 +166,7 @@ function start() {
     const time = document.createElement('span')
     time.className = 'mv-time'
     bar.append(select, play, loopLabel, time)
-    root.append(bar)
+    if (!bar.parentNode) root.append(bar)
 
     let action = null
     // la fenetre qui contient la visionneuse (import sur Roblox de l'animation jouee) est prevenue de l'animation choisie

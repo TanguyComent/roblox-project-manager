@@ -2,6 +2,7 @@
 // L'IA ne choisit jamais l'instance (le parametre studio_id est retire des outils et impose par le Worker) : elle ne peut toucher ni DEVELOP, ni la place
 // d'un autre agent, ni un Studio ouvert par l'utilisateur. Sans place reservee (test_place lease), ces outils refusent.
 // Seule une liste choisie d'outils est relayee : rien qui agisse hors de la place (Open Cloud, envoi d'images, generation par l'IA de Roblox...).
+import { blankImage } from './blank-image.ts'
 import type { StudioMcp } from './studio-mcp.ts'
 import { text, type ToolContent, type ToolDef, type ToolResult } from './tools.ts'
 
@@ -39,6 +40,11 @@ export async function studioTools(o: { mcp: StudioMcp; instance: () => string | 
         if (typeof c.text === 'string') return [{ type: 'text', text: c.text.length > MAX_TEXT ? `${c.text.slice(0, MAX_TEXT)}\n[… resultat tronque]` : c.text }]
         return []
       })
+      // une capture noire n'a rien d'une erreur pour Studio : on le dit a l'IA, avec quoi faire
+      const blank = content.flatMap((c) => (c.type === 'image' ? [blankImage(Buffer.from(c.data, 'base64'))] : [])).find((b) => b)
+      if (blank) content.unshift({ type: 'text', text: blank === 'black'
+        ? "ATTENTION : cette capture est entierement NOIRE : le rendu 3D de Studio est indisponible (fenetre reduite ou cachee, contexte graphique perdu...). Ce n'est pas l'etat de ta scene. Sauvegarde (save_place) puis relance Studio : test_place(action=\"restart\")."
+        : "ATTENTION : cette capture semble vide (image uniforme, sans doute noire) : le rendu 3D de Studio est peut-etre indisponible. Si elle est noire, sauvegarde (save_place) puis relance Studio : test_place(action=\"restart\")." })
       return { content: content.length ? content : [{ type: 'text', text: '(aucun resultat)' }], ...(r.isError ? { isError: true } : {}) }
     },
   }))

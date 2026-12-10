@@ -5,7 +5,7 @@ import { join } from 'node:path'
 import { test } from 'node:test'
 import type { BuildResult } from '../src/blender.ts'
 import { MAX_BUILDS_PER_TURN, modelTools } from '../src/model-tools.ts'
-import { MAX_MODEL_BLOCKS, ModelSync, modelPaths, parseModelBlocks, slugOfModel, uploadModels, type AnimationUpload, type ModelSink, type ModelUpload } from '../src/models.ts'
+import { MAX_GLB_BYTES, MAX_MODEL_BLOCKS, ModelSync, modelPaths, parseModelBlocks, slugOfModel, uploadModels, type AnimationUpload, type ModelSink, type ModelUpload } from '../src/models.ts'
 import { modelPublishTools, type ModelsApi } from '../src/model-publish-tools.ts'
 import { hostModelSink, hostModelsApi } from '../src/upload.ts'
 
@@ -21,7 +21,7 @@ function setup(over: { ok?: boolean; error?: string; blender?: string | null; bi
   const build = async (o: { script: string; dir: string }): Promise<BuildResult> => {
     scripts.push(o.script)
     if (over.ok === false) return { ok: false, error: over.error ?? 'Erreur dans le script : ZeroDivisionError', stats: null, files: {}, blender: null, dir: o.dir }
-    writeFileSync(join(o.dir, 'model.glb'), over.bigGlb ? Buffer.alloc(41 * 1024 * 1024, 1) : GLB)
+    writeFileSync(join(o.dir, 'model.glb'), over.bigGlb ? Buffer.alloc(MAX_GLB_BYTES + 1, 1) : GLB)
     for (const v of ['iso', 'face', 'cote']) writeFileSync(join(o.dir, `view_${v}.png`), PNG)
     return { ok: true, error: null, stats: STATS, files: { glb: 'model.glb', iso: 'view_iso.png', face: 'view_face.png', cote: 'view_cote.png' }, blender: '5.3.0', seconds: 1.5, dir: o.dir }
   }

@@ -315,7 +315,30 @@ function githubCard(g: GithubCardData, csrf: string) {
 </section>`
 }
 
-export function accountPage(o: Viewer & { recoveryLeft: number; notice?: string; github: GithubCardData; roblox: RobloxCardData }) {
+export interface MeshyCardData { key: { hint: string; updatedAt: number } | null; error?: string; notice?: string }
+
+function meshyCard(m: MeshyCardData, csrf: string) {
+  const form = `
+  <form method="post" action="/account/meshy" autocomplete="off">
+    ${csrfField(csrf)}
+    <label>${m.key ? 'Remplacer la cle' : "Cle d'API Meshy"}
+      <input type="password" name="apiKey" autocomplete="off" spellcheck="false" placeholder="msy_…" required>
+    </label>
+    <div class="actions"><button class="${m.key ? '' : 'primary'}" type="submit">${m.key ? 'Mettre a jour la cle' : 'Enregistrer la cle'}</button></div>
+  </form>`
+  return `
+<section class="card">
+  <h2>Meshy (modeles 3D)</h2>
+  ${alert(m.notice, 'ok')}${alert(m.error)}
+  <p class="muted">Les IA des chats generent un maillage 3D avec <a href="https://www.meshy.ai" target="_blank" rel="noopener noreferrer">Meshy</a> a partir d'une image que tu as validee, puis sa texture une fois que tu as valide le maillage.
+  Le rig et les animations sont faits dans Blender (sans credits). L'API de Meshy demande un abonnement Pro ; la cle se cree dans les reglages API de ton compte Meshy. Elle est chiffree et ne quitte jamais le serveur.</p>
+  ${m.key ? `<p class="muted">Cle enregistree : <code>…${esc(m.key.hint)}</code> <span class="pill ok">Configuree</span></p>
+  <details class="edit"><summary>Changer de cle</summary>${form}</details>
+  <form method="post" action="/account/meshy/delete" class="inline">${csrfField(csrf)}<button class="ghost danger" type="submit">Retirer la cle</button></form>` : form}
+</section>`
+}
+
+export function accountPage(o: Viewer & { recoveryLeft: number; notice?: string; github: GithubCardData; roblox: RobloxCardData; meshy: MeshyCardData }) {
   return appPage('Compte', o, 'account', `
 <section class="card">
   <h1>Compte</h1>
@@ -324,6 +347,7 @@ export function accountPage(o: Viewer & { recoveryLeft: number; notice?: string;
 </section>
 ${robloxCard(o.roblox, o.csrf)}
 ${githubCard(o.github, o.csrf)}
+${meshyCard(o.meshy, o.csrf)}
 <section class="card">
   <h2>Securite</h2>
   <dl class="facts">
