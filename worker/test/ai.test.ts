@@ -4,7 +4,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, writeFil
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
-import { aiHandlers, DEFAULT_ALLOW, DEFAULT_DENY, TOOL_ALLOW, describeStreamEvent, parseClaudeOutput } from '../src/ai.ts'
+import { cleanTitle, aiHandlers, DEFAULT_ALLOW, DEFAULT_DENY, TOOL_ALLOW, describeStreamEvent, parseClaudeOutput, parseTriage } from '../src/ai.ts'
 import { createGit } from '../src/git.ts'
 import type { JobContext } from '../src/jobs.ts'
 import { ToolServer } from '../src/tools.ts'
@@ -463,8 +463,8 @@ test('plafonds : drapeaux transmis au CLI (valeurs par defaut, options, desactiv
   const flag = (args: string[], n: string) => { const i = args.indexOf(n); return i < 0 ? null : args[i + 1] }
   const a = setup()
   await run(a.h, payload(null, {}, null))
-  assert.equal(flag(a.calls()[0].args, '--max-turns'), '60')
-  assert.equal(flag(a.calls()[0].args, '--max-budget-usd'), '20')
+  assert.equal(flag(a.calls()[0].args, '--max-turns'), null, 'pas de plafond par defaut')
+  assert.equal(flag(a.calls()[0].args, '--max-budget-usd'), null)
   const b = setup({ maxTurns: 12, maxBudgetUsd: 0.5 })
   await run(b.h, payload(null, {}, null))
   assert.equal(flag(b.calls()[0].args, '--max-turns'), '12')
@@ -498,17 +498,18 @@ test('lecture de la sortie du CLI : plafonds de tours et de budget', () => {
   assert.throws(() => parseClaudeOutput('{"type":"result","subtype":"error_during_execution","is_error":true,"result":"Not logged in"}'), /Not logged in/)
 })
 
-test('contexte du projet : titres dans le bloc de contexte, outils vault_*, etat du suivi au premier message, fichiers modifies rattaches aux notes lues, journal', async () => {
+test('contexte du projet : titres dans le bloc de contexte, outils vault_*, avancement au premier message, fichiers modifies rattaches aux notes lues, aucun historique', async () => {
   const bare = remote()
   const touches: Parameters<VaultApi['touch']>[0][] = []
   const writes: Record<string, unknown>[] = []
   const api: VaultApi = {
-    index: async () => ({ index: 'Mecaniques :\n- #7 Combat : combos — Enchainer des coups', count: 1, state: '- Suivi combat — esquive en cours\nDerniers travaux :\n- 2026-11-29 : Chat 1 : combos de base', pinned: '### Regles de code\nEnum + data pour tout contenu.' }),
+    index: async () => ({ index: 'Mecaniques :\n- #7 Combat : combos — Enchainer des coups', count: 1, state: 'En cours : Esquive\nFait : Combat : combos', pinned: '### Regles de code\nEnum + data pour tout contenu.' }),
     search: async (q) => ({ notes: q.id === 7 ? [{ id: 7, kind: 'mechanic', title: 'Combat : combos', summary: 'Enchainer des coups', aliases: '', body: 'Trois coups.', key_files: [{ path: 'src/Ancien.ts' }] }] : [] }),
     write: async (w) => { writes.push(w); return { status: 'created', message: 'Note creee.', note: { id: 9, title: 'Esquive', kind: 'mechanic' } } },
     touch: async (t) => { touches.push(t) },
     image: async () => ({ data: Buffer.alloc(0), mime: 'image/png' }),
     attach: async () => ({ status: 'attached' }),
+    progress: async () => ({ items: [] }),
   }
   const { h, calls } = setup()
   const prompt = '@@tool vault_read {"id":7}\n@@tool vault_write {"title":"Esquive","kind":"mechanic","summary":"Rouler pour eviter","body":"Roulade."}\n@@write branch src/Combo.ts export\n@@commit'
@@ -518,20 +519,21 @@ test('contexte du projet : titres dans le bloc de contexte, outils vault_*, etat
   assert.match(c.prompt, /CONTEXTE DU PROJET \(la memoire partagee par tous les chats de ce projet ; 1 note\(s\)\) :\nMecaniques :\n- #7 Combat : combos — Enchainer des coups/)
   assert.match(c.prompt, /REGLES DU PROJET \(.*TOUJOURS.*\) :\n### Regles de code\nEnum \+ data pour tout contenu\.\n\nCONTEXTE DU PROJET/s, 'notes epinglees : texte entier dans le contexte')
   assert.match(c.prompt, /Lis la note \(vault_read\) SEULEMENT si elle change ta decision/)
-  assert.match(c.prompt, /\[Etat du suivi du projet\]\n- Suivi combat — esquive en cours/, 'premier message : etat du suivi')
-  assert.deepEqual(c.toolNames!.filter((n) => n.startsWith('vault_')), ['vault_search', 'vault_read', 'vault_write', 'vault_attach'])
+  assert.match(c.prompt, /\[Avancement du projet\]\nEn cours : Esquive\nFait : Combat : combos/, 'premier message : l avancement')
+  assert.deepEqual(c.toolNames!.filter((n) => n.startsWith('vault_') || n.startsWith('progress_')), ['vault_search', 'vault_read', 'vault_write', 'vault_attach', 'progress_update'])
+  assert.ok(TOOL_ALLOW.includes('mcp__rpm__progress_update'))
   assert.ok(TOOL_ALLOW.includes('mcp__rpm__vault_read') && c.settings!.permissions.allow.includes('mcp__rpm__vault_write'))
   assert.match(c.tools.find((t) => t.name === 'vault_read')!.text, /Trois coups\./)
   assert.deepEqual(writes, [{ title: 'Esquive', kind: 'mechanic', summary: 'Rouler pour eviter', aliases: '', body: 'Roulade.', mode: '' }])
-  // fin de tour : les fichiers modifies (git) sont rattaches aux notes lues ou ecrites ; une ligne de journal ; les fichiers cles disparus sont signales
+  // fin de tour : les fichiers modifies (git) sont rattaches aux notes lues ou ecrites ; aucun resume de fin de chat ; les fichiers cles disparus sont signales
   assert.equal(touches.length, 1)
   assert.deepEqual([touches[0].noteIds.sort(), touches[0].files], [[7, 9], ['src/Combo.ts']])
-  assert.match(touches[0].summary, /^Fait : un fichier ajoute\./)
+  assert.ok(!('summary' in touches[0]), 'pas d historique de fin de chat')
   assert.equal(r.commits.length, 1)
   // un message suivant (conversation reprise) : pas d'etat du suivi, et le contexte n'est pas renvoye tant que les titres n'ont pas change
   await chat(h, payload(bare, { prompt: 'Merci', sessionId: r.sessionId, contextHash: r.contextHash, contextAge: 1 }, { open: true }))
   const second = calls()[1]
-  assert.doesNotMatch(second.prompt, /Etat du suivi du projet/)
+  assert.doesNotMatch(second.prompt, /Avancement du projet/)
   assert.doesNotMatch(second.prompt, /CONTEXTE DU PROJET/)
   // pas de projet, ou pas de vaultApi : aucun outil vault, aucun appel
   const none = setup()
@@ -560,7 +562,8 @@ test('images generees : outils et consignes seulement si Codex est installe ET l
   const [c] = withCodex.calls()
   assert.deepEqual(c.toolNames!.filter((n) => n.startsWith('image_')), ['image_generate', 'image_reference'])
   assert.match(c.prompt, /IMAGES GENEREES \(Codex\)/)
-  assert.match(c.prompt, /Ne lance model_build qu'apres cette validation/)
+  assert.match(c.prompt, /SANS attendre de validation/)
+  assert.match(c.prompt, /Seul Meshy demande l'accord/)
   assert.ok(TOOL_ALLOW.includes('mcp__rpm__image_generate') && TOOL_ALLOW.includes('mcp__rpm__image_reference'))
   assert.ok(c.settings!.permissions.allow.includes('mcp__rpm__image_generate'))
   // le Host ne sait pas recevoir (pas d'imageApi) : rien
@@ -575,4 +578,118 @@ test('images generees : outils et consignes seulement si Codex est installe ET l
     assert.ok(!off.calls()[0].toolNames!.includes('image_generate'))
     assert.doesNotMatch(off.calls()[0].prompt, /IMAGES GENEREES/)
   }
+})
+
+test('nom du chat au premier message : choisi par l IA, garde par le Host, la branche renvoyee sert au tour ; un echec garde le titre provisoire', async () => {
+  assert.equal(cleanTitle('Titre : « Palette du lobby ».\nautre ligne'), 'Palette du lobby')
+  assert.equal(cleanTitle('**Systeme de combos**'), 'Systeme de combos')
+  assert.equal(cleanTitle('  \n '), null)
+  assert.ok(cleanTitle('mot '.repeat(30))!.length <= 60)
+
+  const bare = remote()
+  const asked: string[] = []
+  const sent: string[] = []
+  const { h, g } = setup({ nameChat: async (m) => { asked.push(m); return 'Systeme de combos' } })
+  const events: string[] = []
+  const chatTitleApi = async (t: string) => { sent.push(t); return { title: t, branch: 'ai/chat-1-systeme-de-combos' } }
+  const first = await h['ai.chat']({ ...ctx(payload(bare, { prompt: 'Ajoute des combos\n@@open\n@@write branch src/Combo.ts x\n@@commit', nameChat: true }), events), chatTitleApi }) as Record<string, any>
+  assert.deepEqual([asked.length, sent], [1, ['Systeme de combos']])
+  assert.ok(events.includes('Chat nomme : Systeme de combos'))
+  assert.equal(first.branch, 'ai/chat-1-systeme-de-combos', 'la branche ouverte et poussee porte le nom choisi')
+  assert.match(git(bare, 'branch', '--list'), /ai\/chat-1-systeme-de-combos/)
+  void g
+
+  // pas demande (chat deja nomme) : aucun appel
+  const again = setup({ nameChat: async () => { throw new Error('ne doit pas etre appele') } })
+  await again.h['ai.chat']({ ...ctx(payload(bare)), chatTitleApi })
+  // echec : avertissement, la conversation continue
+  const fail = setup({ nameChat: async () => { throw new Error('quota') } })
+  const ev: string[] = []
+  const r = await fail.h['ai.chat']({ ...ctx(payload(bare, { nameChat: true }), ev), chatTitleApi }) as Record<string, unknown>
+  assert.ok(ev.some((e) => /Nom du chat non choisi \(quota\)/.test(e)))
+  assert.equal(typeof r.text, 'string')
+})
+
+test('mode : la demande est classee (premier message, ou chat executant) ; un desaccord arrete le tour avant Claude, l utilisateur choisit', async () => {
+  const long = 'Implemente le boss en entier : ses trois attaques, ses animations et son integration dans la place'
+  const asked: string[] = []
+  const t = setup({ classify: async (m) => { asked.push(m); return { complex: true, reason: 'Plusieurs etapes lourdes.' } } })
+  const r = await run(t.h, payload(null, { prompt: long, mode: 'executant', checkMode: true }, null))
+  assert.deepEqual(r.modeCheck, { chosen: 'executant', suggested: 'orchestrateur', reason: 'Plusieurs etapes lourdes.' })
+  assert.equal(t.calls().length, 0, 'rien n est lance tant que l utilisateur n a pas choisi')
+  assert.deepEqual(asked, [long])
+
+  // accord, choix deja fait (checkMode absent), message court : Claude est lance
+  const ok = await run(t.h, payload(null, { prompt: long, mode: 'orchestrateur', checkMode: true }, null))
+  assert.equal(ok.modeCheck, undefined)
+  assert.equal(ok.mode, 'orchestrateur')
+  await run(t.h, payload(null, { prompt: long, mode: 'executant' }, null))
+  await run(t.h, payload(null, { prompt: 'continue', mode: 'executant', checkMode: true }, null))
+  assert.equal(asked.length, 2, 'ni sans verification demandee, ni pour un message court')
+  assert.equal(t.calls().length, 3)
+
+  // orchestrateur pour une petite demande : l executant est propose
+  const small = setup({ classify: async () => ({ complex: false, reason: 'Une retouche.' }) })
+  const s = await run(small.h, payload(null, { prompt: 'Rends la lame de l epee un peu plus longue et plus fine', mode: 'orchestrateur', checkMode: true }, null))
+  assert.equal(s.modeCheck.suggested, 'executant')
+
+  // classement impossible : le mode choisi est garde
+  const ev: string[] = []
+  const broken = setup({ classify: async () => { throw new Error('quota') } })
+  const b = await run(broken.h, payload(null, { prompt: long, mode: 'executant', checkMode: true }, null), ev)
+  assert.equal(b.modeCheck, undefined)
+  assert.equal(broken.calls().length, 1)
+  assert.ok(ev.some((e) => /Classement de la demande impossible \(quota\)/.test(e)))
+})
+
+test('mode : lecture du classement du petit modele', () => {
+  assert.deepEqual(parseTriage('{"complexite": "complexe", "raison": "Un systeme entier."}'), { complex: true, reason: 'Un systeme entier.' })
+  assert.deepEqual(parseTriage('Voici : {"complexite":"simple","raison":"Une question."} merci'), { complex: false, reason: 'Une question.' })
+  assert.equal(parseTriage('je ne sais pas'), null)
+  assert.equal(parseTriage('{"complexite": "moyenne"}'), null)
+})
+
+test('mode : consignes de l orchestrateur dans le contexte, regles du chat deposees pour ses sous-agents ; changer de mode renvoie le contexte', async () => {
+  const t = setup()
+  const ex = await run(t.h, payload(null, { prompt: 'Bonjour', mode: 'executant' }, null))
+  const or = await run(t.h, payload(null, { prompt: 'Bonjour', mode: 'orchestrateur' }, null))
+  const [a, b] = t.calls()
+  assert.match(a.prompt, /MODE EXECUTANT/)
+  assert.doesNotMatch(a.prompt, /MODE ORCHESTRATEUR/)
+  assert.match(b.prompt, /MODE ORCHESTRATEUR[\s\S]*_rpm\/contexte\.md/)
+  assert.notEqual(ex.contextHash, or.contextHash, 'passer en orchestrateur change le contexte : il est renvoye')
+  const file = readFileSync(join(b.dirs.atelier, '_rpm', 'contexte.md'), 'utf8')
+  assert.match(file, /\[Contexte automatique\][\s\S]*TU ES UN SOUS-AGENT/)
+  assert.doesNotMatch(file, /CHEF DE PROJET|\[Demande\]/, 'le sous-agent a les regles, pas le role de chef')
+})
+
+test('relais : taille du contexte mesuree (agent principal seul) ; au-dela du seuil, resume dans la meme conversation, la suivante en repart', async () => {
+  const t = setup()
+  const small = await run(t.h, payload(null, { prompt: 'Petit tour CTX=50000' }, null))
+  assert.equal(small.contextTokens, 50000, 'le sous-agent (999 999) est ignore')
+  assert.equal(small.relay, null)
+  assert.equal(t.calls().length, 1)
+
+  const ev: string[] = []
+  const big = await run(t.h, payload(null, { prompt: 'Gros tour CTX=200000' }, null), ev)
+  const relayCall = t.calls()[2]
+  assert.match(relayCall.prompt, /^\[Relais automatique\]/)
+  assert.equal(relayCall.args[relayCall.args.indexOf('--resume') + 1], big.sessionId, 'resume dans la conversation dont le cache est chaud')
+  assert.equal(relayCall.args[relayCall.args.indexOf('--max-turns') + 1], '4')
+  assert.equal(big.relay, 'Compte rendu : combat du boss fait, reste les animations.')
+  assert.equal(big.text, 'Fait : un fichier ajoute.', 'la reponse montree reste celle du tour')
+  assert.ok(Math.abs(big.costUsd - 0.024) < 1e-9, 'le cout du resume est compte')
+  assert.ok(ev.some((e) => /Contexte de 200k tokens/.test(e)))
+
+  // la conversation suivante (neuve) repart du compte rendu ; une conversation reprise ne le recoit pas
+  await run(t.h, payload(null, { prompt: 'La suite', relayNote: big.relay }, null))
+  assert.match(t.calls()[3].prompt, /\[Relais de la conversation precedente\]\nCompte rendu : combat du boss fait[\s\S]*La suite$/)
+  await run(t.h, payload(null, { prompt: 'La suite', relayNote: big.relay, sessionId: '11111111-2222-3333-4444-555555555555' }, null))
+  assert.doesNotMatch(t.calls()[4].prompt, /Relais de la conversation precedente/)
+
+  // seuil desactive : jamais de relais
+  const off = setup({ relayTokens: 0 })
+  const r = await run(off.h, payload(null, { prompt: 'Gros tour CTX=900000' }, null))
+  assert.equal(r.relay, null)
+  assert.equal(off.calls().length, 1)
 })

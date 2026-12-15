@@ -2,7 +2,7 @@
 // avec l'activite de l'IA (pensee, outils) et une zone de saisie avec choix du modele et de l'effort. Les fragments (liste, fil) sont aussi renvoyes par
 // l'endpoint « live » : la page se met a jour sans rechargement.
 import { isInline, type Attachment } from './attachments.ts'
-import { DEFAULT_TITLE, EFFORTS, MAX_FOLDER_NAME, MAX_PROMPT, MAX_TITLE, MODELS, type Chat, type ChatFolder, type ChatMessage, type ChatState } from './chats.ts'
+import { AGENT_MODES, DEFAULT_TITLE, modeLabel, type AgentMode, EFFORTS, MAX_FOLDER_NAME, MAX_PROMPT, MAX_TITLE, MODELS, type Chat, type ChatFolder, type ChatMessage, type ChatState } from './chats.ts'
 import { renderMarkdown } from './markdown.ts'
 import { generatedGalleryHtml } from './generated-views.ts'
 import type { GeneratedRow } from './generated.ts'
@@ -101,6 +101,8 @@ export function chatListHtml(o: { project: Project; chats: Chat[]; folders: Chat
   <div class="chat-tree">${folders}${rootBlock}</div>`
 }
 
+/** « 42k », « 1,2M » : une taille de contexte en tokens. */
+export const kTokens = (n: number) => (n >= 1_000_000 ? `${(n / 1_000_000).toFixed(1).replace('.', ',')}M` : `${Math.max(1, Math.round(n / 1000))}k`)
 const money = (n: number | null | undefined) => (typeof n === 'number' ? `${n.toFixed(n < 0.1 ? 3 : 2)} $` : '')
 /** Cout estime cumule des reponses d'un chat (estimation du CLI : sur abonnement, ce sont les limites d'usage qui sont consommees, pas ces dollars). */
 export const chatCostLabel = (messages: ChatMessage[]): string => {
@@ -199,21 +201,51 @@ function developPatchHtml(p: DevelopPatch, chatUrl: string, csrf: string | undef
   </div>`
 }
 
-function assistantHtml(m: ChatMessage, events: JobEvent[], previews: PreviewRow[] | undefined, models: ModelRow[] | undefined, generated: GeneratedRow[] | undefined, test?: PlaceTest, patches?: DevelopPatch[], chatUrl = '', csrf?: string) {
+/** Taille maximale d'une page ```rpm-page (au-dela, elle n'est pas affichee). */
+export const MAX_PAGE_BYTES = 40 * 1024
+export const MAX_PAGES_PER_MESSAGE = 6
+
+/** Carte d'un bloc ```rpm-page : la page de l'IA dans un cadre ISOLE (sans origine, sans reseau ; voir la route .../pages/:n de chat-routes.ts). */
+function pageBlockHtml(chatUrl: string, messageId: number, n: number, raw: string): string {
+  const ent: Record<string, string> = { amp: '&', quot: '"', lt: '<', gt: '>', '#39': "'", apos: "'" }
+  const title = (/<title[^>]*>([^<]{1,120})<\/title>/i.exec(raw)?.[1] ?? '').replace(/&(amp|quot|lt|gt|#39|apos);/g, (_, k: string) => ent[k]).replace(/\s+/g, ' ').trim() || 'Page'
+  if (n >= MAX_PAGES_PER_MESSAGE) return `<div class="ui-preview unavailable"><p class="muted small">Page non affichee : ${MAX_PAGES_PER_MESSAGE} pages par reponse au plus.</p></div>`
+  if (Buffer.byteLength(raw) > MAX_PAGE_BYTES) return `<div class="ui-preview unavailable"><p class="muted small">Page « ${esc(title)} » non affichee : plus de ${MAX_PAGE_BYTES / 1024} Ko.</p></div>`
+  const src = esc(`${chatUrl}/messages/${messageId}/pages/${n}`)
+  return `<div class="ui-preview page-embed">
+    <div class="ui-preview-head"><strong>${esc(title)}</strong><a href="${src}" target="_blank" rel="noopener" class="small">Ouvrir dans un onglet</a></div>
+    <iframe src="${src}" sandbox="allow-scripts" loading="lazy" referrerpolicy="no-referrer" title="${esc(title)}" data-page-embed></iframe>
+  </div>`
+}
+
+/** Verification du mode : deux boutons (garder le mode choisi ou prendre celui propose), puis la demande est lancee. Seulement sur la derniere reponse. */
+function modeChoiceHtml(m: ChatMessage, chatUrl: string, csrf: string | undefined, last: boolean) {
+  const c = m.details?.modeCheck
+  if (!c || c.resolved || !last || !csrf) return ''
+  const form = (mode: AgentMode, label: string, cls: string, confirm?: string) => `<form method="post" action="${chatUrl}/mode-choice" data-act="mode-choice"${confirm ? ` data-confirm="${esc(confirm)}"` : ''}>${csrfField(csrf)}<input type="hidden" name="message" value="${m.id}"><input type="hidden" name="mode" value="${mode}"><button type="submit" class="${cls}">${label}</button></form>`
+  const lock = "Le mode orchestrateur est definitif pour ce chat : il ne pourra plus repasser en executant."
+  return `<div class="mode-choice">${form(c.suggested, `Passer en ${modeLabel(c.suggested)} et lancer`, 'primary', c.suggested === 'orchestrateur' ? lock : undefined)}${form(c.chosen, `Garder ${modeLabel(c.chosen)} et lancer`, 'ghost')}</div>`
+}
+
+function assistantHtml(m: ChatMessage, events: JobEvent[], previews: PreviewRow[] | undefined, models: ModelRow[] | undefined, generated: GeneratedRow[] | undefined, test?: PlaceTest, patches?: DevelopPatch[], chatUrl = '', csrf?: string, last = false) {
   const activity = activityHtml(m, events)
   let body = ''
   if (m.status === 'pending') {
     const running = m.job_status === 'running'
     body = `<div class="live-line">${dot(running ? 'running' : 'queued')}<span>${running ? "L'IA travaille…" : "En attente d'un Worker disponible…"}</span></div>`
+  } else if (m.status === 'done' && m.details?.modeCheck) {
+    body = `<div class="answer md">${renderMarkdown(m.content)}</div>${modeChoiceHtml(m, chatUrl, csrf, last)}`
   } else if (m.status === 'done') {
     const d = m.details
     const meta = d ? [
       d.commits?.length ? `${d.commits.length} commit${d.commits.length > 1 ? 's' : ''}` : 'aucune modification',
       d.commits?.length ? (d.pushed ? 'pousse sur GitHub' : '<span class="warn-text">non pousse</span>') : '',
       duration(d.durationMs), money(d.costUsd),
+      typeof d.contextTokens === 'number' ? `<span title="Taille du contexte de la conversation a la fin de cette reponse (tout est relu a chaque etape de l'IA)">contexte ${kTokens(d.contextTokens)}</span>` : '',
+      d.relayed ? `<span title="Contexte devenu trop gros : la conversation a ete resumee, la prochaine reponse repart d'un contexte neuf avec ce resume">conversation relayee</span>` : '',
       d.limit ? `<span class="warn-text" title="La reponse a ete interrompue pour controler la consommation : ecris « continue » pour poursuivre.">${d.limit === 'turns' ? 'limite de tours atteinte' : 'plafond de cout atteint'}</span>` : '',
     ].filter(Boolean) : []
-    body = `<div class="answer md">${renderMarkdown(m.content, { uiBlock: (n) => uiBlockHtml(n, previews), modelBlock: (n) => modelBlockHtml(n, models) })}</div>
+    body = `<div class="answer md">${renderMarkdown(m.content, { uiBlock: (n) => uiBlockHtml(n, previews), modelBlock: (n) => modelBlockHtml(n, models), pageBlock: (n, raw) => pageBlockHtml(chatUrl, m.id, n, raw) })}</div>
     ${d ? `<div class="reply-meta">${meta.map((x) => `<span>${x}</span>`).join('<span aria-hidden="true">·</span>')}<span class="stamp">${esc(ago(m.created_at))}</span></div>
     ${d.pushError ? alert(`Push impossible : ${d.pushError}`) : ''}
     ${d.commits?.length ? `<ul class="commits">${d.commits.map((c) => `<li><code>${esc(c)}</code></li>`).join('')}</ul>` : ''}
@@ -251,10 +283,10 @@ export function threadHtml(o: { files: Map<number, Attachment[]>; chatUrl: strin
     parts.push(`<div class="hello"><h2>Que veux-tu faire ?</h2>
       <p>Discute, demande une <strong>idee d'interface</strong> (l'IA te propose un visuel dans son atelier, tu valides avant qu'elle l'integre) ou une <strong>modification du projet</strong> (elle ouvre sa branche et te montre le resultat).</p></div>`)
   }
-  for (const m of o.messages) {
+  for (const [i, m] of o.messages.entries()) {
     parts.push(m.role === 'user'
       ? `<div class="msg user" id="m${m.id}"><div class="bubble">${filesHtml(o.files.get(m.id), o.chatUrl)}${esc(m.content)}</div></div>`
-      : assistantHtml(m, m.job_id ? (o.events.get(m.job_id) ?? []) : [], m.job_id ? o.previews.get(m.job_id) : undefined, m.job_id ? o.models.get(m.job_id) : undefined, m.job_id ? o.generated?.get(m.job_id) : undefined, m.job_id ? o.placeTests?.get(m.job_id) : undefined, m.job_id ? o.patches?.get(m.job_id) : undefined, o.chatUrl, o.csrf))
+      : assistantHtml(m, m.job_id ? (o.events.get(m.job_id) ?? []) : [], m.job_id ? o.previews.get(m.job_id) : undefined, m.job_id ? o.models.get(m.job_id) : undefined, m.job_id ? o.generated?.get(m.job_id) : undefined, m.job_id ? o.placeTests?.get(m.job_id) : undefined, m.job_id ? o.patches?.get(m.job_id) : undefined, o.chatUrl, o.csrf, i === o.messages.length - 1))
   }
   return `<div class="thread">${parts.join('\n')}</div>`
 }
@@ -276,9 +308,23 @@ const switchBar = `<button class="switch-bar" type="button" data-switch aria-lab
 export function chatMetaHtml(o: { project: Project; chat: Chat; messages: ChatMessage[]; lease?: ChatPageData['lease'] }) {
   const p = o.project
   const c = o.chat
-  return `<span class="chip chat-cost" title="Cout estime cumule des reponses de ce chat (estimation du CLI Claude Code ; sur abonnement, ce sont tes limites d'usage qui sont consommees)"${chatCostLabel(o.messages) ? '' : ' hidden'}>${esc(chatCostLabel(o.messages))}</span>${c.branch_open
+  const ctxChip = typeof c.context_tokens === 'number'
+    ? `<span class="chip${c.context_tokens >= 150_000 ? ' warn' : ''}" title="Taille du contexte de la conversation au dernier tour : tout est relu a chaque etape de l'IA. Au-dela d'environ 150k, elle est resumee et repart d'un contexte neuf.${c.relay_count ? ` Relais deja faits : ${c.relay_count}.` : ''}">Contexte ${kTokens(c.context_tokens)}</span>`
+    : c.relay_note ? `<span class="chip" title="La conversation a ete resumee : la prochaine reponse repart d'un contexte neuf avec ce resume.">Contexte relaye</span>` : ''
+  const modeChip = `<span class="chip${c.agent_mode === 'orchestrateur' ? ' accent' : ''} chat-mode" title="${esc(AGENT_MODES.find((x) => x.value === c.agent_mode)!.hint)}">${modeLabel(c.agent_mode)}</span>`
+  return `${modeChip}${ctxChip}<span class="chip chat-cost" title="Cout estime cumule des reponses de ce chat (estimation du CLI Claude Code ; sur abonnement, ce sont tes limites d'usage qui sont consommees)"${chatCostLabel(o.messages) ? '' : ' hidden'}>${esc(chatCostLabel(o.messages))}</span>${c.branch_open
             ? `<span class="chip" title="Branche de travail du projet, ouverte par l'IA">${I.branch}${esc(c.branch)}</span>`
             : '<span class="chip accent" title="Dossier libre de ce chat : l\'IA y discute et y imagine des interfaces. Aucune branche, rien n\'est pousse sur GitHub tant que le projet n\'est pas modifie.">Atelier</span>'}${c.merged_pr && c.merged_url ? `<a class="chip ok" href="${esc(c.merged_url)}" target="_blank" rel="noopener" title="Derniere fusion dans la branche principale (${c.merged_method === 'squash' ? "squash : la prochaine modification repartira d'une nouvelle branche" : 'merge commit'})">Merge · PR #${c.merged_pr}</a>` : ''}${c.three_d ? `<span class="chip accent" title="Modifications 3D : quand l'IA libere sa place de test, l'etat de la place est sauvegarde dans Template.rbxl sur sa branche (sa prochaine place repartira de cet etat au lieu de DEVELOP).">Modifications 3D</span>` : ''}${o.lease ? `<a class="chip${o.lease.state === 'testing' ? ' accent' : ''}" href="/projects/${p.id}" title="${o.lease.state === 'testing' ? "Place de test a tester : l'IA a fini ses modifications (place " + o.lease.placeId + ')' : "Place de test sur laquelle l'IA travaille (place " + o.lease.placeId + ')'}">${o.lease.state === 'testing' ? 'A tester' : 'Place'} : ${esc(o.lease.label)}</a>` : ''}${c.worker_name ? `<span class="chip" title="Worker qui detient ce chat">${I.worker}${esc(c.worker_name)}</span>` : ''}`
+}
+
+/**
+ * Choix du mode de l'agent : libre avant le premier message ; ensuite executant -> orchestrateur seulement (avec confirmation, voir public/chat.js),
+ * et un orchestrateur qui a travaille est fige (liste desactivee : rien n'est envoye, le Host garde le mode).
+ */
+function modeSelect(c: Chat) {
+  const locked = c.agent_mode === 'orchestrateur' && c.work_count > 0
+  const confirm = c.work_count > 0 ? ` data-confirm-orch="Passer ce chat en mode orchestrateur ? C'est definitif : il ne pourra plus repasser en executant."` : ''
+  return `<select name="mode" aria-label="Mode de l'agent" title="${esc(AGENT_MODES.map((x) => `${x.label} : ${x.hint}`).join('\n'))}${locked ? "\nCe chat est en orchestrateur : c'est definitif." : ''}" data-mode="${c.agent_mode}"${confirm}${locked ? ' disabled' : ''}>${AGENT_MODES.map((x) => `<option value="${x.value}"${c.agent_mode === x.value ? ' selected' : ''}>${esc(x.label)}</option>`).join('')}</select>`
 }
 
 export function chatPaneHtml(o: ChatPageData & { csrf: string }) {
@@ -345,6 +391,7 @@ export function chatPaneHtml(o: ChatPageData & { csrf: string }) {
             <button class="libpick ghost" type="button" data-picker="${base}/library-picker" aria-label="Joindre depuis la bibliotheque" title="Joindre une image ou un modele 3D de ta bibliotheque">${I.library}</button>
             ${select('model', 'Modele', MODELS, c.model)}
             ${select('effort', 'Effort de reflexion', EFFORTS, c.effort)}
+            ${modeSelect(c)}
             <span class="spacer"></span>
             <span class="hintline">Entree pour envoyer · Maj+Entree : nouvelle ligne</span>
             <button class="send primary" type="submit" aria-label="Envoyer"${o.pending ? ' disabled' : ''}>${I.send}</button>

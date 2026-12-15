@@ -30,6 +30,23 @@ export interface MarkdownOptions {
   uiBlock?: (n: number, raw: string) => string
   /** Rendu des blocs ```rpm-model (modeles 3D) : meme principe, rang compte a part. */
   modelBlock?: (n: number, raw: string) => string
+  /** Rendu des blocs ```rpm-page (page HTML autonome ecrite par l'IA, affichee dans un cadre isole) : meme principe, rang compte a part (voir pageBlocks). */
+  pageBlock?: (n: number, raw: string) => string
+}
+
+/** Contenu des blocs ```rpm-page d'un texte, dans l'ordre : meme balayage que renderMarkdown (blocs de premier niveau), donc meme numerotation. */
+export function pageBlocks(src: string): string[] {
+  const lines = String(src).replace(/\r\n?/g, '\n').split('\n')
+  const out: string[] = []
+  for (let i = 0; i < lines.length; i++) {
+    const fence = /^```([\w+-]*)[ \t]*$/.exec(lines[i])
+    if (!fence) continue
+    const code: string[] = []
+    i++
+    while (i < lines.length && !/^```[ \t]*$/.test(lines[i])) code.push(lines[i++])
+    if (fence[1] === 'rpm-page') out.push(code.join('\n'))
+  }
+  return out
 }
 
 export function renderMarkdown(src: string, opts: MarkdownOptions = {}): string {
@@ -38,6 +55,7 @@ export function renderMarkdown(src: string, opts: MarkdownOptions = {}): string 
   let i = 0
   let uiN = 0
   let modelN = 0
+  let pageN = 0
   const startsBlock = (l: string) => /^(```|#{1,6}\s|\s*[-*+]\s|\s*\d+[.)]\s|>\s?|\s*---+\s*$)/.test(l)
 
   while (i < lines.length) {
@@ -52,6 +70,7 @@ export function renderMarkdown(src: string, opts: MarkdownOptions = {}): string 
       i++ // fence fermante (absente : le bloc va jusqu'a la fin)
       if (fence[1] === 'rpm-ui' && opts.uiBlock) { out.push(opts.uiBlock(uiN++, code.join('\n'))); continue }
       if (fence[1] === 'rpm-model' && opts.modelBlock) { out.push(opts.modelBlock(modelN++, code.join('\n'))); continue }
+      if (fence[1] === 'rpm-page' && opts.pageBlock) { out.push(opts.pageBlock(pageN++, code.join('\n'))); continue }
       out.push(`<pre class="code md-code"><code>${esc(code.join('\n'))}</code></pre>`)
       continue
     }

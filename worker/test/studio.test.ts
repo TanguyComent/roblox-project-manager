@@ -208,3 +208,24 @@ test('bridge Rojo : code Luau appele via execute_luau, lecture de la reponse', a
   assert.equal(ensureRojoPlugin({ bundledDir: join(root, 'rien'), pluginsDir }).status, 'missing')
   assert.ok(existsSync(join(pluginsDir, PLUGIN_FILE)))
 })
+
+test("ouverture : le registre pointe vers un Studio supprime par une mise a jour -> le Studio installe le plus recent est lance", async () => {
+  const m = machine({ readyAfter: 2 })
+  const NEW = 'C:\\Roblox\\Versions\\v9\\RobloxStudioBeta.exe'
+  const runner: StudioRunner = { ...m.runner, exists: (p) => p !== EXE, installed: () => [NEW] }
+  const logs: string[] = []
+  const studio = createStudio({ platform: 'win32', runner, mcp: m.mcp, sleep: m.sleep, pollMs: 1, log: (t) => logs.push(t) })
+  const r = await studio.open(PLACE, '1')
+  assert.equal(r.instanceId, 'agent')
+  assert.equal(m.log[0], `launch ${NEW} ${studioUrl(PLACE, '1')}`)
+  assert.ok(logs.some((l) => l.includes('Studio supprime')), 'le Worker le signale')
+})
+
+test("ouverture : un lancement sans processus (exe introuvable) echoue tout de suite au lieu d'attendre", async () => {
+  const m = machine({ readyAfter: 2 })
+  let slept = 0
+  const runner: StudioRunner = { ...m.runner, launch: () => undefined }
+  const studio = createStudio({ platform: 'win32', runner, mcp: m.mcp, sleep: async () => { slept++ }, pollMs: 1 })
+  await assert.rejects(studio.open(PLACE, '1'), /n'a pas pu etre lance/)
+  assert.equal(slept, 0)
+})

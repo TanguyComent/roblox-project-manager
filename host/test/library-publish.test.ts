@@ -11,6 +11,8 @@ import { autoPublishOf, publishImages, publishTargets, syncPublishing, targetFor
 import { createProject } from '../src/projects.ts'
 import { createRobloxClient, RobloxError, type AssetOperation, type ImageUpload } from '../src/roblox.ts'
 import { createWorker, markJobRunning } from '../src/workers.ts'
+import { addGenerated, getGenerated } from '../src/generated.ts'
+import { readImage } from '../src/library.ts'
 import { ORIGIN, client, csrfOf, registerAndEnable } from './helpers.ts'
 
 config.dataDir = mkdtempSync(join(tmpdir(), 'rpm-pub-data-'))
@@ -145,7 +147,7 @@ test('publication : moderation en cours puis approuvee, refusee, erreur, suivi a
   assert.equal((await publishImages(t.c.db, ok, t.userId, [c2], t.target(), 'manuel', noWait))[0].status, 'published')
 })
 
-test('publication : refus clairs (permission, format, image non triee), image identique reutilisee', async () => {
+test('publication : refus clairs (permission, format), image non triee publiee aussi, image identique reutilisee', async () => {
   const noScope = await setup({ scopes: [{ name: 'universe-places', operations: ['write'], userIds: [], groupIds: [], universeIds: [] }] })
   const x = await noScope.add('x.png')
   const rx = fakeAssets()
@@ -160,16 +162,16 @@ test('publication : refus clairs (permission, format, image non triee), image id
   const pending = await t.add('p.png', { status: 'pending' })
   const r = await publishImages(t.c.db, roblox, t.userId, [webp, pending, 'f'.repeat(32)], t.target(), 'manuel', noWait)
   assert.match(r[0].error!, /n'accepte pas le format WEBP/)
-  assert.match(r[1].error!, /pas encore triee/)
+  assert.equal(r[1].status, 'published', 'pas besoin d attendre le tri')
   assert.match(r[2].error!, /introuvable/)
-  assert.equal(roblox.uploads.length, 0)
+  assert.equal(roblox.uploads.length, 1)
 
   // meme contenu : un seul envoi
   const one = await t.add('un.png', {}, PNG('same'))
   const two = await t.add('deux.png', {}, PNG('same'))
   const rr = await publishImages(t.c.db, roblox, t.userId, [one, two], t.target(), 'manuel', noWait)
   assert.deepEqual(rr.map((x) => [x.status, x.reference]), [['published', 'rbxassetid://777'], ['published', 'rbxassetid://777']])
-  assert.equal(roblox.uploads.length, 1, 'meme empreinte : pas de second envoi')
+  assert.equal(roblox.uploads.length, 2, 'meme empreinte : pas de second envoi')
 })
 
 test('cibles : projet sans compte Roblox, choix de la publication manuelle', async () => {
@@ -220,9 +222,15 @@ test('route Worker de publication : chat en cours, reglage, images generees, rem
   assert.equal((await call([a], 'rpmw_' + 'x'.repeat(43))).status, 403)
   assert.equal((await call([])).status, 400)
   assert.equal((await call(['pas-un-id'])).status, 400)
-  // sans Roblox joignable dans ce test, une image eligible echoue proprement ; on verifie surtout les cas « a confirmer »
-  const r = (await (await call([gen])).json()) as { results: { id: string; status: string }[] }
-  assert.deepEqual(r.results, [{ id: gen, status: 'needs-confirmation', reference: null, error: null }])
+  // sans Roblox joignable dans ce test, une image eligible echoue proprement A L'ENVOI : une image generee par une IA n'attend plus de confirmation
+  const r = (await (await call([gen])).json()) as { results: { id: string; status: string; error: string | null }[] }
+  assert.deepEqual(r.results.map((x) => [x.id, x.status]), [[gen, 'failed']])
+  assert.match(r.results[0].error ?? '', /Envoi refuse/)
+  // une image generee DANS LE CHAT (pas encore dans la bibliotheque) y entre d'office ; le resultat garde son identifiant
+  const g = addGenerated(t.c.db, t.userId, { jobId: job, chatId: chat.id, prompt: 'icone', data: readImage(a)! })
+  const rg = (await (await call([g.id])).json()) as { results: { id: string; status: string }[] }
+  assert.deepEqual(rg.results.map((x) => [x.id, x.status]), [[g.id, 'failed']])
+  assert.ok(getGenerated(t.c.db, t.userId, g.id)!.library_id, 'ajoutee a la bibliotheque')
   t.c.db.prepare('INSERT INTO library_settings (user_id, auto_publish) VALUES (?, 0) ON CONFLICT(user_id) DO UPDATE SET auto_publish = 0').run(t.userId)
   const off = (await (await call([a])).json()) as { results: { status: string }[] }
   assert.equal(off.results[0].status, 'needs-confirmation', 'reglage desactive : confirmation par l utilisateur')

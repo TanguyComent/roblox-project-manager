@@ -73,11 +73,12 @@ function fakePlaces() {
   const log: string[] = []
   const saved = new Map<string, Buffer>([['9100000002', place('develop')]]) // DEVELOP
   const published = new Map<string, Buffer>()
-  const state = { busy: 0 } // nombre de publications refusees (« Server is busy ») avant d'accepter
+  const state = { busy: 0, open: new Set<string>(), last: '' } // busy : publications refusees (« Server is busy ») avant d'accepter ; open : places ou un Studio reste ouvert (toujours refusees)
   const c: Places = {
     async downloadPlace(_k, id) { log.push(`download ${id}`); return saved.get(id) ?? place(`bench ${id}`) },
-    async publishPlace(_k, id, data) { log.push(`publish ${id}`); published.set(id, data); return { operationId: 'op' } },
+    async publishPlace(_k, id, data) { log.push(`publish ${id}`); state.last = id; if (!state.open.has(id)) published.set(id, data); return { operationId: 'op' } },
     async getPlaceOperation(): Promise<PlaceOperation> {
+      if (state.open.has(state.last)) return { done: true, version: null, published: false, error: 'Save failed. Server is busy.' }
       if (state.busy > 0) { state.busy--; return { done: true, version: null, published: false, error: 'Save failed. Server is busy.' } }
       return { done: true, version: '4', published: true, error: null }
     },
@@ -145,6 +146,30 @@ test('API : Template.rbxl publie tel quel ; plus de place disponible ; fichier r
   assert.equal(full.status, 409)
   assert.match(String((await json(full)).error), /Aucune place de test disponible \(1 au total/)
   assert.equal((await b.lease(Buffer.from('pas une place'))).status, 400)
+})
+
+test('API : une place ou Studio est encore ouvert est sautee : la place libre suivante est prise', async () => {
+  const t = await setup(['9100000003', '9100000004', '9100000005'])
+  t.places.state.open.add('9100000003')
+  const a = t.chatFor('Combat')
+  const j = await json(await a.lease())
+  assert.deepEqual([j.placeId, j.label, j.status, j.skipped], ['9100000004', 'Bench 2', 'published', ['Bench 1']])
+  assert.deepEqual(t.places.log, ['download 9100000002', 'publish 9100000003', 'publish 9100000004'], 'DEVELOP telecharge une fois, Bench 1 essayee une seule fois')
+  assert.equal(leaseOfChat(t.c.db, a.chat.id)!.experience.label, 'Bench 2')
+  // Bench 1 reste libre pour un autre chat
+  t.places.state.open.clear()
+  assert.equal((await json(await t.chatFor('Autre').lease())).label, 'Bench 1')
+})
+
+test('API : toutes les places libres refusees : on attend la premiere', async () => {
+  const t = await setup()
+  t.places.state.open.add('9100000003').add('9100000004')
+  const a = t.chatFor('Combat')
+  const r = await a.lease()
+  assert.equal(r.status, 502)
+  assert.match(String((await json(r)).error), /Bench 1 impossible .*Roblox refusait aussi : Bench 2/)
+  assert.equal(leaseOfChat(t.c.db, a.chat.id), undefined)
+  assert.ok(t.places.log.filter((l) => l === 'publish 9100000003').length > 2, 'la premiere place est reessayee')
 })
 
 test('API : une publication toujours refusee ne garde pas la place', async () => {

@@ -14,7 +14,7 @@ import type { Db } from './db.ts'
 import { leaseOfChat, leasePlaceId, recordPlaceTest, releaseChatLease, reserveBench, isThreeD, setLeaseState, setLeaseTarget, setThreeD, type LeaseSource } from './place-leases.ts'
 import { listSlots, placeForSlot } from './slots.ts'
 import { LOCK_MS, MAX_SCRIPT, MAX_TITLE, beginApply, finishApply, proposePatch } from './develop-patches.ts'
-import { publishWhenFree } from './place-publish.ts'
+import { isBusy, publishPlaceFile, publishWhenFree } from './place-publish.ts'
 import { listExperiences, type Experience, type Project } from './projects.ts'
 import { getAccount, usableKey } from './roblox-accounts.ts'
 import type { RobloxClient } from './roblox.ts'
@@ -96,21 +96,39 @@ export function leaseRoutes(app: Hono<Env>, ctx: Ctx) {
     const key = keyOf(w.userId, w.project)
     if (typeof key !== 'string') return c.json(key, 409)
 
-    const got = reserveBench(db, w.project.id, w.chatId, source)
-    if (!got) return c.json({ error: `Aucune place de test disponible (${benches.length} au total : en travail ou en test). Demande a l'utilisateur d'en liberer une ou d'ajouter un banc d'essai.` }, 409)
-    const target = (slot ? placeForSlot(db, got.id, slot) : null) ?? got.place_id
-    setLeaseTarget(db, w.chatId, slot, target)
-    const undo = () => db.prepare('DELETE FROM place_leases WHERE experience_id = ? AND chat_id = ?').run(got.id, w.chatId)
-    let data: Buffer = body
-    if (source === 'develop') {
-      try { data = await roblox.downloadPlace(key, String(developPlace)) } catch (e) {
-        undo()
-        return c.json({ error: `Recuperation de la place DEVELOP${slot ? ` (${slot})` : ''} impossible : ${e instanceof Error ? e.message : 'erreur Roblox'}` }, 502)
+    // Une place sur laquelle un Studio est encore ouvert est refusee par Roblox (« Server is busy ») : on passe a la place libre suivante.
+    // Si toutes les places libres sont dans ce cas, on attend que la premiere se libere (Studio ferme depuis peu : Roblox met jusqu'a ~3 min a le voir).
+    let data: Buffer | null = source === 'develop' ? null : body
+    const busy: Experience[] = []
+    let got: Experience | null = null
+    let target = 0
+    let r: Awaited<ReturnType<typeof publishWhenFree>> | null = null
+    for (let wait = false; ;) {
+      got = reserveBench(db, w.project.id, w.chatId, source, Date.now(), wait ? [] : busy.map((e) => e.id))
+      if (!got) {
+        if (busy.length && !wait) { wait = true; continue }
+        return c.json({ error: `Aucune place de test disponible (${benches.length} au total : en travail ou en test). Demande a l'utilisateur d'en liberer une ou d'ajouter un banc d'essai.` }, 409)
       }
+      const bench = got
+      target = (slot ? placeForSlot(db, bench.id, slot) : null) ?? bench.place_id
+      setLeaseTarget(db, w.chatId, slot, target)
+      const undo = () => db.prepare('DELETE FROM place_leases WHERE experience_id = ? AND chat_id = ?').run(bench.id, w.chatId)
+      if (!data) {
+        try { data = await roblox.downloadPlace(key, String(developPlace)) } catch (e) {
+          undo()
+          return c.json({ error: `Recuperation de la place DEVELOP${slot ? ` (${slot})` : ''} impossible : ${e instanceof Error ? e.message : 'erreur Roblox'}` }, 502)
+        }
+      }
+      r = wait ? await publishWhenFree(roblox, key, String(target), data, ctx.publishOpts) : await publishPlaceFile(roblox, key, String(target), data, ctx.publishOpts)
+      if (!wait && isBusy(r)) { undo(); busy.push(bench); continue }
+      if (r.status === 'failed') {
+        undo()
+        const skipped = busy.filter((e) => e.id !== bench.id).map((e) => e.label)
+        return c.json({ error: `Publication sur ${bench.label} impossible : ${r.error}${skipped.length ? ` (Roblox refusait aussi : ${skipped.join(', ')})` : ''}` }, 502)
+      }
+      break
     }
-    const r = await publishWhenFree(roblox, key, String(target), data, ctx.publishOpts)
-    if (r.status === 'failed') { undo(); return c.json({ error: `Publication sur ${got.label} impossible : ${r.error}` }, 502) }
-    return c.json(leaseJson(got, target, source, { slot, status: r.status, version: r.status === 'published' ? r.version : null, robloxUserId: studioUser(w.userId, w.project) }))
+    return c.json(leaseJson(got, target, source, { slot, status: r.status, version: r.status === 'published' ? r.version : null, skipped: busy.filter((e) => e.id !== got.id).map((e) => e.label), robloxUserId: studioUser(w.userId, w.project) }))
   })
 
   app.get('/api/worker/place-snapshot', async (c) => {

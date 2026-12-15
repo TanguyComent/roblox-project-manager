@@ -43,13 +43,14 @@ export function leaseOfChat(db: Db, chatId: number): (Lease & { experience: Expe
 
 /**
  * Reserve une place disponible pour le chat et la passe en working (avant la publication : deux chats ne peuvent pas prendre la meme).
- * null : aucune place disponible.
+ * null : aucune place disponible. skip : places a eviter (deja essayees : Roblox les refuse, un Studio y est encore ouvert).
  */
-export function reserveBench(db: Db, projectId: number, chatId: number, source: LeaseSource, now = Date.now()): Experience | null {
+export function reserveBench(db: Db, projectId: number, chatId: number, source: LeaseSource, now = Date.now(), skip: number[] = []): Experience | null {
   db.exec('BEGIN IMMEDIATE')
   try {
     dropStale(db, projectId)
-    const free = db.prepare(`SELECT e.* FROM experiences e WHERE e.project_id = ? AND e.kind = 'bench' AND NOT EXISTS (SELECT 1 FROM place_leases l WHERE l.experience_id = e.id) ORDER BY e.id LIMIT 1`).get(projectId) as unknown as Experience | undefined
+    const ids = skip.filter(Number.isInteger)
+    const free = db.prepare(`SELECT e.* FROM experiences e WHERE e.project_id = ? AND e.kind = 'bench' AND NOT EXISTS (SELECT 1 FROM place_leases l WHERE l.experience_id = e.id)${ids.length ? ` AND e.id NOT IN (${ids.join(',')})` : ''} ORDER BY e.id LIMIT 1`).get(projectId) as unknown as Experience | undefined
     if (free) db.prepare("INSERT INTO place_leases (experience_id, chat_id, state, source, leased_at, updated_at) VALUES (?, ?, 'working', ?, ?, ?)").run(free.id, chatId, source, now, now)
     db.exec('COMMIT')
     return free ?? null

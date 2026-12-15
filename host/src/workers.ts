@@ -162,7 +162,8 @@ export const markJobRunning = (db: Db, jobId: number, workerId: number) => {
   db.prepare(`UPDATE jobs SET status = 'running', worker_id = ?, started_at = ? WHERE id = ? AND status = 'queued'`).run(workerId, now(), jobId)
 }
 
-const MAX_RESULT = 64_000
+// resultat d'une tache (texte de la reponse, avec ses pages rpm-page, diff...) : sous la taille d'un message WebSocket (1 Mo)
+const MAX_RESULT = 400_000
 export function finishJob(db: Db, jobId: number, status: Exclude<JobStatus, 'queued' | 'running'>, result?: unknown, error?: string) {
   let json = result === undefined ? null : JSON.stringify(result)
   if (json && json.length > MAX_RESULT) json = JSON.stringify({ truncated: true, preview: json.slice(0, MAX_RESULT - 100) })

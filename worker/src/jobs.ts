@@ -27,6 +27,8 @@ export interface JobContext {
   meshyApi?: import('./meshy-tools.ts').MeshyApi
   /** Places de test du projet (outil test_place) : location, etat 3D, liberation. */
   placesApi?: import('./place-tools.ts').PlacesApi
+  /** Premier message d'un chat : enregistre le nom choisi par l'IA ; le Host renvoie le titre et la branche du chat (a utiliser pour ce tour). */
+  chatTitleApi?(title: string): Promise<{ title: string; branch: string }>
   uploadPreview?(dir: string | null, meta: import('./preview.ts').PreviewMeta): Promise<string>
 }
 export type JobHandler = (ctx: JobContext) => Promise<unknown>

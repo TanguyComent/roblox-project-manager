@@ -26,6 +26,7 @@ type Payload = {
   project: { slug: string; url: string; branch: string; base: string | null; open: boolean } | null
   atelier: { url: string; base: string | null } | null
   contextHash?: string | null; contextAge?: number
+  mode?: string; checkMode?: boolean; contextTokens?: number | null; relayNote?: string | null
 }
 
 async function setup(repo: string | null = 'acme/jeu') {
@@ -52,8 +53,13 @@ async function setup(repo: string | null = 'acme/jeu') {
     if (p.prompt.includes('SLOW')) {
       await new Promise<void>((resolve, reject) => { const t = setTimeout(resolve, 30_000); signal.addEventListener('abort', () => { clearTimeout(t); reject(new JobCancelled()) }) })
     }
+    // verification du mode : « COMPLEXE » dans un chat executant (ou « PETIT » en orchestrateur) arrete le tour avant Claude, comme le vrai Worker
+    const wrong = (p.prompt.includes('COMPLEXE') && p.mode === 'executant') || (p.prompt.includes('PETIT') && p.mode === 'orchestrateur')
+    if (p.checkMode && wrong) return { text: '', chatId: p.chatId, modeCheck: { chosen: p.mode, suggested: p.mode === 'executant' ? 'orchestrateur' : 'executant', reason: 'Plusieurs <b>etapes</b>.' } }
     n++
+    const size = /CTX=(\d+)/.exec(p.prompt)
     return {
+      mode: p.mode, contextTokens: size ? Number(size[1]) : null, relay: size && Number(size[1]) >= 150_000 ? `Resume du tour ${n}` : null,
       text: `Reponse ${n} <b>gras</b>`, sessionId: 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee', costUsd: 0.0123, durationMs: 4200, turns: 2,
       project: p.project?.slug ?? null, branch: p.project && (p.project.open || p.prompt.includes('OUVRE')) ? p.project.branch : null, branchOpened: !!p.project && !p.project.open && p.prompt.includes('OUVRE'),
       // comme le vrai Worker : le contexte n'est renvoye qu'au demarrage, s'il change, ou tous les 10 messages
@@ -765,5 +771,119 @@ test('changer de chat : les plus recemment crees d abord, 20 au plus, filtre par
     assert.equal((await get('inexistant')).chats.length, 0)
     t.c.db.prepare("INSERT INTO chat_messages (chat_id, role, content, status, created_at) VALUES (?, 'user', 'parle moi du dragon', 'done', 1)").run(made[7].id)
     assert.deepEqual((await get('DRAGON')).chats.map((c) => c.id), [made[7].id], 'le texte des messages compte aussi')
+  } finally { await t.close() }
+})
+
+test('mode : executant par defaut, choisi au premier message, puis seulement executant -> orchestrateur ; transmis au Worker avec la verification', async () => {
+  const t = await setup()
+  try {
+    const w = t.addWorker('PC')
+    await t.online(w.id)
+    const chat = createChat(t.c.db, t.project.id, 'Modes')
+    assert.equal(getChat(t.c.db, t.project.id, chat.id)!.agent_mode, 'executant', 'chats existants et nouveaux : executant')
+    assert.match(await t.page(chat.id), /<select name="mode"[^>]*data-mode="executant"(?![^>]*disabled)/)
+
+    await t.post(`/${chat.id}/messages`, { prompt: 'Premier', mode: 'orchestrateur' })
+    await t.settle(chat.id)
+    assert.equal(t.payloads[0].mode, 'orchestrateur')
+    assert.equal(t.payloads[0].checkMode, true, 'premier message : verifie')
+    assert.equal(getChat(t.c.db, t.project.id, chat.id)!.agent_mode, 'orchestrateur')
+    // un orchestrateur qui a travaille le reste : la liste est figee et le Host ignore une autre valeur
+    assert.match(await t.page(chat.id), /<select name="mode"[^>]*disabled/)
+    await t.post(`/${chat.id}/messages`, { prompt: 'Deuxieme', mode: 'executant' })
+    await t.settle(chat.id)
+    assert.equal(t.payloads[1].mode, 'orchestrateur')
+    assert.equal(t.payloads[1].checkMode, false, 'orchestrateur ensuite : plus de verification')
+
+    // executant : verifie a chaque message, et peut passer en orchestrateur en cours de route
+    const ex = createChat(t.c.db, t.project.id, 'Exec')
+    await t.post(`/${ex.id}/messages`, { prompt: 'Un', mode: 'executant' })
+    await t.settle(ex.id)
+    await t.post(`/${ex.id}/messages`, { prompt: 'Deux' })
+    await t.settle(ex.id)
+    assert.deepEqual([t.payloads[2].checkMode, t.payloads[3].checkMode, t.payloads[3].mode], [true, true, 'executant'], 'mode absent : garde')
+    await t.post(`/${ex.id}/messages`, { prompt: 'Trois', mode: 'orchestrateur' })
+    await t.settle(ex.id)
+    assert.equal(t.payloads[4].mode, 'orchestrateur')
+    assert.match(await t.page(ex.id), /chip accent chat-mode[^>]*>Orchestrateur/)
+  } finally { await t.close() }
+})
+
+test('mode : desaccord du classement -> question avec deux boutons ; le choix relance la meme demande sans verification, dans la meme reponse', async () => {
+  const t = await setup()
+  try {
+    const w = t.addWorker('PC')
+    await t.online(w.id)
+    const chat = createChat(t.c.db, t.project.id, 'Boss')
+    await t.post(`/${chat.id}/messages`, { prompt: 'Implemente le boss COMPLEXE', mode: 'executant' })
+    await t.settle(chat.id)
+    let msgs = listMessages(t.c.db, chat.id)
+    assert.equal(msgs.length, 2)
+    const ask = msgs[1]
+    assert.deepEqual(ask.details?.modeCheck, { chosen: 'executant', suggested: 'orchestrateur', reason: 'Plusieurs <b>etapes</b>.' })
+    const html = await t.page(chat.id)
+    assert.match(html, /Passer en Orchestrateur et lancer/)
+    assert.match(html, /Garder Executant et lancer/)
+    assert.doesNotMatch(html, /<b>etapes/, 'raison echappee')
+    assert.equal(getChat(t.c.db, t.project.id, chat.id)!.work_count, 0, 'la question ne compte pas comme du travail')
+
+    // choix perime ou mode inconnu : refuse
+    assert.equal((await t.post(`/${chat.id}/mode-choice`, { message: '999', mode: 'orchestrateur' })).res.status, 409)
+    assert.equal((await t.post(`/${chat.id}/mode-choice`, { message: String(ask.id), mode: 'autre' })).res.status, 400)
+
+    const r = await t.post(`/${chat.id}/mode-choice`, { message: String(ask.id), mode: 'orchestrateur' })
+    assert.equal(r.res.status, 200)
+    await t.settle(chat.id)
+    msgs = listMessages(t.c.db, chat.id)
+    assert.equal(msgs.length, 2, 'pas de nouveau message : la question devient la reponse')
+    assert.equal(msgs[1].status, 'done')
+    assert.match(msgs[1].content, /^Reponse 1/)
+    const last = t.payloads[t.payloads.length - 1]
+    assert.deepEqual([last.prompt, last.mode, last.checkMode], ['Implemente le boss COMPLEXE', 'orchestrateur', false])
+    assert.equal(getChat(t.c.db, t.project.id, chat.id)!.agent_mode, 'orchestrateur')
+    assert.equal((await t.post(`/${chat.id}/mode-choice`, { message: String(ask.id), mode: 'orchestrateur' })).res.status, 409, 'deja traite')
+
+    // garder son mode : relance telle quelle
+    const keep = createChat(t.c.db, t.project.id, 'Garde')
+    await t.post(`/${keep.id}/messages`, { prompt: 'Encore COMPLEXE', mode: 'executant' })
+    await t.settle(keep.id)
+    const q = listMessages(t.c.db, keep.id)[1]
+    assert.equal((await t.post(`/${keep.id}/mode-choice`, { message: String(q.id), mode: 'executant' })).res.status, 200)
+    await t.settle(keep.id)
+    assert.deepEqual([t.payloads[t.payloads.length - 1].mode, t.payloads[t.payloads.length - 1].checkMode], ['executant', false])
+  } finally { await t.close() }
+})
+
+test('relais : taille du contexte affichee ; au-dela du seuil la conversation est oubliee et le resume part avec le message suivant, une seule fois', async () => {
+  const t = await setup()
+  try {
+    const w = t.addWorker('PC')
+    await t.online(w.id)
+    const chat = createChat(t.c.db, t.project.id, 'Long')
+    await t.send(chat.id, 'Tour CTX=42000')
+    await t.settle(chat.id)
+    let ch = getChat(t.c.db, t.project.id, chat.id)!
+    assert.equal(ch.context_tokens, 42000)
+    assert.ok(ch.session_id)
+    assert.match(await t.page(chat.id), /Contexte 42k/)
+
+    await t.send(chat.id, 'Gros tour CTX=210000')
+    await t.settle(chat.id)
+    ch = getChat(t.c.db, t.project.id, chat.id)!
+    assert.deepEqual([ch.session_id, ch.relay_note, ch.context_tokens, ch.relay_count], [null, 'Resume du tour 2', null, 1])
+    assert.equal(t.payloads[1].contextTokens, 42000)
+    const html = await t.page(chat.id)
+    assert.match(html, /Contexte relaye/)
+    assert.match(html, /conversation relayee/)
+
+    await t.send(chat.id, 'La suite')
+    await t.settle(chat.id)
+    assert.deepEqual([t.payloads[2].sessionId, t.payloads[2].relayNote], [null, 'Resume du tour 2'])
+    ch = getChat(t.c.db, t.project.id, chat.id)!
+    assert.equal(ch.relay_note, null, 'le resume a servi')
+    assert.ok(ch.session_id)
+    await t.send(chat.id, 'Encore')
+    await t.settle(chat.id)
+    assert.equal(t.payloads[3].relayNote, null)
   } finally { await t.close() }
 })

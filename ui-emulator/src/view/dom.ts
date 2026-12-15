@@ -182,8 +182,10 @@ function build(inst: any): Node | null {
   inst._watchers.add(node.watcher)
   inst._measure = () => {
     const r = el.getBoundingClientRect()
-    const root = el.closest('#viewport')?.getBoundingClientRect()
-    return { w: el.offsetWidth || r.width, h: el.offsetHeight || r.height, x: r.left - (root?.left ?? 0), y: r.top - (root?.top ?? 0) }
+    const v = el.closest('#viewport') as HTMLElement | null
+    const root = v?.getBoundingClientRect()
+    const k = root && v!.offsetWidth ? root.width / v!.offsetWidth : 1 // zoom de l'apercu : positions en pixels de l'ecran emule
+    return { w: el.offsetWidth || r.width / k, h: el.offsetHeight || r.height / k, x: (r.left - (root?.left ?? 0)) / k, y: (r.top - (root?.top ?? 0)) / k }
   }
   inst._contentMeasure = () => ({ w: content.scrollWidth, h: content.scrollHeight })
   el.dataset.name = inst.Name

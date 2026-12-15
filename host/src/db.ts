@@ -571,6 +571,23 @@ export const MIGRATIONS = [
    DROP TABLE meshy_tasks;
    ALTER TABLE meshy_tasks_new RENAME TO meshy_tasks;
    CREATE INDEX meshy_tasks_user ON meshy_tasks(user_id, created_at DESC);`,
+  // 37 : plus de journal automatique (une ligne par tour : de l'historique qui coutait des tokens pour rien) ; l'avancement est une liste fait / en cours / a faire.
+  `DELETE FROM project_notes WHERE system = 1 AND lower(title) = 'journal';`,
+  // 38 : titre provisoire (tire du premier message) que l'IA remplace par un vrai nom, avec la branche, tant que l'utilisateur ne l'a pas renomme.
+  `ALTER TABLE chats ADD COLUMN title_auto INTEGER NOT NULL DEFAULT 0;`,
+  // 39 : source .blend d'un modele (rig d'animation : contraintes et controleurs) ; modification PROPOSEE par une IA d'un modele de la bibliotheque (proposal_of : le modele
+  // vise, proposal_base : son empreinte au moment de la proposition), appliquee seulement quand l'utilisateur la valide.
+  `ALTER TABLE models ADD COLUMN blend_size INTEGER NOT NULL DEFAULT 0;
+   ALTER TABLE models ADD COLUMN proposal_of TEXT;
+   ALTER TABLE models ADD COLUMN proposal_base TEXT;
+   CREATE INDEX models_proposal ON models(proposal_of);`,
+  // 40 : mode de l'agent d'un chat (executant : il fait tout lui-meme ; orchestrateur : il delegue les grosses etapes a des sous-agents ; passage a sens
+  //      unique executant -> orchestrateur), taille du contexte de la conversation Claude mesuree au dernier tour, et compte rendu de relais : au-dela d'un
+  //      seuil, la conversation est resumee et la suivante repart d'un contexte neuf avec ce resume.
+  `ALTER TABLE chats ADD COLUMN agent_mode TEXT NOT NULL DEFAULT 'executant' CHECK (agent_mode IN ('executant', 'orchestrateur'));
+   ALTER TABLE chats ADD COLUMN context_tokens INTEGER;
+   ALTER TABLE chats ADD COLUMN relay_note TEXT;
+   ALTER TABLE chats ADD COLUMN relay_count INTEGER NOT NULL DEFAULT 0;`,
 ]
 
 export function openDb(file?: string): Db {

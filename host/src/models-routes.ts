@@ -1,8 +1,9 @@
 // Routes des modeles 3D : page de la bibliotheque, depot, fichiers, visionneuse, modification, et depot par un Worker (modele construit par une IA).
+import { createHash } from 'node:crypto'
 import type { Context, Hono } from 'hono'
 import type { Env } from './app.ts'
 import type { Db } from './db.ts'
-import { ModelError, type ModelRow, addAnimation, addModel, addToLibrary, addUpload, bonesOf, deleteModel, editModel, getAnimationRow, getModel, isModelId, listAnimationRows, listModels, readAnimation, readFbx, readModel, readThumb, showModel, updateModel } from './models.ts'
+import { ModelError, type ModelRow, addAnimation, addModel, addToLibrary, addUpload, bonesOf, deleteModel, editModel, getAnimationRow, getModel, isModelId, listAnimationRows, listModels, pendingProposals, proposeChange, readAnimation, readBlend, readFbx, readModel, readThumb, showModel, updateModel } from './models.ts'
 import { modelEmbedHtml, modelInfoHtml, modelsPage, matchesModel } from './models-views.ts'
 import { autoPublishOf, publishTargets, resolveTarget, targetForProject } from './library-publish.ts'
 import { publishModelParts, syncModelPublishing, type PartResult } from './models-publish.ts'
@@ -66,15 +67,19 @@ export function modelsRoutes(app: Hono<Env>, ctx: Ctx) {
   app.get('/models/:id{[0-9a-f]{32}}/file', (c) => {
     const o = owned(c)
     if (o instanceof Response) return o
+    // revalide a chaque affichage (304 si inchange) : un modele mis a jour (modification validee, retouche) garde la meme adresse
+    const etag = `"${o.m.sha256}"`
+    if (c.req.header('if-none-match') === etag) return c.body(null, 304, { ETag: etag, 'Cache-Control': 'private, no-cache' })
     const data = readModel(o.m.id)
     if (!data) return c.text('Introuvable', 404)
     return c.body(new Uint8Array(data), 200, {
+      ETag: etag,
       'Content-Type': 'model/gltf-binary',
       'Content-Disposition': `${c.req.query('download') ? 'attachment' : 'inline'}; filename="${asciiName(o.m.title) || 'modele'}.glb"`,
       'Content-Security-Policy': "default-src 'none'; sandbox",
       'X-Content-Type-Options': 'nosniff',
       'Cross-Origin-Resource-Policy': 'same-origin',
-      'Cache-Control': 'private, max-age=86400, immutable',
+      'Cache-Control': 'private, no-cache',
     })
   })
 
@@ -102,9 +107,11 @@ export function modelsRoutes(app: Hono<Env>, ctx: Ctx) {
     if (o instanceof Response) return o
     const data = readThumb(o.m.id)
     if (!data) return c.text('Introuvable', 404)
+    const etag = `"${createHash('sha256').update(data).digest('hex').slice(0, 32)}"`
+    if (c.req.header('if-none-match') === etag) return c.body(null, 304, { ETag: etag, 'Cache-Control': 'private, no-cache' })
     return c.body(new Uint8Array(data), 200, {
-      'Content-Type': 'image/png', 'Content-Security-Policy': "default-src 'none'; sandbox", 'X-Content-Type-Options': 'nosniff',
-      'Cross-Origin-Resource-Policy': 'same-origin', 'Cache-Control': 'private, max-age=86400, immutable',
+      ETag: etag, 'Content-Type': 'image/png', 'Content-Security-Policy': "default-src 'none'; sandbox", 'X-Content-Type-Options': 'nosniff',
+      'Cross-Origin-Resource-Policy': 'same-origin', 'Cache-Control': 'private, no-cache',
     })
   })
 
@@ -124,7 +131,12 @@ export function modelsRoutes(app: Hono<Env>, ctx: Ctx) {
     await syncModelPublishing(db, roblox, o.a.user.id, o.m.id).catch(() => 0) // les imports restes « en cours » avancent a l'ouverture de la fenetre
     const m = getModel(db, o.a.user.id, o.m.id) ?? o.m
     const glb = readModel(m.id)
-    return c.json({ html: modelInfoHtml(m, o.a.session.csrf, { targets: publishTargets(db, o.a.user.id), rows: listAnimationRows(db, m.id), textures: listTextures(db, m.id), baseTextures: glb ? baseColorImage(glb).count : 0 }) })
+    const target = m.proposal_of ? getModel(db, o.a.user.id, m.proposal_of) : undefined
+    return c.json({ html: modelInfoHtml(m, o.a.session.csrf, {
+      targets: publishTargets(db, o.a.user.id), rows: listAnimationRows(db, m.id), textures: listTextures(db, m.id), baseTextures: glb ? baseColorImage(glb).count : 0,
+      target: m.proposal_of ? (target ? { id: target.id, title: target.title } : null) : undefined,
+      pending: m.in_library ? pendingProposals(db, o.a.user.id, m.id).map((r) => ({ id: r.id, created_at: r.created_at })) : undefined,
+    }) })
   })
 
   // Texture d'un modele : « original » (extraite de son GLB) ou une variante. Images verifiees (PNG / JPEG) seulement.
@@ -164,11 +176,13 @@ export function modelsRoutes(app: Hono<Env>, ctx: Ctx) {
   app.post('/models/:id{[0-9a-f]{32}}/add', async (c) => {
     const p = await post(c)
     if ('res' in p) return p.res
-    try { addToLibrary(db, p.a.user.id, c.req.param('id')) } catch (e) {
+    let m: ModelRow
+    try { m = addToLibrary(db, p.a.user.id, c.req.param('id')) } catch (e) {
       if (e instanceof ModelError) return c.json({ error: e.message }, e.status)
       throw e
     }
-    return wantsJson(c) ? c.json({ ok: true }) : c.redirect('/models', 303)
+    // une modification validee : la fenetre affiche ensuite le modele de la bibliotheque (id)
+    return wantsJson(c) ? c.json({ ok: true, id: m.id }) : c.redirect('/models', 303)
   })
 
   // Import manuel sur Roblox : le maillage (champ mesh) ou UNE animation (champ anim), sur le compte ou le groupe choisi.
@@ -241,11 +255,17 @@ export function modelsRoutes(app: Hono<Env>, ctx: Ctx) {
     if (b.fbx && !fbx) return c.json({ error: 'Fichier FBX invalide.' }, 400)
     const modelId = typeof b.modelId === 'string' ? b.modelId : null
     if (modelId !== null && !isModelId(modelId)) return c.json({ error: 'Identifiant de modele invalide.' }, 400)
-    const common = { glb, thumb, fbx, rig: b.rig, script: b.script, blender: b.blender, stats: b.stats && typeof b.stats === 'object' ? (b.stats as Record<string, unknown>) : null }
+    const blend = b.blend === null || b.blend === undefined ? null : b64(b.blend)
+    if (b.blend && !blend) return c.json({ error: 'Fichier .blend invalide.' }, 400)
+    const common = { glb, thumb, fbx, blend, rig: b.rig, script: b.script, blender: b.blender, stats: b.stats && typeof b.stats === 'object' ? (b.stats as Record<string, unknown>) : null }
     try {
-      const m = modelId
-        ? updateModel(db, worker.user_id, modelId, { ...common, title: b.title, source: 'ai' })
-        : addModel(db, worker.user_id, { ...common, title: b.title, description: b.description, tags: b.tags, source: 'ai', jobId, n })
+      // un modele de la BIBLIOTHEQUE n'est jamais modifie directement par une IA : sa nouvelle version est une modification proposee, que l'utilisateur valide
+      const target = modelId ? getModel(db, worker.user_id, modelId) : undefined
+      const m = target && target.in_library === 1 && !target.proposal_of
+        ? proposeChange(db, worker.user_id, target.id, { ...common, title: b.title, source: 'ai', jobId, n })
+        : modelId
+          ? updateModel(db, worker.user_id, modelId, { ...common, title: b.title, source: 'ai' })
+          : addModel(db, worker.user_id, { ...common, title: b.title, description: b.description, tags: b.tags, source: 'ai', jobId, n })
       if (n !== null) showModel(db, jobId, n, m.id)
       linkModelToTask(db, worker.user_id, m.id, b.meshyTask) // modele issu de Meshy (maillage ou texture) : validation puis texture possibles
       return c.json({ id: m.id })
@@ -263,14 +283,17 @@ export function modelsRoutes(app: Hono<Env>, ctx: Ctx) {
     return c.json({ ok: true })
   })
 
-  // Une animation (FBX) d'un modele : ajoutee, remplacee, ou conservee telle quelle si elle est deja importee sur Roblox.
+  // Une animation (FBX, et pour un personnage R15 sa KeyframeSequence .rbxmx, importee a la place du FBX) d'un modele : ajoutee, remplacee, ou conservee telle quelle si elle est deja importee sur Roblox.
   app.post('/api/worker/models/animations', async (c) => {
     const w = await workerJob(c)
     if ('res' in w) return w.res
     const id = typeof w.b.modelId === 'string' ? w.b.modelId : ''
     const fbx = b64(w.b.fbx)
-    if (!isModelId(id) || !fbx) return c.json({ error: 'Animation invalide.' }, 400)
-    try { return c.json({ status: addAnimation(db, w.worker.user_id, id, { name: w.b.name, duration: w.b.duration, fps: w.b.fps, fbx }) }) } catch (e) { return failure(c, e) }
+    const rbxmx = w.b.rbxmx === undefined || w.b.rbxmx === null ? null : b64(w.b.rbxmx)
+    if (!isModelId(id) || !fbx || (w.b.rbxmx != null && !rbxmx)) return c.json({ error: 'Animation invalide.' }, 400)
+    const target = getModel(db, w.worker.user_id, id)
+    if (target && target.in_library === 1) return c.json({ error: "Ce modele est dans la bibliotheque : une nouvelle animation passe par une modification proposee (renvoie le modele avec model_build, l'utilisateur la valide)." }, 409)
+    try { return c.json({ status: addAnimation(db, w.worker.user_id, id, { name: w.b.name, duration: w.b.duration, fps: w.b.fps, fbx, rbxmx }) }) } catch (e) { return failure(c, e) }
   })
 
   // Fichier GLB d'un modele de l'utilisateur, pour qu'une IA reparte de lui (model_get) : tache EN COURS de ce Worker exigee.
@@ -280,9 +303,10 @@ export function modelsRoutes(app: Hono<Env>, ctx: Ctx) {
     const jobId = Number(c.req.query('jobId'))
     if (!Number.isInteger(jobId) || !db.prepare("SELECT 1 FROM jobs WHERE id = ? AND worker_id = ? AND user_id = ? AND status = 'running'").get(jobId, worker.id, worker.user_id)) return c.json({ error: 'Aucune tache en cours de ce Worker.' }, 403)
     const m = getModel(db, worker.user_id, c.req.param('id'))
-    const data = m ? readModel(m.id) : null
-    if (!data) return c.json({ error: 'Modele introuvable.' }, 404)
-    return c.body(new Uint8Array(data), 200, { 'Content-Type': 'model/gltf-binary', 'Cache-Control': 'no-store' })
+    const blend = c.req.query('kind') === 'blend'
+    const data = m ? (blend ? readBlend(m.id) : readModel(m.id)) : null
+    if (!data) return c.json({ error: blend ? "Ce modele n'a pas de fichier .blend." : 'Modele introuvable.' }, 404)
+    return c.body(new Uint8Array(data), 200, { 'Content-Type': blend ? 'application/octet-stream' : 'model/gltf-binary', 'Cache-Control': 'no-store' })
   })
 
   // Une variante de texture d'un modele (meme maillage, autre image) : ajoutee, ou remplacee a nom egal.
@@ -304,6 +328,7 @@ export function modelsRoutes(app: Hono<Env>, ctx: Ctx) {
     mesh: assetJson(m.roblox_status, m.roblox_asset_id, m.roblox_error),
     animations: listAnimationRows(db, m.id).map((a) => ({ name: a.name, duration: a.duration, ...assetJson(a.roblox_status, a.roblox_asset_id, a.roblox_error) })),
     textures: listTextures(db, m.id).map((t) => ({ name: t.name, width: t.width, height: t.height, ...assetJson(t.roblox_status, t.roblox_asset_id, t.roblox_error) })),
+    blend: m.blend_size > 0, proposal_of: m.proposal_of,
     ...(withScript ? { script: m.script } : {}),
   })
 

@@ -15,7 +15,8 @@
 // depuis l'accueil de Studio, Studio se relance avec « -placeId <id> -parentPid <son Studio> » : ce Studio-la n'est jamais touche (ni celui ouvert a la
 // main, sans argument). Puis on VERIFIE la fermeture : l'instance disparait du MCP et les processus sont arretes ; sinon close le dit (stillOpen).
 import { execFile, spawn } from 'node:child_process'
-import { existsSync, readFileSync, writeFileSync } from 'node:fs'
+import { existsSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs'
+import { join } from 'node:path'
 import { ensureRojoPlugin, type RojoPluginPaths } from './rojo.ts'
 import type { StudioMcp } from './studio-mcp.ts'
 
@@ -24,6 +25,10 @@ export interface StudioRunner {
   launch(cmd: string, args: string[]): number | undefined
   /** Lance la commande et renvoie sa sortie. */
   run(cmd: string, args: string[]): Promise<string>
+  /** Le fichier existe-t-il ? (absent : on fait confiance au registre) */
+  exists?(path: string): boolean
+  /** Les RobloxStudioBeta.exe installes, le plus recent d'abord (absent : aucun). */
+  installed?(): string[]
 }
 
 export interface Studio {
@@ -70,6 +75,17 @@ export function launchedByWorker(cmd: string, placeId: string, ours: ReadonlySet
 const defaultRunner: StudioRunner = {
   launch(cmd, args) { const c = spawn(cmd, args, { detached: true, stdio: 'ignore' }); c.on('error', () => {}); c.unref(); return c.pid },
   run: (cmd, args) => new Promise((resolve, reject) => execFile(cmd, args, { windowsHide: true, timeout: 30_000 }, (e, out) => (e ? reject(e) : resolve(String(out))))),
+  exists: (path) => existsSync(path),
+  installed() {
+    const root = process.env.LOCALAPPDATA ? join(process.env.LOCALAPPDATA, 'Roblox', 'Versions') : null
+    if (!root || !existsSync(root)) return []
+    const found: { exe: string; at: number }[] = []
+    for (const d of readdirSync(root)) {
+      const exe = join(root, d, 'RobloxStudioBeta.exe')
+      try { found.push({ exe, at: statSync(exe).mtimeMs }) } catch { /* pas de Studio dans ce dossier (il n'y reste parfois que StudioMCP.exe) */ }
+    }
+    return found.sort((a, b) => b.at - a.at).map((f) => f.exe)
+  },
 }
 
 export interface StudioOptions {
@@ -129,10 +145,17 @@ export function createStudio(o: StudioOptions = {}): Studio {
     const out = await r.run('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', `Get-CimInstance Win32_Process -Filter "Name='RobloxStudioBeta.exe'" | ForEach-Object { "$($_.ProcessId)|$($_.CommandLine)" }`]).catch(() => '')
     return out.split(/\r?\n/).flatMap((l) => { const m = /^(\d+)\|(.*)$/.exec(l.trim()); return m ? [{ pid: Number(m[1]), cmd: m[2] }] : [] })
   }
-  /** Le Studio associe aux liens roblox-studio: (celui que Windows lancerait). */
+  /**
+   * Le Studio associe aux liens roblox-studio: (celui que Windows lancerait). La cle peut pointer vers une version supprimee par une mise a jour
+   * (vu le 2026-12-11 : le dossier de l'ancienne version ne contenait plus que StudioMCP.exe) : on prend alors le Studio installe le plus recent.
+   */
   async function studioExe(): Promise<string | null> {
     const out = await r.run('reg.exe', ['query', 'HKCU\\Software\\Classes\\roblox-studio\\shell\\open\\command', '/ve']).catch(() => '')
-    return /"([^"]+\\RobloxStudioBeta\.exe)"/i.exec(out)?.[1] ?? null
+    const exe = /"([^"]+\\RobloxStudioBeta\.exe)"/i.exec(out)?.[1] ?? null
+    if (exe && (!r.exists || r.exists(exe))) return exe
+    const other = r.installed?.()[0] ?? null
+    if (exe) o.log?.(other ? `Le registre pointe vers un Studio supprime (${exe}) : lancement de ${other}.` : `Le registre pointe vers un Studio supprime (${exe}) et aucun autre n'est installe.`)
+    return other
   }
   /** Le compte a-t-il une session Studio memorisee sur cette machine ? (le nom de l'entree seulement, jamais son contenu) */
   async function hasSession(userId: string): Promise<boolean> {
@@ -181,6 +204,8 @@ export function createStudio(o: StudioOptions = {}): Studio {
         const exe = await studioExe()
         // sans cle de registre : le gestionnaire de liens de Windows (compte actif de la machine)
         const pid = exe ? r.launch(exe, userId ? studioArgs(placeId, universeId, userId) : [url]) : r.launch('rundll32.exe', ['url.dll,FileProtocolHandler', url])
+        // un lancement qui echoue (exe introuvable...) n'a pas de processus : le dire tout de suite plutot que d'attendre un Studio qui ne viendra pas
+        if (exe && !pid) { launched.delete(placeId); throw new Error(`Roblox Studio n'a pas pu etre lance (${exe}) : verifie qu'il est installe (ouvre-le une fois a la main pour qu'il se mette a jour).`) }
         if (exe && pid) entry.pids.add(pid)
       } else r.launch('open', [url])
       save(placeId, entry.pids)

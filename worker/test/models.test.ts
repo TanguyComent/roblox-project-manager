@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
 import type { BuildResult } from '../src/blender.ts'
-import { MAX_BUILDS_PER_TURN, modelTools } from '../src/model-tools.ts'
+import { modelTools } from '../src/model-tools.ts'
 import { MAX_GLB_BYTES, MAX_MODEL_BLOCKS, ModelSync, modelPaths, parseModelBlocks, slugOfModel, uploadModels, type AnimationUpload, type ModelSink, type ModelUpload } from '../src/models.ts'
 import { modelPublishTools, type ModelsApi } from '../src/model-publish-tools.ts'
 import { hostModelSink, hostModelsApi } from '../src/upload.ts'
@@ -62,8 +62,7 @@ test('model_build : refus clairs (nom, script, Blender absent, erreur du script,
   assert.equal(existsSync(join(bad.atelier, '_models')), false, 'aucun fichier garde apres un echec')
   assert.match(textOf(await setup({ bigGlb: true }).run({ name: 'ok', script: 'pass' })), /Modele trop gros/)
   const many = setup()
-  for (let i = 0; i < MAX_BUILDS_PER_TURN; i++) assert.ok(!(await many.run({ name: `m${i}`, script: 'pass' })).isError)
-  assert.match(textOf(await many.run({ name: 'm9', script: 'pass' })), /Limite atteinte/)
+  for (let i = 0; i < 12; i++) assert.ok(!(await many.run({ name: `m${i}`, script: 'pass' })).isError, 'pas de limite de constructions')
 })
 
 test('blocs rpm-model : chemin impose, 6 au plus, numerotes dans l ordre', () => {
@@ -263,4 +262,31 @@ test('model_build : un mouvement invisible est signale a l IA', async () => {
   const r = await tool.run({ name: 'x', script: 'pass' }, new AbortController().signal)
   assert.match(textOf(r), /ATTENTION : aucun mouvement visible dans « Immobile »/)
   assert.doesNotMatch(textOf(r), /« Bouge »/)
+})
+
+test('model_build : un .blend de depart (joint ou de la bibliotheque) est ouvert, garde avec le modele et envoye au Host ; une version sans .blend l oublie', async () => {
+  const t = setup()
+  const BLEND = Buffer.concat([Buffer.from('BLENDER-v405'), Buffer.alloc(30, 3)])
+  mkdirSync(join(t.atelier, '_library'), { recursive: true })
+  writeFileSync(join(t.atelier, '_library', 'm-abcdef12.blend'), BLEND)
+  const bases: (string | null | undefined)[] = []
+  const [tool] = modelTools({
+    ctx: { signal: new AbortController().signal, event: () => {} }, atelier: t.atelier, blender: async () => 'blender',
+    build: async (o) => { bases.push(o.base); writeFileSync(join(o.dir, 'model.glb'), GLB); return { ok: true, error: null, stats: STATS, files: { glb: 'model.glb' }, blender: '5.3.1', dir: o.dir } },
+  })
+  const r = await tool.run({ name: 'm-abcdef12', base: '_library/m-abcdef12.blend', script: "a = animation('Wave')" }, new AbortController().signal)
+  assert.ok(!r.isError, textOf(r))
+  assert.equal(bases[0], join(t.atelier, '_library', 'm-abcdef12.blend'), 'le runner recoit le .blend tel quel')
+  const p = modelPaths(t.atelier, 'm-abcdef12')
+  assert.deepEqual(readFileSync(p.blend), BLEND)
+  const f = fakeSink()
+  const sync = new ModelSync(t.atelier, f.sink, () => {})
+  await sync.sync('m-abcdef12', 0)
+  assert.deepEqual(Buffer.from(f.uploads[0].blend!, 'base64'), BLEND)
+  // refus : extension inconnue, fichier absent
+  assert.ok((await tool.run({ name: 'x', base: '_uploads/rig.blend1', script: 'pass' }, new AbortController().signal)).isError)
+  assert.match(textOf(await tool.run({ name: 'x', base: '_uploads/absent.blend', script: 'pass' }, new AbortController().signal)), /introuvable/)
+  // reconstruit sans .blend : la source n'est plus celle du modele
+  await tool.run({ name: 'm-abcdef12', script: 'pass' }, new AbortController().signal)
+  assert.equal(existsSync(p.blend), false)
 })

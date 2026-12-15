@@ -69,7 +69,13 @@ export function modelsPage(o: Viewer & ModelsPageData) {
 </div>`, { scripts: ['models.js', 'model-modal.js'] })
 }
 
-export interface RbxExtra { targets: TargetOption[]; rows: AnimationRow[]; textures?: TextureRow[]; /** nombre d'images de couleur de base du GLB (variantes possibles s'il y en a une) */ baseTextures?: number }
+export interface RbxExtra {
+  targets: TargetOption[]; rows: AnimationRow[]; textures?: TextureRow[]; /** nombre d'images de couleur de base du GLB (variantes possibles s'il y en a une) */ baseTextures?: number
+  /** Modification proposee : le modele de la bibliotheque qu'elle vise (null : supprime depuis) */
+  target?: { id: string; title: string } | null
+  /** Modele de la bibliotheque : ses modifications en attente de validation */
+  pending?: { id: string; created_at: number }[]
+}
 
 const ref = (id: string | null) => (id ? `rbxassetid://${id}` : '')
 const copyBtn = (v: string) => `<button type="button" class="ghost" data-copy="${esc(v)}">Copier</button>`
@@ -151,6 +157,17 @@ function meshyBoxHtml(m: ModelRow, csrf: string): string {
       : "Texture appliquee, modele encore non reduit. Verifie la texture : l'IA ne lance la reduction vers un nombre de triangles utilisable sur Roblox (environ 5 credits Meshy) qu'apres ta validation."}</p>${form(true, mesh ? 'Valider ce maillage' : 'Valider ce modele texture', 'primary')}`}</div>`
 }
 
+/** Modification proposee par une IA d'un modele de la bibliotheque : la valider l'applique au modele, la refuser la supprime. */
+function proposalBoxHtml(m: ModelRow, csrf: string, x: RbxExtra): string {
+  const t = x.target
+  const what = t ? `de « ${esc(t.title)} »` : "d'un modele supprime depuis (la valider l'ajoute a ta bibliotheque)"
+  return `<div class="rbx-box proposal-box"><h3>Modification proposee</h3>
+    <p class="muted small">Une IA propose cette nouvelle version ${what}${animationsOf(m).length ? `, avec ses animations (${animationsOf(m).map((a) => esc(a.name)).join(', ')})` : ''}. Le modele de ta bibliotheque ne change qu'une fois la modification validee ; ses nouvelles animations ne peuvent etre importees sur Roblox qu'ensuite.</p>
+    <div class="row-actions"><form method="post" action="/models/${m.id}/add" class="modal-add">${csrfField(csrf)}<button type="submit" class="primary">Valider la modification</button></form>
+    <form method="post" action="/models/${m.id}/delete" class="modal-delete" data-confirm="Refuser cette modification ? Elle sera supprimee ; le modele de ta bibliotheque ne change pas.">${csrfField(csrf)}<button type="submit" class="ghost">Refuser</button></form></div>
+  </div>`
+}
+
 /** Contenu de la fenetre d'un modele : visionneuse 3D, informations, import sur Roblox, modification, suppression. */
 export function modelInfoHtml(m: ModelRow, csrf: string, x: RbxExtra = { targets: [], rows: [] }): string {
   const row = (label: string, value: string) => (value ? `<dt>${label}</dt><dd>${value}</dd>` : '')
@@ -162,7 +179,7 @@ export function modelInfoHtml(m: ModelRow, csrf: string, x: RbxExtra = { targets
   <div class="info-body">
     <h2 id="lib-modal-title">${esc(m.title)}</h2>
     ${m.description ? `<p class="lib-desc">${esc(m.description)}</p>` : ''}
-    ${draft ? `<form method="post" action="/models/${m.id}/add" class="modal-add">${csrfField(csrf)}<p class="muted small">Ce modele n'est pas encore dans ta bibliotheque.</p><button type="submit" class="primary">Ajouter a la bibliotheque</button></form>` : '<p class="model-state ok small">✓ Dans ta bibliotheque</p>'}
+    ${m.proposal_of ? proposalBoxHtml(m, csrf, x) : draft ? `<form method="post" action="/models/${m.id}/add" class="modal-add">${csrfField(csrf)}<p class="muted small">Ce modele n'est pas encore dans ta bibliotheque.</p><button type="submit" class="primary">Ajouter a la bibliotheque</button></form>` : `<p class="model-state ok small">✓ Dans ta bibliotheque</p>${x.pending?.length ? `<p class="model-state draft small">${x.pending.length} modification${x.pending.length > 1 ? 's' : ''} proposee${x.pending.length > 1 ? 's' : ''} par une IA, en attente de ta validation (dans le chat ou elle${x.pending.length > 1 ? 's ont' : ' a'} ete faite${x.pending.length > 1 ? 's' : ''}).</p>` : ''}`}
     ${meshyBoxHtml(m, csrf)}
     ${rbxBoxHtml(m, csrf, x)}
     ${texturesBoxHtml(m, csrf, x)}
@@ -191,7 +208,7 @@ export function modelBlockHtml(n: number, rows: ModelRow[] | undefined): string 
   const stats = [m.triangles ? `${fmtNum(m.triangles)} triangles` : '', m.dims ? m.dims.split(',').map((x) => Number(x).toLocaleString('fr-FR')).join(' × ') : ''].filter(Boolean)
   const anims = animationsOf(m)
   return `<div class="model-block" data-mid="${m.id}">
-    <div class="ui-preview-head"><strong>${esc(m.title)}</strong>${stats.length ? `<span class="muted small">${esc(stats.join(' · '))}</span>` : ''}${anims.length ? `<span class="chip accent" title="${esc(anims.map((x) => x.name).join(', '))}">${anims.length} animation${anims.length > 1 ? 's' : ''}</span>` : ''}<span class="model-state small ${m.in_library ? 'ok' : 'draft'}">${m.in_library ? '✓ Dans ta bibliotheque' : 'Pas encore dans ta bibliotheque'}</span>${m.meshy_task && !m.rig && (m.meshy_kind === 'mesh' || m.meshy_kind === 'texture') ? `<span class="chip ${m.meshy_approved ? 'ok' : 'accent'} meshy-state" title="Ouvre le modele en grand pour le valider">${m.meshy_kind === 'mesh' ? (m.meshy_approved ? '✓ Maillage valide' : 'Meshy 1/3 : maillage a valider') : (m.meshy_approved ? '✓ Texture validee' : 'Meshy 2/3 : texture a valider')}</span>` : ''}</div>
+    <div class="ui-preview-head"><strong>${esc(m.title)}</strong>${stats.length ? `<span class="muted small">${esc(stats.join(' · '))}</span>` : ''}${anims.length ? `<span class="chip accent" title="${esc(anims.map((x) => x.name).join(', '))}">${anims.length} animation${anims.length > 1 ? 's' : ''}</span>` : ''}<span class="model-state small ${m.in_library ? 'ok' : 'draft'}" title="${m.proposal_of ? 'Ouvre le modele en grand pour valider ou refuser la modification' : ''}">${m.in_library ? '✓ Dans ta bibliotheque' : m.proposal_of ? 'Modification a valider' : 'Pas encore dans ta bibliotheque'}</span>${m.meshy_task && !m.rig && (m.meshy_kind === 'mesh' || m.meshy_kind === 'texture') ? `<span class="chip ${m.meshy_approved ? 'ok' : 'accent'} meshy-state" title="Ouvre le modele en grand pour le valider">${m.meshy_kind === 'mesh' ? (m.meshy_approved ? '✓ Maillage valide' : 'Meshy 1/3 : maillage a valider') : (m.meshy_approved ? '✓ Texture validee' : 'Meshy 2/3 : texture a valider')}</span>` : ''}</div>
     <div class="frame-wrap">${frame(m.id, m.title)}<button type="button" class="expand-btn" data-model-expand="${m.id}" title="Ouvrir en grand : animations, ajout a la bibliotheque">⤢ Agrandir</button></div>
   </div>`
 }

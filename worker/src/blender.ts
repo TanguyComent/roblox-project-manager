@@ -8,7 +8,7 @@ export const RUNNER = join(WORKER_DIR, 'blender', 'runner.py')
 export const VIEWS = ['iso', 'face', 'cote'] as const
 
 export interface ModelStats { objects: number; vertices: number; triangles: number; size: number[]; materials: number }
-export interface ModelAnimation { name: string; duration: number; channels: number; fps?: number; /** fichier FBX de cette animation (maillage + squelette + une seule action) */ fbx?: string }
+export interface ModelAnimation { name: string; duration: number; channels: number; fps?: number; /** fichier FBX de cette animation (maillage + squelette + une seule action) */ fbx?: string; /** personnage R15 : KeyframeSequence Roblox (.rbxmx), importee a la place du FBX */ rbxmx?: string; /** R15 : os cles (les autres restent libres pour la marche...) */ bones?: string[] }
 export interface RigInfo { bones: { name: string; parent: string | null }[]; armature: string; mesh: string }
 export interface BuildReport { ok: boolean; error: string | null; stats: ModelStats | null; files: Record<string, string>; blender: string | null; seconds?: number; animations?: ModelAnimation[]; /** squelette construit par le runner (null : modele sans os) */ rig?: RigInfo | null; strips?: string[]; /** part des pixels qui bougent, par animation (planches de rendu) */ motion?: Record<string, number>; /** avertissements du runner (sommets sans poids...) */ warnings?: string[] }
 export interface BuildResult extends BuildReport { dir: string }
@@ -53,7 +53,7 @@ export function buildModel(o: { blender: string; script: string; dir: string; si
   const empty = (error: string): BuildResult => ({ ok: false, error, stats: null, files: {}, blender: null, dir: o.dir })
   return new Promise((resolve) => {
     if (o.signal.aborted) return resolve(empty('Annule.'))
-    const child = spawn(o.blender, ['-b', '--factory-startup', '-noaudio', '--python', o.runner ?? RUNNER, '--', argsFile], {
+    const child = spawn(o.blender, ['-b', '--factory-startup', '--disable-autoexec', '-noaudio', '--python', o.runner ?? RUNNER, '--', argsFile], {
       cwd: o.dir, windowsHide: true, detached: process.platform !== 'win32', stdio: ['ignore', 'pipe', 'pipe'],
     })
     let out = ''
@@ -63,7 +63,8 @@ export function buildModel(o: { blender: string; script: string; dir: string; si
     let done = false
     const end = (r: BuildResult) => { if (done) return; done = true; clearTimeout(timer); o.signal.removeEventListener('abort', onAbort); resolve(r) }
     const onAbort = () => { killTree(child.pid); end(empty('Annule.')) }
-    const timer = setTimeout(() => { killTree(child.pid); end(empty(`Blender n'a pas termine en ${Math.round((o.timeoutMs ?? 180_000) / 1000)} s : interrompu (script trop long ou boucle infinie ?).`)) }, o.timeoutMs ?? 180_000)
+    // pas de duree maximale par defaut : une construction peut etre longue (annulation de la tache = arret de Blender)
+    const timer = o.timeoutMs ? setTimeout(() => { killTree(child.pid); end(empty(`Blender n'a pas termine en ${Math.round(o.timeoutMs! / 1000)} s : interrompu (script trop long ou boucle infinie ?).`)) }, o.timeoutMs) : undefined
     o.signal.addEventListener('abort', onAbort, { once: true })
     child.on('error', (e: NodeJS.ErrnoException) => end(empty(e.code === 'ENOENT' ? "Blender est introuvable sur cette machine." : `Impossible de lancer Blender : ${e.message}`)))
     child.on('close', () => {

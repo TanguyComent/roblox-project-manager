@@ -203,7 +203,11 @@ ul.diag li { padding: 8px 10px; background: var(--surface2); border: 1px solid v
 /* ==========================================================================================================================================
    Coque de l'application : barre laterale + contenu
    ========================================================================================================================================== */
-.app { display: flex; flex-direction: column; min-height: 100vh; }
+.app { display: flex; flex-direction: column; min-height: 100vh; min-height: 100dvh; }
+/* pages plein ecran (chats...) : exactement la hauteur VISIBLE, sans defilement de la page. Sur telephone, 100vh = l'ecran barre d'adresse masquee :
+   la page depassait de la hauteur de cette barre et defilait, emportant l'en-tete du chat (bouton Chats, Merger...) */
+.app:has(> .content.full) { height: 100vh; height: 100dvh; min-height: 0; overflow: hidden; }
+html:has(.app > .content.full), html:has(.app > .content.full) body { height: 100%; overflow: hidden; overscroll-behavior: none; }
 .rail { position: sticky; top: 0; z-index: 50; height: 44px; flex: none; display: flex; align-items: center; gap: 14px; padding: 0 14px; background: rgba(12, 13, 19, .96); border-bottom: 1px solid var(--line); }
 .rail-brand { display: flex; align-items: center; gap: 8px; color: var(--text); font-weight: 650; font-size: 14px; text-decoration: none !important; white-space: nowrap; }
 .rail-brand .logo { width: 22px; height: 22px; }
@@ -263,7 +267,7 @@ ul.diag li { padding: 8px 10px; background: var(--surface2); border: 1px solid v
 .chat-head .menu { position: absolute; right: 0; top: calc(100% + 6px); z-index: 20; width: 280px; padding: 14px; background: var(--surface); border: 1px solid var(--line2); border-radius: var(--radius); box-shadow: 0 20px 50px -10px rgba(0, 0, 0, .8); display: grid; gap: 10px; }
 .chat-head .menu form { margin: 0; }
 
-.messages { flex: 1; min-height: 0; overflow-y: auto; padding: 22px 0 8px; scroll-behavior: auto; }
+.messages { flex: 1; min-height: 0; overflow-y: auto; padding: 22px 0 8px; scroll-behavior: auto; overflow-anchor: none; /* position de lecture tenue par chat.js (keepAnchor) */ overscroll-behavior-y: contain; }
 .thread { width: min(780px, 100% - 44px); margin: 0 auto; display: grid; gap: 22px; }
 .hello { text-align: center; color: var(--muted); padding: 12vh 20px 0; }
 .hello h2 { font-size: 20px; color: var(--text); margin-bottom: 6px; }
@@ -380,6 +384,7 @@ ul.diag li { padding: 8px 10px; background: var(--surface2); border: 1px solid v
 .ui-preview .alert { margin: 8px 12px; }
 .ui-preview details { margin: 6px 12px 10px; }
 .ui-preview.unavailable { padding: 4px 12px; }
+.page-embed iframe { height: 240px; max-height: 1200px; background: #fff; }
 .ui-preview.failed { border-color: rgba(255, 107, 125, .35); }
 .tag { display: inline-block; margin-right: 6px; padding: 0 6px; font-size: 10.5px; font-weight: 700; letter-spacing: .03em; text-transform: uppercase; color: var(--accent); background: var(--accent-soft); border-radius: 5px; vertical-align: 1px; }
 .chip.accent { color: var(--accent); border-color: rgba(139, 124, 255, .4); background: var(--accent-soft); }
@@ -530,6 +535,8 @@ body.embed-model #viewer canvas { display: block; touch-action: none; }
 .model-state { color: var(--muted); }
 .model-state.ok { color: #7fe3b0; }
 .model-state.draft { color: #e6c06a; }
+.proposal-box .row-actions { display: flex; gap: .5rem; flex-wrap: wrap; align-items: center; }
+.proposal-box .row-actions form { margin: 0; }
 .modal-add { display: grid; gap: 6px; margin: 10px 0; padding: 10px 12px; background: var(--surface3); border-radius: 10px; }
 .modal-add p { margin: 0; }
 #lib-modal.big { width: min(1240px, calc(100vw - 24px)); }
@@ -803,6 +810,8 @@ button.icon:hover { color: var(--text); }
 .place-test .pt-text { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
 .place-test .button { margin-left: auto; flex: none; text-decoration: none; }
 .develop-patch { margin: 12px 0 0; padding: 12px 14px; border: 1px solid rgba(139, 124, 255, .4); border-radius: var(--radius); background: var(--accent-soft); display: flex; flex-direction: column; gap: 6px; }
+.mode-choice { display: flex; flex-wrap: wrap; gap: 8px; margin: 10px 0 0; }
+.mode-choice form { margin: 0; }
 .develop-patch.ok { border-color: rgba(80, 200, 120, .45); background: transparent; }
 .develop-patch.failed { border-color: rgba(230, 90, 90, .5); background: transparent; }
 .develop-patch .dp-head { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }

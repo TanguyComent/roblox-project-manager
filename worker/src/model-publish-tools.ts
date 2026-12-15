@@ -14,7 +14,8 @@ export interface ModelsApi {
   search(q: { query?: string; id?: string }): Promise<Record<string, unknown>>
   publish(req: { modelId: string; mesh: boolean; animations: string[]; textures?: string[] }): Promise<Record<string, unknown>>
   /** GLB d'un modele (pour repartir de lui dans l'atelier). */
-  file?(id: string): Promise<Buffer>
+  /** Fichier d'un modele : son GLB, ou (kind = blend) le fichier .blend dont il est construit. */
+  file?(id: string, kind?: 'glb' | 'blend'): Promise<Buffer>
   /** Ajoute (ou remplace a nom egal) une variante de texture d'un modele. */
   addTexture?(req: { modelId: string; name: string; data: string }): Promise<Record<string, unknown>>
 }
@@ -43,6 +44,10 @@ export interface ModelEntry {
   animations: (Asset & { name: string; duration: number })[]
   textures: (Asset & { name: string })[]
   script: string | null
+  /** Construit a partir d'un fichier .blend (rig d'animation par exemple) : model_get le depose dans l'atelier. */
+  blend: boolean
+  /** Modification proposee d'un modele de la bibliotheque, en attente de validation (identifiant du modele vise). */
+  proposalOf: string | null
 }
 
 const asset = (v: unknown): Asset => {
@@ -64,6 +69,7 @@ export function parseModels(raw: unknown): ModelEntry[] {
       animations: (Array.isArray(m.animations) ? m.animations : []).flatMap((a) => (isObj(a) && typeof a.name === 'string' ? [{ ...asset(a), name: a.name.slice(0, 40), duration: typeof a.duration === 'number' ? a.duration : 0 }] : [])).slice(0, 12),
       textures: (Array.isArray(m.textures) ? m.textures : []).flatMap((a) => (isObj(a) && typeof a.name === 'string' ? [{ ...asset(a), name: a.name.slice(0, 40) }] : [])).slice(0, 20),
       script: typeof m.script === 'string' ? m.script.slice(0, 60_000) : null,
+      blend: m.blend === true, proposalOf: typeof m.proposal_of === 'string' && ID.test(m.proposal_of) ? m.proposal_of : null,
     })
   }
   return out
@@ -71,7 +77,7 @@ export function parseModels(raw: unknown): ModelEntry[] {
 
 const state = (a: Asset | null) => (!a ? 'sans fichier pour Roblox' : a.status === 'published' && a.reference ? `importe : ${a.reference}` : a.status === 'publishing' ? 'import en cours (moderation Roblox)' : a.status === 'failed' ? `import echoue : ${a.error ?? 'erreur'}` : 'pas encore importe sur Roblox')
 
-const line = (m: ModelEntry) => `- ${m.title || '(sans titre)'} [id ${m.id}] ${m.inLibrary ? '' : '(brouillon d\'un chat, pas encore valide) '}: ${m.description || '-'}\n    ${m.rigged ? `rigge (${m.bones.length} os)` : 'sans squelette'} · ${m.triangles} triangles · maillage : ${state(m.mesh)}\n    animations : ${m.animations.length ? m.animations.map((a) => `${a.name} (${a.duration} s, ${state(a)})`).join(' ; ') : 'aucune'}${m.textures.length ? `
+const line = (m: ModelEntry) => `- ${m.title || '(sans titre)'} [id ${m.id}] ${m.inLibrary ? '' : m.proposalOf ? `(modification de ${m.proposalOf} en attente de validation) ` : '(brouillon d\'un chat, pas encore valide) '}: ${m.description || '-'}\n    ${m.rigged ? `rigge (${m.bones.length} os)` : 'sans squelette'} · ${m.triangles} triangles · maillage : ${state(m.mesh)}\n    animations : ${m.animations.length ? m.animations.map((a) => `${a.name} (${a.duration} s, ${state(a)})`).join(' ; ') : 'aucune'}${m.textures.length ? `
     variantes de texture : ${m.textures.map((t) => `${t.name} (${state(t)})`).join(' ; ')}` : ''}`
 
 export function modelPublishTools(st: ModelPublishState): ToolDef[] {
@@ -95,7 +101,8 @@ export function modelPublishTools(st: ModelPublishState): ToolDef[] {
     name: 'model_get',
     description: "Recupere un modele 3D de l'utilisateur : ses os, ses animations, son etat sur Roblox et SON SCRIPT BLENDER. "
       + "Pour AJOUTER une animation a un modele existant (sans refaire ni reimporter le maillage) : appelle model_get, puis model_build avec CE script complete par la nouvelle animation, en reprenant le `name` indique (les anciennes animations deja importees sur Roblox sont conservees telles quelles), "
-      + "puis montre le resultat avec un bloc rpm-model. Pour changer le maillage lui-meme, garde les memes noms de pieces (le squelette doit rester identique).",
+      + "puis montre le resultat avec un bloc rpm-model. Pour changer le maillage lui-meme, garde les memes noms de pieces (le squelette doit rester identique). "
+      + "Tu peux modifier N'IMPORTE QUEL modele de la bibliotheque : la modification est PROPOSEE a l'utilisateur, qui la valide dans le chat ; tant qu'elle n'est pas validee, le modele de la bibliotheque ne change pas et ses nouvelles animations ne s'importent pas sur Roblox.",
     inputSchema: { type: 'object', properties: { id: { type: 'string', description: 'Identifiant renvoye par model_search.' } }, required: ['id'] },
     async run(args): Promise<ToolResult> {
       if (!st.api) return unavailable()
@@ -113,7 +120,10 @@ export function modelPublishTools(st: ModelPublishState): ToolDef[] {
           const dir = join(st.atelier, LIBRARY_DIR)
           mkdirSync(dir, { recursive: true })
           writeFileSync(join(dir, `${m.slug}.glb`), glb)
-          files = `\nFichier du modele : ${LIBRARY_DIR}/${m.slug}.glb (utilisable comme base de model_build).`
+          if (m.blend) {
+            writeFileSync(join(dir, `${m.slug}.blend`), await st.api.file(m.id, 'blend'))
+            files = `\nFichier source : ${LIBRARY_DIR}/${m.slug}.blend (rig et controleurs compris) : c'est LA base de model_build pour ce modele (base = ${LIBRARY_DIR}/${m.slug}.blend), avec son script ci-dessous complete.`
+          } else files = `\nFichier du modele : ${LIBRARY_DIR}/${m.slug}.glb (utilisable comme base de model_build).`
           const tex = baseColorImage(glb)
           if (tex.image) {
             const rel = `${LIBRARY_DIR}/${m.slug}.texture.${tex.image.mime === 'image/png' ? 'png' : 'jpg'}`
@@ -124,7 +134,7 @@ export function modelPublishTools(st: ModelPublishState): ToolDef[] {
         } catch (e) { files = `\n(Fichier du modele indisponible : ${e instanceof Error ? e.message.slice(0, 120) : 'erreur'})` }
       }
       const script = m.script ? `\nScript Blender du modele :\n\`\`\`python\n${m.script}\n\`\`\`` : `\n(Ce modele n'a pas de script : il n'a pas ete construit par une IA. Pour le modifier, le rigger ou l'animer, pars de son fichier : model_build avec base = ${LIBRARY_DIR}/${m.slug}.glb.)`
-      return text(`${line(m)}\nOs : ${m.bones.join(', ') || '-'}${files}\nPour le modifier ou lui ajouter une animation : model_build avec name = « ${m.slug} » (cela remplace ce modele dans la bibliotheque).${script}`)
+      return text(`${line(m)}\nOs : ${m.bones.join(', ') || '-'}${files}\nPour le modifier ou lui ajouter une animation : model_build avec name = « ${m.slug} »${m.blend ? ` et base = ${LIBRARY_DIR}/${m.slug}.blend` : ''}, puis montre-le avec un bloc rpm-model : ${m.inLibrary ? "c'est une MODIFICATION PROPOSEE, que l'utilisateur valide (ou non) dans le chat ; le modele de sa bibliotheque ne change qu'apres sa validation, et les nouvelles animations ne peuvent etre importees sur Roblox qu'ensuite" : 'cela met a jour ce brouillon'}.${script}`)
     },
   }
 

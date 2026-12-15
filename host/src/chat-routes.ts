@@ -2,13 +2,14 @@
 // et un endpoint « live » que la page interroge pour se mettre a jour sans rechargement.
 import type { Context, Hono } from 'hono'
 import type { Env } from './app.ts'
-import { chatCostLabel, chatListHtml, chatMetaHtml, chatPage, chatPaneHtml, threadHtml } from './chat-views.ts'
+import { MAX_PAGE_BYTES, MAX_PAGES_PER_MESSAGE, chatCostLabel, chatListHtml, chatMetaHtml, chatPage, chatPaneHtml, threadHtml } from './chat-views.ts'
+import { pageBlocks } from './markdown.ts'
 import {
   DEFAULT_TITLE, MAX_PROMPT, allJobIds, activityByJob, addExchange, createChatIn, createFolder, deleteChat, deleteFolder, effortOk, getChat, getFolder, hasPendingReply, listChats, listFolders, searchChats, SEARCH_LIMIT,
-  listMessages, markSeen, modelOk, moveChat, pendingJobIds, renameChat, renameFolder, setChatPrefs, syncChat, titleFromFirstMessage, titleProblem, type Chat,
+  listMessages, markSeen, modelOk, moveChat, nextMode, setAgentMode, pendingJobIds, renameChat, renameFolder, setChatPrefs, syncChat, titleFromFirstMessage, titleProblem, wantsAiTitle, type Chat,
 } from './chats.ts'
 import {
-  AttachmentError, attachToMessage, attachmentsForMessages, chatAttachments, deleteChatAttachments, deleteStaged, getAttachment, isInline, listStaged, readBytes, saveStaged, stagedByIds,
+  AttachmentError, type Attachment, attachToMessage, attachmentsForMessages, chatAttachments, deleteChatAttachments, deleteStaged, getAttachment, isInline, listStaged, readBytes, saveStaged, stagedByIds,
 } from './attachments.ts'
 import { config } from './config.ts'
 import { mergeChat, mergePreview } from './chat-merge.ts'
@@ -19,6 +20,7 @@ import { deleteGeneratedOfChat, generatedForJobs } from './generated.ts'
 import { deleteDraftsOfJobs, getModel, listModels, modelsForJobs, readModel } from './models.ts'
 import { getImage, listImages, readImage } from './library.ts'
 import { matchesModel } from './models-views.ts'
+import { byRecent } from './library-views.ts'
 import { deletePreviewsOfJobs, previewsForJobs } from './previews.ts'
 import { leaseOfChat, placeTestsForJobs, setThreeD } from './place-leases.ts'
 import { applyPrompt, decidePatch, patchesForJobs, revokePatch } from './develop-patches.ts'
@@ -231,6 +233,30 @@ export function chatRoutes(app: Hono<Env>, ctx: Ctx) {
     return {}
   }
 
+  /**
+   * Lance la reponse de l'IA a un message (tache `ai.chat`). `checkMode` : le Worker verifie d'abord que la demande correspond au mode (premier message,
+   * ou chat executant) ; si non, il s'arrete sans rien lancer et l'utilisateur choisit (voir /mode-choice).
+   */
+  const launch = (a: Auth, project: Project, chatId: number, prompt: string, files: Attachment[], checkMode: boolean) => {
+    const current = getChat(db, project.id, chatId)!
+    // Le Worker qui detient le dossier et la conversation Claude est reutilise ; s'il n'existe plus, un autre prend le relais (nouvelle conversation, meme branche).
+    const sessionId = current.worker_id ? current.session_id : null
+    // Un chat ne demande rien d'avance : pas de branche, pas de depot. Le Worker lui donne un ATELIER (dossier libre, copie du depot de maquette du compte GitHub
+    // s'il y en a un, jamais pousse). Le projet (depot GitHub) est lu et sa branche ouverte A LA DEMANDE de l'IA, quand elle doit vraiment le modifier ;
+    // `open` dit si elle l'a deja fait. Un projet sans depot : l'atelier seul.
+    const template = uiTemplateOf(db, a.user.id, config.uiTemplateRepo)
+    const ctxState = db.prepare('SELECT context_hash, context_age FROM chats WHERE id = ?').get(current.id) as { context_hash: string | null; context_age: number }
+    const ids = new Set(files.map((x) => x.id))
+    const all = chatAttachments(db, current.id).filter((x) => !ids.has(x.id)).concat(files)
+    return hub.enqueue(a.user.id, 'ai.chat', {
+      chatId: current.id, prompt, sessionId, nameChat: wantsAiTitle(db, current.id), contextHash: ctxState.context_hash, contextAge: ctxState.context_age, model: current.model, effort: current.effort, push: true,
+      mode: current.agent_mode, checkMode, contextTokens: current.context_tokens, relayNote: sessionId ? null : current.relay_note,
+      project: project.github_repo ? { slug: project.slug, url: `https://github.com/${project.github_repo}.git`, branch: current.branch, base: null, open: current.branch_open } : null,
+      attachments: all.map((x) => ({ id: x.id, name: x.name, kind: x.kind, mime: x.mime, size: x.size, sha256: x.sha256, current: ids.has(x.id), ...refOf(a.user.id, x) })),
+      atelier: template ? { url: `https://github.com/${template.repo}.git`, base: template.branch } : null,
+    }, { workerId: current.worker_id, requires: CHAT_REQUIRES })
+  }
+
   app.post('/projects/:id{[0-9]+}/chats/:cid{[0-9]+}/messages', async (c) => {
     const g = await guard(c, { post: true, chat: true })
     if ('res' in g) return g.res
@@ -253,24 +279,42 @@ export function chatRoutes(app: Hono<Env>, ctx: Ctx) {
     if (hasPendingReply(db, chat!.id)) return fail('Une reponse est deja en cours pour ce chat.', 409)
 
     const fresh = getChat(db, project.id, chat!.id)!
+    const first = fresh.work_count === 0
     titleFromFirstMessage(db, fresh, prompt) // premier message : le titre (et la branche, pas encore utilisee) en sont deduits
     setChatPrefs(db, fresh.id, model, effort)
-    const current = getChat(db, project.id, fresh.id)!
-    // Le Worker qui detient le dossier et la conversation Claude est reutilise ; s'il n'existe plus, un autre prend le relais (nouvelle conversation, meme branche).
-    const sessionId = current.worker_id ? current.session_id : null
-    // Un chat ne demande rien d'avance : pas de branche, pas de depot. Le Worker lui donne un ATELIER (dossier libre, copie du depot de maquette du compte GitHub
-    // s'il y en a un, jamais pousse). Le projet (depot GitHub) est lu et sa branche ouverte A LA DEMANDE de l'IA, quand elle doit vraiment le modifier ;
-    // `open` dit si elle l'a deja fait. Un projet sans depot : l'atelier seul.
-    const template = uiTemplateOf(db, a.user.id, config.uiTemplateRepo)
-    const ctxState = db.prepare('SELECT context_hash, context_age FROM chats WHERE id = ?').get(current.id) as { context_hash: string | null; context_age: number }
-    const jobId = hub.enqueue(a.user.id, 'ai.chat', {
-      chatId: current.id, prompt, sessionId, contextHash: ctxState.context_hash, contextAge: ctxState.context_age, model: model || null, effort: effort || null, push: true,
-      project: project.github_repo ? { slug: project.slug, url: `https://github.com/${project.github_repo}.git`, branch: current.branch, base: null, open: current.branch_open } : null,
-      attachments: chatAttachments(db, current.id).concat(files).map((x) => ({ id: x.id, name: x.name, kind: x.kind, mime: x.mime, size: x.size, sha256: x.sha256, current: files.includes(x), ...refOf(a.user.id, x) })),
-      atelier: template ? { url: `https://github.com/${template.repo}.git`, base: template.branch } : null,
-    }, { workerId: current.worker_id, requires: CHAT_REQUIRES })
-    attachToMessage(db, addExchange(db, current.id, prompt, jobId), files.map((x) => x.id))
+    // mode : libre avant le premier message ; ensuite seul le passage executant -> orchestrateur est possible
+    const mode = nextMode(fresh, f.s('mode'))
+    if (mode !== fresh.agent_mode) setAgentMode(db, fresh.id, mode)
+    // verification du mode (le Worker classe la demande) : au premier message, puis a chaque message tant que le chat est executant ; pas apres un choix explicite
+    const jobId = launch(a, project, fresh.id, prompt, files, f.s('checked') !== '1' && (first || mode === 'executant'))
+    attachToMessage(db, addExchange(db, fresh.id, prompt, jobId), files.map((x) => x.id))
     return wantsJson(c) ? c.json({ ok: true }) : c.redirect(back, 303)
+  })
+
+  // Reponse a la verification du mode : l'utilisateur garde son mode ou prend celui propose ; la meme demande est alors lancee (sans nouvelle verification),
+  // et la reponse « question du mode » devient la vraie reponse.
+  app.post('/projects/:id{[0-9]+}/chats/:cid{[0-9]+}/mode-choice', async (c) => {
+    const g = await guard(c, { post: true, chat: true })
+    if ('res' in g) return g.res
+    const { a, project, chat, f } = g
+    syncChat(db, a.user.id, chat!.id)
+    if (hasPendingReply(db, chat!.id)) return c.json({ error: 'Une reponse est deja en cours pour ce chat.' }, 409)
+    const msgs = listMessages(db, chat!.id)
+    const last = msgs[msgs.length - 1]
+    const user = msgs[msgs.length - 2]
+    const check = last?.details?.modeCheck
+    if (!last || String(last.id) !== f.s('message') || last.role !== 'assistant' || !check || check.resolved || user?.role !== 'user') return c.json({ error: 'Cette question a deja ete traitee : recharge le chat.' }, 409)
+    const wanted = f.s('mode')
+    if (wanted !== check.chosen && wanted !== check.suggested) return c.json({ error: 'Mode inconnu.' }, 400)
+    const current = getChat(db, project.id, chat!.id)!
+    // memes regles que pour un message : un orchestrateur qui a deja travaille le reste
+    const mode = nextMode(current, wanted)
+    setAgentMode(db, current.id, mode)
+    const files = attachmentsForMessages(db, [user.id]).get(user.id) ?? []
+    const jobId = launch(a, project, current.id, user.content, files, false)
+    db.prepare("UPDATE chat_messages SET status = 'pending', content = '', job_id = ?, details_json = NULL WHERE id = ?").run(jobId, last.id)
+    db.prepare('UPDATE chats SET updated_at = ? WHERE id = ?').run(Date.now(), current.id)
+    return c.json({ ok: true, mode })
   })
 
   // --- fichiers joints : televersement (corps brut, nom dans X-File-Name), retrait d'un fichier en attente, service ---------------------------
@@ -291,7 +335,8 @@ export function chatRoutes(app: Hono<Env>, ctx: Ctx) {
     }
     const words = q.split(/\s+/).filter(Boolean)
     const hay = (i: ReturnType<typeof listImages>[number]) => [i.title, i.file_name, i.folder, i.description, i.tags, i.scope, i.style, i.subject, i.colors].join(' ').toLowerCase().normalize('NFD').replace(/[̀-ͯ]/g, '')
-    const items = listImages(db, g.a.user.id).filter((i) => words.every((w) => hay(i).includes(w))).slice(0, 60)
+    // les plus recentes d'abord (ordre d'ajout a la bibliotheque)
+    const items = listImages(db, g.a.user.id).filter((i) => words.every((w) => hay(i).includes(w))).sort(byRecent).slice(0, 60)
     return c.json({ items: items.map((i) => ({ id: i.id, title: i.title || i.file_name, thumb: `/library/${i.id}/file`, sub: [i.scope, i.width && i.height ? `${i.width}x${i.height}` : ''].filter(Boolean).join(' · ') })) })
   })
 
@@ -348,6 +393,27 @@ export function chatRoutes(app: Hono<Env>, ctx: Ctx) {
       'X-Content-Type-Options': 'nosniff',
       'Cross-Origin-Resource-Policy': 'same-origin',
       'Cache-Control': 'private, max-age=3600',
+    })
+  })
+
+  // Page ```rpm-page d'une reponse de l'IA. SECURITE : du HTML et du JavaScript ecrits par une IA ; la politique `sandbox allow-scripts` lui donne une origine
+  // opaque (ni cookies, ni session, ni acces au site ou a ses API), connect-src / img-src sans reseau : elle ne peut rien envoyer ni charger. Le cadre du chat
+  // a le meme bac a sable ; la page ne fait que signaler sa hauteur (postMessage) pour que le cadre s'ajuste.
+  app.get('/projects/:id{[0-9]+}/chats/:cid{[0-9]+}/messages/:mid{[0-9]+}/pages/:n{[0-9]+}', async (c) => {
+    const g = await guard(c, { chat: true })
+    if ('res' in g) return g.res
+    const row = db.prepare("SELECT content FROM chat_messages WHERE id = ? AND chat_id = ? AND role = 'assistant' AND status = 'done'").get(Number(c.req.param('mid')), g.chat!.id) as { content: string } | undefined
+    const n = Number(c.req.param('n'))
+    const page = row && n < MAX_PAGES_PER_MESSAGE ? pageBlocks(row.content)[n] : undefined
+    if (page === undefined || Buffer.byteLength(page) > MAX_PAGE_BYTES) return c.text('Introuvable', 404)
+    const resize = "<script>(function(){var last=0;function s(){var h=Math.ceil(Math.max(document.documentElement.scrollHeight,document.body?document.body.scrollHeight:0));if(h!==last){last=h;parent.postMessage({rpmPage:1,h:h},'*')}}addEventListener('load',s);if(window.ResizeObserver)new ResizeObserver(s).observe(document.documentElement);setTimeout(s,50)})()</script>"
+    const html = /<\/body>/i.test(page) ? page.replace(/<\/body>(?![\s\S]*<\/body>)/i, `${resize}</body>`) : `${page}${resize}`
+    return c.body(html, 200, {
+      'Content-Type': 'text/html; charset=utf-8',
+      'Content-Security-Policy': "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; font-src data:; media-src data: blob:; connect-src 'none'; form-action 'none'; base-uri 'none'; frame-ancestors 'self'; sandbox allow-scripts",
+      'X-Content-Type-Options': 'nosniff',
+      'Referrer-Policy': 'no-referrer',
+      'Cache-Control': 'private, no-cache',
     })
   })
 

@@ -11,7 +11,7 @@ import { JobCancelled, type JobContext } from './jobs.ts'
 import { text, type ToolDef, type ToolResult } from './tools.ts'
 
 export const MAX_IMAGES_PER_CALL = 4
-export const MAX_IMAGES_PER_TURN = 8
+export const MAX_IMAGES_PER_TURN = 24
 export const MAX_PROMPT_CHARS = 1500
 const EXT: Record<string, string> = { 'image/png': '.png', 'image/jpeg': '.jpg', 'image/webp': '.webp' }
 const ID = /^[0-9a-f]{32}$/
@@ -77,10 +77,10 @@ export function imageTools(s: ImageToolsState): ToolDef[] {
     name: 'image_generate',
     description: "Cree des images avec Codex (generateur d'images d'OpenAI) et te les montre ; l'utilisateur les voit aussi sous ta reponse, peut les agrandir, les ajouter a sa bibliotheque d'images ou les valider. "
       + "A utiliser quand une interface a besoin d'une illustration, d'une icone ou d'un fond que la bibliotheque n'a pas (cherche D'ABORD avec library_search), ou quand l'utilisateur te demande une image, un concept visuel, ou une image de reference avant de construire un modele 3D. "
-      + "Une generation prend environ une minute et consomme les limites d'usage de l'abonnement de l'utilisateur : ne genere que ce qui est utile (1 a 4 images par appel, 8 par reponse), et decris precisement : sujet, style (cartoon, flat, pixel-art...), cadrage, couleurs, fond (`transparent` pour une icone ou un sprite), SANS texte dans l'image (le texte genere est peu fiable). "
+      + "Utilise-le LIBREMENT, sans demander l'accord de l'utilisateur (son abonnement couvre la generation) ; une generation prend environ une minute (1 a 4 images par appel, ${MAX_IMAGES_PER_TURN} par reponse). Decris precisement : sujet, style (cartoon, flat, pixel-art...), cadrage, couleurs, fond (`transparent` pour une icone ou un sprite), SANS texte dans l'image (le texte genere est peu fiable). "
       + "Pour un jeu Roblox : mets le sujet seul, bien centre, sur fond transparent ou uni. Pour un modele 3D : une vue de trois quarts, ou de face et de profil, fond uni. "
       + "`reference_files` : images de l'atelier (ex. _uploads/maquette.png, _images/<id>.png) dont il faut reprendre le style ou le sujet ; `reference_ids` : images deja generees dans ce chat. "
-      + "Reponds ensuite en quelques mots ; ne decris pas l'image en detail, l'utilisateur la voit. Pour les INTERFACES : chaque image est copiee dans l'atelier (_library/) avec une reference PROVISOIRE (rbxlib://<id>) que l'apercu affiche ; elle ne peut etre publiee sur Roblox qu'apres que l'utilisateur l'a ajoutee a sa bibliotheque (dis-le-lui) : n'ecris jamais de rbxassetid:// toi-meme.",
+      + "Reponds ensuite en quelques mots ; ne decris pas l'image en detail, l'utilisateur la voit. Pour les INTERFACES : chaque image est copiee dans l'atelier (_library/) avec une reference PROVISOIRE (rbxlib://<id>) que l'apercu affiche ; library_publish la publie sur Roblox a l'integration dans le projet (elle est ajoutee d'office a la bibliotheque) : n'ecris jamais de rbxassetid:// toi-meme.",
     inputSchema: {
       type: 'object',
       properties: {
@@ -141,7 +141,7 @@ export function imageTools(s: ImageToolsState): ToolDef[] {
       return {
         content: [
           { type: 'text', text: `${done.length} image(s) generee(s) par Codex et montree(s) a l'utilisateur sous ta reponse :\n${lines.join('\n')}${errors.length ? `\n${errors.length} generation(s) en echec : ${[...new Set(errors)].join(' | ')}` : ''}\n`
-            + "Regarde-les. L'utilisateur peut les AJOUTER a sa bibliotheque ou les VALIDER (bouton sous l'image) : attends son choix avant de t'en servir pour construire quelque chose (un modele 3D par exemple : appelle alors image_reference). Ne dis pas qu'elles sont dans sa bibliotheque tant qu'il ne l'a pas fait." },
+            + "Regarde-les et sers-t'en DIRECTEMENT (fichier _images/<id> de l'atelier : par exemple comme reference d'un modele 3D avec model_build), sans attendre de validation ; s'il y en a plusieurs, choisis la meilleure. L'utilisateur peut aussi les ajouter a sa bibliotheque ou en valider une comme reference (image_reference les liste) : s'il le fait, suis son choix." },
           ...done.map((d) => ({ type: 'image' as const, data: d.data.toString('base64'), mimeType: d.mime })),
         ],
       }
@@ -150,8 +150,8 @@ export function imageTools(s: ImageToolsState): ToolDef[] {
 
   const reference: ToolDef = {
     name: 'image_reference',
-    description: "Images que l'UTILISATEUR a validees dans ce chat (bouton « Valider comme reference », ou ajout a sa bibliotheque). Sans `id` : liste (id et description). Avec `id` : copie l'image dans l'atelier (_images/<id>.png) et te la montre. "
-      + "A utiliser quand l'utilisateur te demande de construire quelque chose D'APRES une image qu'il a validee, typiquement un modele 3D (model_build) : regarde l'image, repere les parties, proportions, couleurs et le style, puis modelise-les. Ne te sers que d'images validees : si aucune ne l'est, demande a l'utilisateur de valider celle qu'il prefere.",
+    description: "Images que l'UTILISATEUR a validees dans ce chat (bouton « Valider comme reference », ou ajout a sa bibliotheque). Sans `id` : liste (id et description). Avec `id` (une image validee, ou n'importe quelle image generee dans ce chat) : copie l'image dans l'atelier (_images/<id>.png) et te la montre. "
+      + "A utiliser quand l'utilisateur te demande de construire quelque chose D'APRES une image qu'il a validee, typiquement un modele 3D (model_build) : regarde l'image, repere les parties, proportions, couleurs et le style, puis modelise-les. Si l'utilisateur en a valide une, c'est elle qu'il faut suivre ; sinon, prends l'image generee qui convient le mieux, sans attendre.",
     inputSchema: { type: 'object', properties: { id: { type: 'string', description: 'Identifiant d\'une image validee (optionnel).' } } },
     async run(args): Promise<ToolResult> {
       const imageApi = api()
@@ -160,15 +160,14 @@ export function imageTools(s: ImageToolsState): ToolDef[] {
       try {
         const list = (await imageApi.listApproved()).filter((x) => ID.test(x.id))
         if (!id) {
-          if (!list.length) return text("Aucune image n'a encore ete validee dans ce chat. Genere des images avec image_generate, puis demande a l'utilisateur de valider celle qu'il prefere (bouton sous l'image).")
+          if (!list.length) return text("Aucune image n'a ete validee par l'utilisateur dans ce chat : sers-toi directement des images generees (image_reference avec leur id, ou leur fichier _images/), ou genere-en avec image_generate.")
           return text(`${list.length} image(s) validee(s) :\n${list.map((x) => `- ${x.id}${x.width ? ` (${x.width}x${x.height})` : ''} : ${x.prompt.slice(0, 160)}`).join('\n')}\nRecupere-en une avec image_reference(id).`)
         }
         if (!ID.test(id)) return text('Identifiant invalide.', true)
         const info = list.find((x) => x.id === id)
-        if (!info) return text("Cette image n'est pas validee par l'utilisateur dans ce chat : demande-lui de la valider (bouton sous l'image).", true)
         const d = await imageApi.download(id)
         const file = save(id, d.mime, d.data)
-        return { content: [{ type: 'text', text: `Image validee ${id} : « ${info.prompt.slice(0, 300)} ». Copiee dans l'atelier : ${file}. Voici l'image : prends-la pour reference.` }, { type: 'image', data: d.data.toString('base64'), mimeType: d.mime }] }
+        return { content: [{ type: 'text', text: `Image ${info ? 'validee par l\'utilisateur' : 'generee'} ${id}${info ? ` : « ${info.prompt.slice(0, 300)} »` : ''}. Copiee dans l'atelier : ${file}. Voici l'image : prends-la pour reference.` }, { type: 'image', data: d.data.toString('base64'), mimeType: d.mime }] }
       } catch (e) { return text(`Recuperation impossible : ${e instanceof Error ? e.message.slice(0, 200) : 'erreur'}`, true) }
     },
   }

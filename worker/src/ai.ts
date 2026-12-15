@@ -49,10 +49,16 @@ export interface AiOptions {
   toolServer?: ToolServer
   /** Commande du CLI (par defaut `claude`). Les tests y mettent un faux CLI. */
   claude?: { cmd: string; args: string[] }
+  /** Choix du nom d'un chat a partir de son premier message (par defaut : un appel court du CLI, modele AI_TITLE_MODEL ou « haiku »). */
+  nameChat?: (prompt: string, ctx: Pick<JobContext, 'signal'>) => Promise<string | null>
+  /** Classement d'une demande (simple ou grosse) pour verifier le mode du chat (par defaut : un appel court du CLI, modele AI_TITLE_MODEL ou « haiku »). null : pas d'avis. */
+  classify?: (prompt: string, ctx: Pick<JobContext, 'signal'>) => Promise<Triage | null>
+  /** Taille de contexte (tokens) au-dela de laquelle la conversation est resumee en fin de tour et la suivante repart d'un contexte neuf ; 0 = jamais. Defaut : AI_RELAY_TOKENS, sinon 150 000. */
+  relayTokens?: number
   /** CLI Codex (par defaut `codex`) pour la generation d'images ; false : desactivee. Les tests y mettent un faux CLI. */
   codex?: CodexCli | false
   timeoutMs?: number
-  /** Plafonds PAR MESSAGE (une invocation du CLI) : nombre de tours et cout estime en dollars ; 0 = pas de plafond. Defaut : variables AI_MAX_TURNS (60) et AI_MAX_BUDGET_USD (20 : un filet de securite contre un bug, pas une limite de travail). */
+  /** Plafonds PAR MESSAGE (une invocation du CLI) : nombre de tours et cout estime en dollars ; 0 = pas de plafond. Defaut : variables AI_MAX_TURNS et AI_MAX_BUDGET_USD, sans plafond si elles sont absentes. */
   maxTurns?: number
   maxBudgetUsd?: number
   /** Outils autorises pour l'IA (regles de permissions Claude Code). */
@@ -65,7 +71,7 @@ export interface AiOptions {
 export const DEFAULT_ALLOW = ['Read', 'Edit', 'Write', 'Glob', 'Grep', 'Bash(git *)']
 export const DEFAULT_DENY = ['Bash(git push *)', 'Bash(git push)', 'Bash(git * push *)', 'Bash(git * push)', 'Bash(git remote *)', 'Bash(git * remote *)', 'WebFetch', 'WebSearch']
 /** Nos outils (serveur « rpm », voir chat-tools.ts) : les seuls outils MCP autorises. */
-export const TOOL_ALLOW = ['mcp__rpm__ui_preview', 'mcp__rpm__project', 'mcp__rpm__library_search', 'mcp__rpm__library_get', 'mcp__rpm__library_publish', 'mcp__rpm__model_build', 'mcp__rpm__model_search', 'mcp__rpm__model_get', 'mcp__rpm__model_texture', 'mcp__rpm__model_publish', 'mcp__rpm__vault_search', 'mcp__rpm__vault_read', 'mcp__rpm__vault_write', 'mcp__rpm__vault_attach', 'mcp__rpm__image_generate', 'mcp__rpm__image_reference', 'mcp__rpm__meshy_generate', 'mcp__rpm__meshy_texture', 'mcp__rpm__meshy_reduce', 'mcp__rpm__test_place']
+export const TOOL_ALLOW = ['mcp__rpm__ui_preview', 'mcp__rpm__project', 'mcp__rpm__library_search', 'mcp__rpm__library_get', 'mcp__rpm__library_publish', 'mcp__rpm__model_build', 'mcp__rpm__model_search', 'mcp__rpm__model_get', 'mcp__rpm__model_texture', 'mcp__rpm__model_publish', 'mcp__rpm__vault_search', 'mcp__rpm__vault_read', 'mcp__rpm__vault_write', 'mcp__rpm__vault_attach', 'mcp__rpm__progress_update', 'mcp__rpm__image_generate', 'mcp__rpm__image_reference', 'mcp__rpm__meshy_generate', 'mcp__rpm__meshy_texture', 'mcp__rpm__meshy_reduce', 'mcp__rpm__test_place']
 
 const MAX_PROMPT = 20_000
 const MAX_DIFF = 30_000
@@ -124,7 +130,70 @@ export function describeStreamEvent(obj: unknown, cwd: string): Step[] {
 
 const field = (p: unknown, key: string): unknown => (p && typeof p === 'object' ? (p as Record<string, unknown>)[key] : undefined)
 
-interface ClaudeResult { text: string; sessionId: string | null; costUsd: number | null; durationMs: number | null; turns: number | null; /** Un plafond (tours ou cout) a interrompu la reponse. */ limit?: 'turns' | 'budget' }
+interface ClaudeResult { text: string; sessionId: string | null; costUsd: number | null; durationMs: number | null; turns: number | null; /** Un plafond (tours ou cout) a interrompu la reponse. */ limit?: 'turns' | 'budget'; /** Taille du contexte a la derniere etape (tokens). */ contextTokens?: number | null }
+
+export type AgentMode = 'executant' | 'orchestrateur'
+export interface Triage { complex: boolean; reason: string }
+/** Seuil par defaut du relais (tokens de contexte). */
+export const RELAY_TOKENS = 150_000
+/** Une demande plus courte (« continue », « ok, vas-y ») n'est pas classee : elle poursuit le travail en cours. */
+export const TRIAGE_MIN_CHARS = 40
+
+/**
+ * Taille du contexte d'une etape du flux : l'usage d'un message de l'agent PRINCIPAL (ceux des sous-agents portent parent_tool_use_id) =
+ * entree + cache relu + cache ecrit. null si l'evenement n'en porte pas.
+ */
+export function contextTokensOf(obj: unknown): number | null {
+  const j = obj as { type?: string; parent_tool_use_id?: unknown; message?: { usage?: Record<string, unknown> } }
+  if (j?.type !== 'assistant' || j.parent_tool_use_id || !j.message?.usage) return null
+  const u = j.message.usage
+  const n = (k: string) => (typeof u[k] === 'number' ? (u[k] as number) : 0)
+  const t = n('input_tokens') + n('cache_read_input_tokens') + n('cache_creation_input_tokens')
+  return t > 0 ? t : null
+}
+
+const triagePrompt = (message: string) => `Tu classes la demande d'un utilisateur a un agent IA qui developpe son jeu Roblox (code Luau, interfaces, modeles 3D, images, tests dans Studio).
+SIMPLE : une question, une discussion, une retouche ou une petite tache en quelques etapes (une image, un modele, un correctif localise, la suite de la tache en cours).
+COMPLEXE : une grosse tache en plusieurs etapes lourdes (implementer une fonctionnalite entiere ou un systeme, plusieurs modeles ou animations a la suite, beaucoup de fichiers a lire et modifier, generation puis integration puis tests).
+Reponds UNIQUEMENT par un objet JSON sur une ligne, sans outil : {"complexite": "simple" ou "complexe", "raison": "<une phrase courte en francais>"}
+
+Demande :
+"""
+${message.slice(0, 3000).replace(/"""/g, '"')}
+"""`
+
+/** Lit la reponse du classement ; null si illisible. */
+export function parseTriage(raw: string): Triage | null {
+  const m = /\{[\s\S]*\}/.exec(raw)
+  if (!m) return null
+  try {
+    const j = JSON.parse(m[0]) as Record<string, unknown>
+    const c = String(j.complexite ?? j.complexity ?? '').toLowerCase()
+    if (c !== 'simple' && c !== 'complexe' && c !== 'complex') return null
+    return { complex: c !== 'simple', reason: typeof j.raison === 'string' ? j.raison.replace(/[\u0000-\u001f]/g, ' ').trim().slice(0, 240) : '' }
+  } catch { return null }
+}
+
+/** Consignes propres au mode de l'agent (dans le contexte : changer de mode renvoie le contexte). */
+export const modeContext = (mode: AgentMode) => mode === 'orchestrateur'
+  ? `MODE ORCHESTRATEUR : tu es le CHEF DE PROJET de ce chat. Tout ton contexte est relu a chaque etape : garde-le PETIT. Delegue chaque GROSSE etape a un sous-agent (outil Agent, type general-purpose) et ne garde que son compte rendu : generer et choisir des images, un modele 3D (model_build, Meshy), implementer une fonctionnalite, tester dans Studio, explorer beaucoup de fichiers. Fais toi-meme les petites choses : repondre, une retouche de quelques lignes, lire un fichier court.
+BRIEF D'UN SOUS-AGENT : il ne voit PAS cette conversation. Commence chaque brief par « Lis d'abord _rpm/contexte.md (regles et chemins de ce chat). », puis donne l'objectif precis, les fichiers, images et modeles concernes (chemins exacts), les decisions et preferences de l'utilisateur utiles, ce qui est hors perimetre, et ce qu'il doit te renvoyer : un compte rendu de 15 lignes au plus (fait / pas fait, fichiers modifies, chemins des images et modeles produits, problemes), plus les blocs rpm-ui / rpm-model / rpm-page a montrer, recopies tels quels ; ni image ni long extrait dans le compte rendu.
+FAIS-LUI CONFIANCE : ne relis pas ses fichiers ni ses images pour verifier (c'est ce qui remplit ton contexte). L'utilisateur voit lui-meme les images generees, les modeles et les apercus : c'est lui qui valide. Si un sous-agent signale un doute, relance-le avec un brief precis ou pose la question a l'utilisateur.
+PARALLELE : des etapes independantes peuvent tourner en meme temps (plusieurs appels Agent dans le meme message), sauf si elles touchent les memes fichiers ou Studio (une seule place de test par chat : un seul sous-agent a la fois dessus).
+TA REPONSE FINALE : resume en quelques phrases et RECOPIE les blocs rpm-ui / rpm-model / rpm-page renvoyes par les sous-agents (sinon l'utilisateur ne les voit pas).
+`
+  : `MODE EXECUTANT : fais le travail toi-meme. Pour une exploration large (beaucoup de fichiers a parcourir), tu peux confier la recherche a un sous-agent (outil Agent) qui te rend un resume.
+`
+
+/** Le contexte du chat pour les sous-agents de l'orchestrateur, depose dans l'atelier (_rpm/contexte.md) a chaque tour : memes regles, sans le role de chef. */
+export const subagentContext = (context: string) => `${context.replace(/\[Demande\]\s*$/, '').replace(/^MODE ORCHESTRATEUR[\s\S]*?^TA REPONSE FINALE[^\n]*\n/m, '')}
+TU ES UN SOUS-AGENT : l'agent principal t'a confie une etape. Fais-la entierement, puis rends-lui un compte rendu COURT (15 lignes au plus : fait / pas fait, fichiers modifies, chemins des images et modeles produits, problemes) avec les blocs rpm-ui / rpm-model / rpm-page a montrer, recopies tels quels. Pas d'image ni de long extrait dans ce compte rendu.
+`
+
+export const relayPrompt = (tokens: number) => `[Relais automatique]
+Cette conversation devient longue (contexte d'environ ${Math.round(tokens / 1000)}k tokens) : la suite continuera dans une conversation NEUVE qui ne verra que ton compte rendu ci-dessous (et l'avancement du projet).
+1. Si l'avancement du projet a change et que l'outil progress_update existe, mets-le a jour.
+2. Puis reponds UNIQUEMENT par un compte rendu de relais (400 mots au plus) : la demande en cours et son objectif, ce qui est fait, les decisions et preferences de l'utilisateur, les fichiers, images et modeles cles (chemins exacts), la place de test eventuelle, et ce qui reste a faire. N'appelle aucun autre outil et n'ajoute aucun bloc rpm-*.`
 
 /** Le contexte complet (regles, atelier, branche) est renvoye au plus tous les N messages meme s'il n'a pas change : la compaction automatique de Claude peut en resumer les details. */
 export const CONTEXT_REFRESH = 10
@@ -190,7 +259,8 @@ export function runClaude(cmd: string, args: string[], cwd: string, prompt: stri
     }
     const finish = (fn: () => void) => { if (done) return; done = true; clearTimeout(timer); ctx.signal.removeEventListener('abort', onAbort); fn() }
     const onAbort = () => { killTree(child.pid); finish(() => reject(new JobCancelled())) }
-    const timer = setTimeout(() => { killTree(child.pid); finish(() => reject(new GitError(`Claude n'a pas termine en ${Math.round(timeoutMs / 60000)} min : interrompu.`))) }, timeoutMs)
+    // timeoutMs = 0 : pas de duree maximale (une reponse de chat peut etre longue ; l'annulation de la tache arrete Claude)
+    const timer = timeoutMs > 0 ? setTimeout(() => { killTree(child.pid); finish(() => reject(new GitError(`Claude n'a pas termine en ${Math.round(timeoutMs / 60000)} min : interrompu.`))) }, timeoutMs) : undefined
     if (ctx.signal.aborted) return onAbort()
     ctx.signal.addEventListener('abort', onAbort, { once: true })
     child.stdout.on('data', (d: Buffer) => {
@@ -252,7 +322,7 @@ function chatPayload(p: unknown): ChatPayload {
 }
 
 /** Places de test : reservation, liberation (en test ou non), la 3D. */
-export const PLACES_CONTEXT = `PLACES DE TEST ROBLOX : le jeu a des EMPLACEMENTS (lobby, game... : un dossier places/<emplacement> du depot chacun). Pour tester ton travail dans Studio, reserve une place pour l'emplacement que tu modifies avec test_place(action="lease", place="<emplacement>") : Studio s'ouvre dessus, sur ta machine, avec l'emplacement compile et ton code deja synchronise par Rojo. Elle part de la place DEVELOP de l'emplacement (la reference 3D), ou du fichier places/<emplacement>/Template.rbxl de ta branche s'il existe. Quand tu as fini, libere-la : test_place(action="release", test=true) pour que l'utilisateur teste ce que tu as fait (elle est publiee et reste a toi ; apres son retour, lease te la rend), ou test=false si ca ne vaut pas un test. Ne ferme jamais Studio toi-meme (c'est automatique), mais sauvegarde la place avant de liberer. Un tour termine sans liberation rend la place disponible. Si tu modifies l'environnement 3D (terrain, decors, objets poses dans Workspace), appelle test_place(action="mark_3d") : a la liberation, l'etat de la place sera sauvegarde dans le Template.rbxl de l'emplacement sur ta branche. Une modification de CODE seule ne demande ni mark_3d ni Template.rbxl.
+export const PLACES_CONTEXT = `PLACES DE TEST ROBLOX : le jeu a des EMPLACEMENTS (lobby, game... : un dossier places/<emplacement> du depot chacun). Pour tester ton travail dans Studio, reserve une place pour l'emplacement que tu modifies avec test_place(action="lease", place="<emplacement>") : Studio s'ouvre dessus, sur ta machine, avec l'emplacement compile et ton code deja synchronise par Rojo. Elle part de la place DEVELOP de l'emplacement (la reference 3D), ou du fichier places/<emplacement>/Template.rbxl de ta branche s'il existe. Quand tu as fini, libere-la : test_place(action="release", test=true) pour que l'utilisateur teste ce que tu as fait (elle est publiee et reste a toi ; apres son retour, lease te la rend), ou test=false si ca ne vaut pas un test. Ne ferme jamais Studio toi-meme (c'est automatique). SAUVEGARDE : seule la derniere sauvegarde de la place existe (c'est elle qui est publiee pour le test et copiee dans Template.rbxl ; ce qui n'est pas sauvegarde est perdu quand Studio se ferme) : la liberation sauvegarde d'office, mais sauvegarde toi-meme (studio_save_place) apres chaque etape importante, et arrete le mode Play avant. Un tour termine sans liberation rend la place disponible. Si tu modifies l'environnement 3D (terrain, decors, objets poses dans Workspace), appelle test_place(action="mark_3d") : a la liberation, l'etat de la place sera sauvegarde dans le Template.rbxl de l'emplacement sur ta branche. Une modification de CODE seule ne demande ni mark_3d ni Template.rbxl.
 DEVELOP (la reference) : tu n'y as jamais acces directement. Si l'utilisateur te demande de changer la map de DEVELOP (changement PUREMENT 3D : decors, terrain, eclairage, modeles), ecris un script Luau idempotent qui fait ce changement, reserve ta place de test du meme emplacement et propose-le : test_place(action="develop_propose", title=..., script=...) (il y est execute et verifie : aucun script, aucune interface). Fais-y tes modifications 3D destinees a DEVELOP PAR CE SCRIPT, pas a la main. Puis sauvegarde, libere la place en test et demande a l'utilisateur de tester et de valider. Seulement quand il a valide ce numero : test_place(action="develop_apply", patch=<numero>) (le Worker l'applique en quelques minutes et rend DEVELOP aussitot).
 `
 
@@ -261,12 +331,12 @@ export const MESHY_CONTEXT = `MESHY (modeles 3D a partir d'une image), en TROIS 
 `
 
 /** Consignes d'usage de la generation d'images (Codex) : ajoutees au contexte seulement si ce Worker sait generer des images. */
-export const IMAGE_GEN_CONTEXT = `IMAGES GENEREES (Codex) : image_generate cree des images que l'utilisateur voit sous ta reponse (il peut les agrandir, les ajouter a sa bibliotheque ou les valider) ; chaque generation prend environ une minute et use ses limites d'abonnement : n'en genere pas a la legere.
-- INTERFACE : si un ecran a besoin d'une illustration, d'une icone ou d'un fond absent de la bibliotheque (library_search d'abord), genere-le (sujet seul, fond transparent si c'est un element, aucun texte dans l'image), vois-le, puis utilise sa reference provisoire rbxlib://<id> dans l'apercu. Dis a l'utilisateur d'ajouter l'image a sa bibliotheque pour qu'elle puisse etre publiee sur Roblox a l'integration.
-- MODELE 3D : si l'utilisateur veut un modele 3D et n'a pas d'image, PROPOSE d'abord d'en generer une (image_generate : personnage ou objet entier, trois quarts, fond uni), puis attends qu'il la valide (bouton « Valider comme reference »). Ne lance model_build qu'apres cette validation : appelle image_reference pour recuperer l'image validee, observe-la et modelise d'apres elle. S'il demande directement un modele sans image, construis-le sans en generer.
+export const IMAGE_GEN_CONTEXT = `IMAGES GENEREES (Codex) : image_generate cree des images que l'utilisateur voit sous ta reponse. Utilise-le LIBREMENT, sans demander d'accord (son abonnement couvre la generation, environ une minute par image). Tu peux aussi publier sur Roblox (library_publish, model_publish) et construire des modeles (model_build) sans validation. Seul Meshy demande l'accord de l'utilisateur (voir MESHY).
+- INTERFACE : si un ecran a besoin d'une illustration, d'une icone ou d'un fond absent de la bibliotheque (library_search d'abord), genere-le (sujet seul, fond transparent si c'est un element, aucun texte dans l'image), vois-le, puis utilise sa reference provisoire rbxlib://<id> dans l'apercu ; a l'integration dans le projet, library_publish la publie (elle entre d'office dans la bibliotheque).
+- MODELE 3D : une image de reference aide beaucoup. Si l'utilisateur n'en a pas fourni, genere-en une toi-meme (personnage ou objet entier, trois quarts, fond uni), regarde-la et construis le modele d'apres elle avec model_build, SANS attendre de validation. Si l'utilisateur a valide une image (image_reference la liste), suis-la.
 `
 
-const contextBlock = (o: { atelier: string; project: ChatPayload['project']; reference: string | null; worktree: string | null; open: boolean; vault?: { index: string; count: number; pinned?: string } | null; images?: boolean; meshy?: boolean }) => `[Contexte automatique]
+const contextBlock = (o: { atelier: string; project: ChatPayload['project']; reference: string | null; worktree: string | null; open: boolean; vault?: { index: string; count: number; pinned?: string } | null; images?: boolean; meshy?: boolean; mode?: AgentMode }) => `[Contexte automatique]
 Ton dossier de travail est l'ATELIER de ce chat : ${o.atelier}
 C'est un espace libre (copie du kit de composants du studio quand il y en a un), jamais pousse sur GitHub : ideal pour discuter et imaginer des interfaces avec de FAUSSES donnees.
 ${o.project ? `Le projet « ${o.project.slug} » (depot GitHub) est accessible par l'outil project :
@@ -283,12 +353,31 @@ Regles de travail :
 Tu n'as pas de shell general (seul git est autorise) : lis avec Read / Glob / Grep, ecris avec Write / Edit (Write cree les dossiers manquants : inutile de faire mkdir ou ls).
 MODELES 3D : si l'utilisateur te demande un modele 3D, construis-le avec model_build (script Blender ; tu vois trois rendus, corrige jusqu'a ce que ce soit bon) puis montre-le avec un bloc \`\`\`rpm-model {"file": "_models/<nom>.glb", "title": "..."}\`\`\` : il est alors ajoute a sa bibliotheque de modeles. Le skill rpm-3d detaille la methode.
 ANIMATIONS 3D ET ROBLOX : un modele = un MAILLAGE (rigge ou non) + des ANIMATIONS (un fichier chacune). Tu SAIS animer (cette consigne remplace toute ancienne indication disant le contraire) : construis des pieces SEPAREES et NOMMEES (Head, Torso, ArmL, ArmR, LegL, LegR, Sword...) avec leur pivot aux articulations ; chaque piece devient un os, et animation(nom, fps) puis a.key(piece, image, rotation=en degres, location=decalage) declarent des animations nommees (Idle, Walk, Attack...), jouables dans la visionneuse. rig() demande le squelette sans animation. Pour AJOUTER une animation a un modele existant : model_search puis model_get (il te donne son script), puis model_build avec ce script complete (meme name) : le maillage n'est pas reimporte. Pour IMPORTER sur Roblox (maillage et/ou animations, chacune avec son identifiant) : model_publish, de toi-meme des que l'utilisateur le demande ou que le jeu en a besoin.
+ANIMATIONS R15 (animations de personnages joueurs, jouables sur n'importe quel avatar R15) : la bibliotheque contient un rig R15 (model_search « R15 »). model_get le depose (_library/<slug>.blend) et te donne son script ; puis model_build avec name = ce slug, base = _library/<slug>.blend et ce script COMPLETE (garde les animations existantes). Le script anime les CONTROLEURS de \`armature\` par leur nom, jamais les os R15 eux-memes (ils suivent le rig) : TORSO (tout le corps), LowTorso (bassin), UpTorso (buste), HEAD (tete), FK_UpperArm / FK_LowerArm / FK_Hand .L ou .R (bras en FK), IK_Hand.L/.R et POLE_ARM.L/.R (bras en IK), IK_LEG.L/.R (pied, la jambe suit), POLE_LEG.L/.R (direction du genou), FOOT_ROLL.L/.R (derouler le pied). Par defaut bras et jambes sont en IK : la main et le pied restent fixes dans le monde quand le corps bouge. Pour animer un bras par rotations, passe-le en FK au debut du script : armature.pose.bones['PROPERTIES']['ARM_IK_FK.R'] = 0.0 (idem .L ; LEG_IK_FK.L/.R pour les jambes) ; ce reglage vaut pour toutes les animations du modele. a.key(controleur, image, rotation=(x, y, z) en degres, location=decalage) : axes du PERSONNAGE au repos (X = sa droite, Y = devant lui, Z = en haut). Exemples : bras droit leve sur le cote FK_UpperArm.R rotation=(0, -90, 0), bras gauche (0, 90, 0), bras tendu devant (90, 0, 0) ; tete tournee vers sa gauche HEAD rotation=(0, 0, 40) ; accroupi TORSO location=(0, 0, -0.8), jambes en IK. Seuls les os qui BOUGENT sont importes (le resultat de model_build les liste) : les autres restent libres, donc une attaque du haut du corps se joue par-dessus la marche. En IK, tourner le buste deplace aussi le bras dont la main reste fixe dans le monde : pour un geste qui ne doit pas toucher l'autre bras, passe ce bras en FK (il suit le buste sans etre importe). Regarde la planche de chaque animation. Le bloc rpm-model PROPOSE la modification du rig a l'utilisateur ; une fois validee, model_publish (id du rig, animations : [nom]) importe l'animation, a charger sur l'Animator du Humanoid.
 ${o.project ? PLACES_CONTEXT : ''}${vaultContext(o.vault ?? null)}IMAGES : l'utilisateur a une bibliotheque d'images (icones, fonds...). Des qu'une interface a besoin d'une image, appelle library_search AVANT d'en inventer une ; si une image convient, library_get la recupere (tu la vois) et te donne la reference EXACTE a mettre dans la propriete Image : recopie-la telle quelle. Quand tu INTEGRES un concept valide dans le projet (branche ouverte), appelle library_publish : il publie sur Roblox les images utilisees et remplace les references provisoires rbxlib:// par les vrais rbxassetid:// dans le code ; n'ecris jamais un rbxassetid:// toi-meme.
 ${o.images ? IMAGE_GEN_CONTEXT : ''}${o.meshy ? MESHY_CONTEXT : ''}Pour MONTRER une interface a l'utilisateur, termine ta reponse par un bloc \`\`\`rpm-ui contenant {"file": "<story depuis la racine du depot>", "root": "sandbox|project", "viewport": "UI Labs|Desktop|Tablette|Telephone", "title": "<titre>"}. Le skill rpm-ui detaille tout : utilise-le.
-A la fin, resume en quelques phrases ce que tu as fait.
+PAGES DANS LE CHAT : pour MONTRER quelque chose de visuel qui n'est pas une interface du jeu (palette de couleurs avec ses nuances, comparaison de styles, schema, tableau, petit outil interactif), ecris dans ta reponse un bloc \`\`\`rpm-page contenant une page HTML COMPLETE et AUTONOME (CSS et JavaScript en ligne, images en data: seulement ; aucun fichier, aucune ressource externe ni requete reseau : tout cela est bloque ; 40 Ko au plus, garde-la simple) : elle s'affiche directement dans le chat, dans un cadre isole. Donne-lui un <title>. Ne cree jamais une page HTML sur le disque pour donner son chemin a l'utilisateur : il ne peut pas l'ouvrir (le Worker n'est pas sur sa machine).
+${modeContext(o.mode ?? 'executant')}A la fin, resume en quelques phrases ce que tu as fait.
 
 [Demande]
 `
+
+/** Le nom d'un chat : 2 a 6 mots tires du premier message, sans guillemets ni ponctuation finale ; null si rien d'utilisable. */
+export function cleanTitle(raw: string): string | null {
+  const line = raw.split(/\r?\n/).map((l) => l.trim()).find(Boolean) ?? ''
+  const t = line.replace(/^(titre|title)\s*:\s*/i, '').replace(/[*_`#"«»“”]/g, '').replace(/[\u0000-\u001f]/g, ' ').replace(/\s+/g, ' ').replace(/[\s.!?;:,…-]+$/, '').trim()
+  if (!t) return null
+  return t.length > 60 ? t.slice(0, 60).replace(/\s+\S*$/, '') || t.slice(0, 60) : t
+}
+// Pas d'exemple de titre dans la consigne : un petit modele les recopie (« Palette du lobby » a donne « Lobby : ajouter au mauvais »).
+const titlePrompt = (message: string) => `Voici le premier message d'un utilisateur a un assistant qui developpe son jeu Roblox. Ecris le titre de cette conversation : 2 a 6 mots en francais qui resument le SUJET de la demande, comme le nom d'une tache. Reponds uniquement par le titre, sans guillemets, sans ponctuation finale, sans outil.
+
+Message :
+"""
+${message.slice(0, 2000).replace(/"""/g, '"')}
+"""`
+/** Branche renvoyee par le Host : un nom de branche git sur, sinon ignore. */
+const BRANCH_OK = (b: string) => /^[A-Za-z0-9][A-Za-z0-9._/-]{0,99}$/.test(b) && !b.includes('..') && !b.includes('//') && !b.endsWith('/') && !b.endsWith('.lock')
 
 const reserve = (dir: string) => { if (!existsSync(dir)) mkdirSync(dir, { recursive: true }) }
 
@@ -307,8 +396,14 @@ export function aiHandlers(o: AiOptions): Record<string, JobHandler> {
       const model = field(ctx.payload, 'model')
       if (model !== undefined && model !== null && model !== '' && (typeof model !== 'string' || !MODEL.test(model))) throw new GitError('Modele invalide.')
       const push = field(ctx.payload, 'push') !== false
-      const maxTurns = o.maxTurns ?? envNum('AI_MAX_TURNS', 60)
-      const maxBudget = o.maxBudgetUsd ?? envNum('AI_MAX_BUDGET_USD', 20)
+      const mode: AgentMode = field(ctx.payload, 'mode') === 'orchestrateur' ? 'orchestrateur' : 'executant'
+      const checkMode = field(ctx.payload, 'checkMode') === true
+      const prevTokens = field(ctx.payload, 'contextTokens')
+      const relayNoteRaw = field(ctx.payload, 'relayNote')
+      const relayNote = typeof relayNoteRaw === 'string' ? relayNoteRaw.slice(0, 6000).trim() : ''
+      const relayAt = o.relayTokens ?? envNum('AI_RELAY_TOKENS', RELAY_TOKENS)
+      const maxTurns = o.maxTurns ?? envNum('AI_MAX_TURNS', 0)
+      const maxBudget = o.maxBudgetUsd ?? envNum('AI_MAX_BUDGET_USD', 0)
       const p = chatPayload(ctx.payload)
 
       const work = async () => {
@@ -331,6 +426,35 @@ export function aiHandlers(o: AiOptions): Record<string, JobHandler> {
             ctx.event('info', `Telechargement de ${wanted.length} fichier(s) joint(s)…`)
             delivered = await deliverAttachments(cwd, wanted, ctx.downloadAttachment, (t) => ctx.event('warn', t))
           }
+        }
+
+        // 1 bis bis. verification du mode : un petit modele classe la demande (simple ou grosse), en meme temps que le choix du nom ; si elle ne correspond pas
+        // au mode du chat, rien n'est lance : le Host pose la question a l'utilisateur, qui garde la decision (la meme demande est relancee sans verification).
+        const triage = checkMode && prompt.trim().length >= TRIAGE_MIN_CHARS
+          ? (o.classify ?? (async (m, c) => parseTriage(parseClaudeOutput(await runClaude(claude.cmd, [...claude.args, '-p', '--output-format', 'json', '--model', process.env.AI_TITLE_MODEL || 'haiku', '--max-turns', '1'], cwd, triagePrompt(m), c, 60_000)).text)))(prompt, ctx)
+            .catch((e: unknown) => { if (e instanceof JobCancelled || ctx.signal.aborted) throw e; ctx.event('warn', `Classement de la demande impossible (${e instanceof Error ? e.message.slice(0, 160) : 'erreur'}) : le mode choisi est garde.`); return null })
+          : Promise.resolve(null)
+
+        // 1 ter. premier message : l'IA nomme le chat (titre a gauche, et nom de la branche, qui n'est pas encore ouverte). Un echec garde le titre provisoire.
+        if (field(ctx.payload, 'nameChat') === true && ctx.chatTitleApi) {
+          ctx.event('info', 'Choix du nom du chat…')
+          try {
+            const name = await (o.nameChat ?? (async (m, c) => cleanTitle(parseClaudeOutput(await runClaude(claude.cmd, [...claude.args, '-p', '--output-format', 'json', '--model', process.env.AI_TITLE_MODEL || 'haiku', '--max-turns', '1'], cwd, titlePrompt(m), c, 60_000)).text)))(prompt, ctx)
+            if (name) {
+              const r = await ctx.chatTitleApi(name)
+              if (p.project && BRANCH_OK(r.branch)) p.project.branch = r.branch
+              ctx.event('info', `Chat nomme : ${r.title}`)
+            }
+          } catch (e) {
+            if (e instanceof JobCancelled || ctx.signal.aborted) throw e
+            ctx.event('warn', `Nom du chat non choisi (${e instanceof Error ? e.message.slice(0, 160) : 'erreur'}) : le titre provisoire reste.`)
+          }
+        }
+        const verdict = await triage
+        const suggested: AgentMode | null = verdict ? (verdict.complex ? 'orchestrateur' : 'executant') : null
+        if (suggested && suggested !== mode) {
+          ctx.event('info', `Demande ${verdict!.complex ? 'complexe' : 'simple'} : le mode ${suggested} est propose.`)
+          return { text: '', chatId: p.chatId, modeCheck: { chosen: mode, suggested, reason: verdict!.reason } }
         }
 
         // 2. le projet : dossiers reserves d'avance (pour que l'IA puisse y lire / ecrire), branche ouverte seulement si elle l'a deja ete
@@ -382,12 +506,13 @@ export function aiHandlers(o: AiOptions): Record<string, JobHandler> {
         let previews: PreviewResult[] = []
         let models: ModelResult[] = []
         let fixed = false
+        let relay: string | null = null
         try {
           const settings = join(dir, 'settings.json')
           writeFileSync(settings, JSON.stringify({ permissions: { allow: [...(o.allow ?? DEFAULT_ALLOW), ...TOOL_ALLOW, ...studio.map((t) => `mcp__rpm__${t.name}`)], deny: o.deny ?? DEFAULT_DENY } }))
           const mcp = join(dir, 'mcp.json')
           writeFileSync(mcp, JSON.stringify({ mcpServers: { rpm: { type: 'http', url: session.url, headers: { Authorization: `Bearer ${session.token}` } } } }), { mode: 0o600 })
-          const turn = async (text: string, resume: string | null) => {
+          const turn = async (text: string, resume: string | null, extra?: string[]) => {
             const args = [...claude.args, '-p', '--output-format', 'stream-json', '--verbose', '--permission-mode', 'acceptEdits', '--permission-prompts', 'none', '--settings', settings,
               '--mcp-config', mcp, '--strict-mcp-config']
             for (const d of paths ? [paths.worktree, paths.repo] : []) args.push('--add-dir', d)
@@ -395,14 +520,20 @@ export function aiHandlers(o: AiOptions): Record<string, JobHandler> {
             if (resume) args.push('--resume', resume)
             if (model) args.push('--model', model as string)
             if (effort) args.push('--effort', effort as string)
-            if (maxTurns > 0) args.push('--max-turns', String(Math.floor(maxTurns)))
+            if (maxTurns > 0 && !extra?.includes('--max-turns')) args.push('--max-turns', String(Math.floor(maxTurns)))
             if (maxBudget > 0) args.push('--max-budget-usd', String(maxBudget))
+            if (extra) args.push(...extra)
             let lastText = ''
-            const parsed = parseClaudeOutput(await runClaude(claude.cmd, args, cwd, text, ctx, o.timeoutMs ?? 30 * 60_000, (obj) => { for (const s of describeStreamEvent(obj, cwd)) { ctx.event('info', s.text, s.kind); if (s.kind === 'text') lastText = s.text } }))
+            let tokens: number | null = null
+            const parsed = parseClaudeOutput(await runClaude(claude.cmd, args, cwd, text, ctx, o.timeoutMs ?? 0, (obj) => {
+              tokens = contextTokensOf(obj) ?? tokens
+              for (const s of describeStreamEvent(obj, cwd)) { ctx.event('info', s.text, s.kind); if (s.kind === 'text') lastText = s.text }
+            }))
             if (parsed.limit && !parsed.text) parsed.text = lastText // un plafond ne laisse pas de resultat final : on garde ce que l'IA avait deja ecrit
+            parsed.contextTokens = tokens
             return parsed
           }
-          const context = () => contextBlock({ atelier: cwd, project: p.project, reference: paths?.repo ?? null, worktree: paths?.worktree ?? null, open: state.branchOpen, vault: vaultInfo, images: imagesOn, meshy: !!ctx.meshyApi })
+          const context = () => contextBlock({ atelier: cwd, project: p.project, reference: paths?.repo ?? null, worktree: paths?.worktree ?? null, open: state.branchOpen, vault: vaultInfo, images: imagesOn, meshy: !!ctx.meshyApi, mode })
           const build = (text: string) => {
             if (!ctx.uploadPreview) return Promise.resolve([] as PreviewResult[])
             const roots = { project: paths ? (state.branchOpen ? paths.worktree : state.referenceReady ? paths.repo : undefined) : undefined, sandbox: cwd }
@@ -416,8 +547,13 @@ export function aiHandlers(o: AiOptions): Record<string, JobHandler> {
           const previousHash = field(ctx.payload, 'contextHash')
           const age = field(ctx.payload, 'contextAge')
           contextSent = !sessionId || previousHash !== contextHash || typeof age !== 'number' || age >= CONTEXT_REFRESH
-          const stateBlock = !sessionId && vaultInfo?.state ? `[Etat du suivi du projet]\n${vaultInfo.state}\n\n` : ''
-          result = await turn((contextSent ? contextText : '[Demande]\n') + stateBlock + attachmentsBlock(delivered) + prompt, sessionId as string | null)
+          const stateBlock = !sessionId && vaultInfo?.state ? `[Avancement du projet]\n${vaultInfo.state}\n\n` : ''
+          // apres un relais : la conversation neuve repart du compte rendu laisse par la precedente
+          const relayBlock = !sessionId && relayNote ? `[Relais de la conversation precedente]\n${relayNote}\n\n` : ''
+          // orchestrateur : ses sous-agents ne voient pas la conversation ; ils lisent les regles du chat dans l'atelier
+          if (mode === 'orchestrateur') { mkdirSync(join(cwd, '_rpm'), { recursive: true }); writeFileSync(join(cwd, '_rpm', 'contexte.md'), subagentContext(contextText)) }
+          if (relayBlock) ctx.event('info', 'Conversation neuve : elle repart du compte rendu de relais.')
+          result = await turn((contextSent ? contextText : '[Demande]\n') + stateBlock + relayBlock + attachmentsBlock(delivered) + prompt, sessionId as string | null)
           if (result.limit) result.text = `${result.text ? `${result.text}\n\n` : ''}⚠️ ${result.limit === 'turns' ? `Limite de ${maxTurns} tours atteinte` : `Plafond de ${maxBudget} $ atteint`} : je me suis arrete ici pour controler la consommation. Ecris « continue » pour poursuivre (le travail deja fait est conserve).`
           previews = await build(result.text)
           if (modelSync) models = await uploadModels(result.text, modelSync, ctx.event)
@@ -429,6 +565,20 @@ export function aiHandlers(o: AiOptions): Record<string, JobHandler> {
             result = { ...result, sessionId: result.sessionId ?? first.sessionId, costUsd: (first.costUsd ?? 0) + (result.costUsd ?? 0), durationMs: (first.durationMs ?? 0) + (result.durationMs ?? 0), turns: (first.turns ?? 0) + (result.turns ?? 0) }
             previews = await build(result.text)
             fixed = true
+          }
+          // relais : au-dela du seuil, la conversation (dont le cache est encore chaud) est resumee ; le message suivant repart d'un contexte neuf avec ce resume
+          const size = result.contextTokens ?? (typeof prevTokens === 'number' ? prevTokens : 0)
+          if (relayAt > 0 && size >= relayAt && result.sessionId && !ctx.signal.aborted) {
+            ctx.event('info', `Contexte de ${Math.round(size / 1000)}k tokens : resume de la conversation pour repartir d'un contexte neuf…`)
+            try {
+              const r = await turn(relayPrompt(size), result.sessionId, ['--max-turns', '4'])
+              const note = r.text.trim()
+              if (note) { relay = note.slice(0, 6000); ctx.event('info', 'Conversation relayee : la prochaine reponse repartira de ce resume.') }
+              result = { ...result, costUsd: (result.costUsd ?? 0) + (r.costUsd ?? 0), durationMs: (result.durationMs ?? 0) + (r.durationMs ?? 0) }
+            } catch (e) {
+              if (e instanceof JobCancelled || ctx.signal.aborted) throw e
+              ctx.event('warn', `Relais impossible (${e instanceof Error ? e.message.slice(0, 160) : 'erreur'}) : la conversation continue telle quelle.`)
+            }
           }
         } finally {
           session.dispose(); rmSync(dir, { recursive: true, force: true })
@@ -478,17 +628,16 @@ export function aiHandlers(o: AiOptions): Record<string, JobHandler> {
             catch (e) { if (e instanceof JobCancelled) throw e; pushError = e instanceof Error ? e.message.slice(0, 400) : String(e) }
           }
         }
-        // contexte du projet : fichiers modifies rattaches aux notes utilisees, fichiers cles disparus, ligne du journal (sans travail pour l'IA)
+        // contexte du projet : fichiers modifies rattaches aux notes utilisees, fichiers cles disparus (sans travail pour l'IA, et sans historique : l'avancement est une liste)
         if (vault && ctx.vaultApi) {
           const t = vault.turn
-          const summary = commits.length || t.wrote.size ? result.text.replace(/```[\s\S]*?```/g, ' ').replace(/[#*_`>|]/g, '').replace(/\s+/g, ' ').trim().slice(0, 280) : ''
-          if (summary || (changedFiles.length && t.touched.size) || t.missing.size) {
-            await ctx.vaultApi.touch({ noteIds: [...t.touched], files: changedFiles, summary, missing: [...t.missing].map(([id, paths]) => ({ id, paths })) }).catch((e: unknown) => ctx.event('warn', `Contexte du projet : mise a jour impossible (${e instanceof Error ? e.message.slice(0, 120) : 'erreur'})`))
+          if ((changedFiles.length && t.touched.size) || t.missing.size) {
+            await ctx.vaultApi.touch({ noteIds: [...t.touched], files: changedFiles, missing: [...t.missing].map(([id, paths]) => ({ id, paths })) }).catch((e: unknown) => ctx.event('warn', `Contexte du projet : mise a jour impossible (${e instanceof Error ? e.message.slice(0, 120) : 'erreur'})`))
           }
         }
         return {
           text: result.text, sessionId: result.sessionId, costUsd: result.costUsd, durationMs: result.durationMs, turns: result.turns,
-          limit: result.limit ?? null, contextHash, contextSent, models,
+          limit: result.limit ?? null, contextHash, contextSent, models, mode, contextTokens: result.contextTokens ?? null, relay,
           chatId: p.chatId, project: p.project?.slug ?? null,
           // la branche n'existe (pour l'utilisateur) qu'une fois ouverte ; `branchOpened` : ouverte pendant CE tour
           branch: state.branchOpen ? p.project!.branch : null, branchOpened: state.branchOpen && !p.project?.open, atelierSeeded: atelier.seeded,

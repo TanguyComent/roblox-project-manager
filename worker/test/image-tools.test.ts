@@ -108,7 +108,7 @@ test("image_generate : envoie au Host, copie dans l'atelier, reference provisoir
   assert.match(out, /2 image\(s\) generee\(s\)/)
   const id1 = `${'a'.repeat(31)}1`
   assert.match(out, new RegExp(`id ${id1} \\(8x6\\) · fichier _images/${id1}\\.png · reference provisoire pour une interface : rbxlib://${id1}`))
-  assert.match(out, /Ne dis pas qu'elles sont dans sa bibliotheque/)
+  assert.match(out, /sers-t'en DIRECTEMENT/)
   assert.equal(r.content.filter((c) => c.type === 'image').length, 2)
   assert.deepEqual(t.calls.filter((c) => c.fn === 'upload').map((c) => c.arg), [{ prompt: 'Une icone de piece or', count: 2 }])
   const gens = t.calls.filter((c) => c.fn === 'generate').map((c) => c.arg as { prompt: string; transparent: boolean })
@@ -132,7 +132,7 @@ test('image_generate : arguments refuses, limite par reponse, echecs partiels, a
   assert.match(await err({ prompt: 'x', reference_ids: ['pas-un-id'] }), /invalide/)
   assert.match(await err({ prompt: 'x', reference_files: ['a.png', 'b.png', 'c.png'], reference_ids: ['d'.repeat(32), 'e'.repeat(32)] }), /4 au plus/)
   for (let i = 0; i < MAX_IMAGES_PER_TURN / 4; i++) await t.generateTool.run({ prompt: 'y', count: 4 }, signal)
-  assert.match(await err({ prompt: 'z' }), /Limite atteinte : 8 images/)
+  assert.match(await err({ prompt: 'z' }), new RegExp(`Limite atteinte : ${MAX_IMAGES_PER_TURN} images`))
 
   // un echec partiel : l'image reussie est gardee et l'echec est signale
   let k = 0
@@ -168,7 +168,7 @@ test("image_generate : references (fichier de l'atelier, image du chat) passees 
   assert.ok(t.calls.some((c) => c.fn === 'download' && c.arg === 'b'.repeat(32)))
 })
 
-test('image_reference : liste les images validees, recupere une, refuse les autres', async () => {
+test('image_reference : liste les images validees, recupere une, et aussi une image generee non validee', async () => {
   const t = setup()
   assert.match(textOf(await t.referenceTool.run({}, signal)), /1 image\(s\) validee\(s\)[\s\S]*bbbb.*Un gobelin vert/)
   const one = await t.referenceTool.run({ id: 'b'.repeat(32) }, signal)
@@ -176,10 +176,10 @@ test('image_reference : liste les images validees, recupere une, refuse les autr
   assert.equal(one.content.filter((c) => c.type === 'image').length, 1)
   assert.ok(existsSync(join(t.atelier, '_images', `${'b'.repeat(32)}.png`)))
   const other = await t.referenceTool.run({ id: 'c'.repeat(32) }, signal)
-  assert.ok(isErr(other))
-  assert.match(textOf(other), /pas validee/)
+  assert.ok(!isErr(other))
+  assert.match(textOf(other), /Image generee c{32}/)
   assert.match(textOf(await t.referenceTool.run({ id: 'zz' }, signal)), /invalide/)
-  assert.match(textOf(await setup({ listApproved: async () => [] }).referenceTool.run({}, signal)), /Aucune image n'a encore ete validee/)
+  assert.match(textOf(await setup({ listApproved: async () => [] }).referenceTool.run({}, signal)), /sers-toi directement des images generees/)
   assert.match(textOf(await setup({ listApproved: async () => { throw new Error('refuse par le Host (403)') } }).referenceTool.run({}, signal)), /Recuperation impossible : refuse par le Host/)
 })
 

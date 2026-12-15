@@ -2,7 +2,8 @@
 //   vault_search  retrouver une note a partir de mots (formulation floue : titres, mots-cles, resumes) ;
 //   vault_read    lire une note (texte, fichiers cles, et ses IMAGES : l'IA les voit) ;
 //   vault_attach  attacher a une note une image triee de la bibliotheque ou le rendu d'un modele valide (reference de style, map...) ;
-//   vault_write   creer ou mettre a jour une note de mecanique ou de suivi ; art / technique et notes modifiees a la main : lignes datees seulement.
+//   vault_write   creer ou mettre a jour une note de mecanique ou de suivi ; art / technique et notes modifiees a la main : lignes datees seulement ;
+//   progress_update  l'AVANCEMENT : une liste fait / en cours / a faire, un nom de fonctionnalite par element (jamais un historique ni un detail d'implementation).
 // L'IA voit toujours la liste des TITRES (bloc de contexte) et n'ouvre une note que si elle sert a sa decision ; le Worker suit les notes utilisees pendant le tour pour leur rattacher,
 // en fin de tour, les fichiers que l'IA a modifies (`Fichiers cles`) sans lui demander de travail en plus.
 import { existsSync } from 'node:fs'
@@ -15,14 +16,16 @@ export interface VaultApi {
   index(): Promise<{ index: string; count: number; state: string; /** texte entier des notes epinglees par l'utilisateur */ pinned?: string }>
   search(q: { query?: string; id?: number }): Promise<Record<string, unknown>>
   write(w: Record<string, unknown>): Promise<Record<string, unknown>>
-  touch(t: { noteIds: number[]; files: string[]; summary: string; missing: { id: number; paths: string[] }[] }): Promise<unknown>
+  touch(t: { noteIds: number[]; files: string[]; missing: { id: number; paths: string[] }[] }): Promise<unknown>
+  /** Change le statut d'elements de l'avancement ; renvoie la liste a jour. */
+  progress(items: { name: string; status: string }[]): Promise<Record<string, unknown>>
   /** Le fichier d'une image attachee a une note. */
   image(noteId: number, imageId: number): Promise<{ data: Buffer; mime: string }>
   attach(a: { note: number; source: 'library' | 'model'; ref: string; caption: string }): Promise<Record<string, unknown>>
 }
 
-export const MAX_READS_PER_TURN = 8
-export const MAX_SEARCHES_PER_TURN = 12
+export const MAX_READS_PER_TURN = 25
+export const MAX_SEARCHES_PER_TURN = 30
 /** Images montrees par lecture de note (1 000 a 2 000 tokens chacune) : 3 par defaut, 6 au plus ; une image de plus de 2 Mo n'est pas envoyee. */
 export const DEFAULT_IMAGES = 3
 export const MAX_IMAGES = 6
@@ -82,7 +85,7 @@ export function vaultTools(st: VaultToolsState): { tools: ToolDef[]; turn: Vault
 
   const read: ToolDef = {
     name: 'vault_read',
-    description: "Lit une note du contexte du projet : son texte et ses « fichiers cles ». A utiliser seulement si la note CHANGE ta decision (ne lis pas des notes « au cas ou » : 8 lectures par tour au plus). "
+    description: "Lit une note du contexte du projet : son texte et ses « fichiers cles ». A utiliser seulement si la note CHANGE ta decision (ne lis pas des notes « au cas ou » : 25 lectures par tour au plus). "
       + "Si la note a des images (map, style, personnages deja faits), tu les VOIS : regarde-les avant de creer quoi que ce soit qui doit leur ressembler. Une note peut etre perimee : lis toujours le vrai fichier avant de le modifier, jamais sur la foi de la note.",
     inputSchema: { type: 'object', properties: { id: { type: 'number', description: 'Identifiant (#id) de la liste des titres ou de vault_search.' }, images: { type: 'number', description: `Nombre d'images de la note a regarder (par defaut ${DEFAULT_IMAGES}, ${MAX_IMAGES} au plus ; 0 : texte seulement).` } }, required: ['id'] },
     async run(args): Promise<ToolResult> {
@@ -123,9 +126,10 @@ export function vaultTools(st: VaultToolsState): { tools: ToolDef[]; turn: Vault
 
   const write: ToolDef = {
     name: 'vault_write',
-    description: "Cree ou met a jour une note du contexte du projet. A faire quand l'utilisateur DECRIT ou DECIDE quelque chose sur son jeu (une mecanique, le style, un choix technique, l'avancement) : c'est la memoire des prochains chats. "
+    description: "Cree ou met a jour une note du contexte du projet. A faire quand l'utilisateur DECRIT ou DECIDE quelque chose sur son jeu (une mecanique, le style, un choix technique) : c'est la memoire des prochains chats. "
+      + "Une note dit CE QUE FAIT le jeu et les DECISIONS, jamais l'historique de ton travail ni des details d'implementation (« j'ai descendu tel element de 3 studs », « corrige tel bug ») : ca ne sert a personne et coute des tokens a chaque chat. N'ecris PAS de note a la fin de chaque chat ; l'avancement (fait / en cours / a faire) passe par progress_update, pas ici. "
       + "Notes COURTES (2 000 caracteres au plus), titre parlant (« Combat : combos »), resume d'UNE ligne obligatoire (160 caracteres : c'est ce qu'on voit dans la liste des titres), mots-cles pour les retrouver. "
-      + "kind : mechanic (une mecanique et son etat), art, tech, tracking (suivi : fait / en cours / plus tard). Pour une note qui existe : `id` ; mode « replace » (mecanique et suivi) ou « append » (ajoute une ligne datee). "
+      + "kind : mechanic (une mecanique : regles, decisions), art, tech, tracking (suivi). Pour une note qui existe : `id` ; mode « replace » (mecanique et suivi : reecris la note a jour plutot que d'empiler) ou « append » (ajoute une ligne datee). "
       + "Les notes artistiques et techniques, et celles que l'utilisateur a modifiees a la main (🔒), ne recoivent QUE des lignes datees : ton texte y est ajoute en une ligne. Relie les notes entre elles avec [[Titre d'une autre note]] dans le texte (l'utilisateur voit le graphe de ces liens). Ne recopie pas du code ni de longs textes.",
     inputSchema: {
       type: 'object',
@@ -179,7 +183,36 @@ export function vaultTools(st: VaultToolsState): { tools: ToolDef[]; turn: Vault
       return text(body.status === 'updated' ? `Cette image etait deja attachee a la note #${note} : legende mise a jour.` : `Image attachee a la note #${note}. Elle sera visible par tous les chats du projet (vault_read la montre).`)
     },
   }
-  return { tools: [search, read, write, attach], turn }
+  const progress: ToolDef = {
+    name: 'progress_update',
+    description: "Tient l'AVANCEMENT du projet : une liste de fonctionnalites, chacune faite (done), en cours (doing) ou a faire (todo). Tu la recois au debut de chaque chat. "
+      + "Appelle-le seulement quand une fonctionnalite CHANGE de statut (tu commences quelque chose : doing ; c'est termine et valide : done ; l'utilisateur en prevoit une : todo ; abandonnee : remove). "
+      + "Un element = un NOM COURT de fonctionnalite (« Combat : combos », « Boutique », « Interface : inventaire » ; 80 caracteres au plus), jamais un detail d'implementation, un bug corrige ou un compte rendu. "
+      + "Un element existant est retrouve par son nom (majuscules et accents ignores) : reprends le meme nom pour changer son statut.",
+    inputSchema: {
+      type: 'object',
+      properties: {
+        items: {
+          type: 'array', maxItems: 30,
+          items: { type: 'object', properties: { name: { type: 'string', description: 'Nom court de la fonctionnalite (80 caracteres).' }, status: { type: 'string', enum: ['done', 'doing', 'todo', 'remove'] } }, required: ['name', 'status'] },
+        },
+      },
+      required: ['items'],
+    },
+    async run(args): Promise<ToolResult> {
+      if (!st.api) return unavailable()
+      const items = (Array.isArray(args.items) ? args.items : []).filter(isObj).slice(0, 30).map((i) => ({ name: s(i.name, 160), status: s(i.status, 10) }))
+      if (!items.length) return text('Donne `items` : une liste de { name, status }.', true)
+      let body: Record<string, unknown>
+      try { body = await st.api.progress(items) } catch (e) { return text(`Avancement refuse : ${e instanceof Error ? e.message.slice(0, 240) : 'erreur'}`, true) }
+      const list = Array.isArray(body.items) ? body.items.filter(isObj) : []
+      const label: Record<string, string> = { doing: 'En cours', todo: 'A faire', done: 'Fait' }
+      st.ctx.event('info', `Avancement : ${items.map((i) => `${i.name} → ${label[i.status] ?? 'retire'}`).join(', ').slice(0, 200)}`)
+      const out = ['doing', 'todo', 'done'].flatMap((k) => { const l = list.filter((i) => i.status === k).map((i) => s(i.name, 80)); return l.length ? [`${label[k]} : ${l.join(' ; ')}`] : [] })
+      return text(`Avancement a jour :\n${out.join('\n') || '(vide)'}`)
+    },
+  }
+  return { tools: [search, read, write, attach, progress], turn }
 }
 
 /** Le bloc de contexte automatique : les titres (stables) et les regles d'usage. */
@@ -192,7 +225,9 @@ ${v.index || "(aucune note pour l'instant)"}
 - Une mention « [3 images] » dans la liste : la note a des images (map, style, personnages deja faits) ; vault_read te les montre, regarde-les avant de creer quelque chose qui doit leur ressembler.
 - Quand une image triee de la bibliotheque ou un modele valide devient la reference d'un style, d'une zone ou d'un personnage, attache-le a la note concernee avec vault_attach.
 - Les notes peuvent etre perimees : lis toujours le vrai fichier avant de le modifier.
-- Tiens le contexte a jour : quand l'utilisateur decrit ou decide quelque chose sur son jeu (mecanique, style, choix technique, avancement), cree ou complete la note avec vault_write (courte, resume d'une ligne). Art, technique et notes verrouillees : lignes datees seulement.
+- Tiens le contexte a jour : quand l'utilisateur decrit ou decide quelque chose sur son jeu (mecanique, style, choix technique), cree ou complete la note avec vault_write (courte, resume d'une ligne). Art, technique et notes verrouillees : lignes datees seulement.
+- Les notes disent ce que fait le jeu et ce qui a ete decide, PAS l'historique de ton travail : aucun detail d'implementation (« deplace de 3 studs », « bug corrige dans tel fichier »), aucune note de fin de chat.
+- AVANCEMENT : une simple liste fait / en cours / a faire (tu la recois au debut du chat). Quand une fonctionnalite change de statut, mets-la a jour avec progress_update (nom court de fonctionnalite, rien d'autre).
 - Relie les notes entre elles : ecris [[Titre d'une autre note]] dans le texte (une note d'economie qui parle de combat cite [[Combat : combos]]) ; l'utilisateur voit le graphe de ces liens.
 `
 }

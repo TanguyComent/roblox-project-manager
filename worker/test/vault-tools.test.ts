@@ -21,12 +21,13 @@ function setup(over: Partial<VaultApi> = {}, dir: string | null = null) {
     touch: async (t) => { calls.push({ fn: 'touch', arg: t }) },
     image: async (n, i) => { calls.push({ fn: 'image', arg: [n, i] }); return { data: PNG, mime: 'image/png' } },
     attach: async (a) => { calls.push({ fn: 'attach', arg: a }); return { status: 'attached', image: 5 } },
+    progress: async (items) => { calls.push({ fn: 'progress', arg: items }); return { items: [{ name: 'Boutique', status: 'doing' }, { name: 'Combat : combos', status: 'done' }] } },
     ...over,
   }
   const events: string[] = []
   const v = vaultTools({ ctx: { signal, event: (_l, t) => { events.push(t) } }, api, projectDir: () => dir })
-  const [search, read, write, attach] = v.tools
-  return { v, search, read, write, attach, calls, events }
+  const [search, read, write, attach, progress] = v.tools
+  return { v, search, read, write, attach, progress, calls, events }
 }
 
 test('vault_search : titres, resumes, etat ; entrees mal formees ignorees ; limite par tour', async () => {
@@ -45,7 +46,7 @@ test('vault_search : titres, resumes, etat ; entrees mal formees ignorees ; limi
 })
 const modelless = () => { const [search, read, write, attach] = vaultTools({ ctx: { signal, event: () => {} } }).tools; return { search, read, write, attach } }
 
-test('vault_read : texte, fichiers cles (introuvables signales), note suivie pour le tour ; 8 lectures au plus ; refus clairs', async () => {
+test('vault_read : texte, fichiers cles (introuvables signales), note suivie pour le tour ; 25 lectures au plus ; refus clairs', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'rpm-vault-'))
   mkdirSync(join(dir, 'src'))
   writeFileSync(join(dir, 'src', 'Combat.ts'), 'x')
@@ -60,7 +61,7 @@ test('vault_read : texte, fichiers cles (introuvables signales), note suivie pou
   assert.equal((await t.read.run({ id: 'abc' }, signal)).isError, true)
   assert.match(textOf(await t.read.run({ id: 999 }, signal)), /Note introuvable/)
   for (let i = 3; i <= MAX_READS_PER_TURN; i++) await t.read.run({ id: 7 }, signal)
-  assert.match(textOf(await t.read.run({ id: 7 }, signal)), /8 lectures de notes par tour/)
+  assert.match(textOf(await t.read.run({ id: 7 }, signal)), /25 lectures de notes par tour/)
   // sans dossier de projet : seuls les fichiers deja marques par le Host sont signales
   const nodir = setup()
   assert.match(textOf(await nodir.read.run({ id: '7' }, signal)), /Ancien\.ts \(INTROUVABLE/)
@@ -111,14 +112,16 @@ test('client du Host : adresses, jeton, jobId, erreur du Host', async () => {
   await api.search({ query: 'combos' })
   await api.search({ id: 7 })
   await api.write({ title: 'X' })
-  await api.touch({ noteIds: [1], files: ['a.ts'], summary: 's', missing: [] })
+  await api.touch({ noteIds: [1], files: ['a.ts'], missing: [] })
+  await api.progress([{ name: 'Boutique', status: 'doing' }])
   await api.attach({ note: 7, source: 'model', ref: 'ab'.repeat(16), caption: 'c' })
   assert.deepEqual(seen, [
     'GET /api/worker/vault?jobId=12 Bearer rpmw_t -',
     'GET /api/worker/vault-search?jobId=12&q=combos Bearer rpmw_t -',
     'GET /api/worker/vault-search?jobId=12&id=7 Bearer rpmw_t -',
     'POST /api/worker/vault-write Bearer rpmw_t {"jobId":12,"title":"X"}',
-    'POST /api/worker/vault-touch Bearer rpmw_t {"jobId":12,"noteIds":[1],"files":["a.ts"],"summary":"s","missing":[]}',
+    'POST /api/worker/vault-touch Bearer rpmw_t {"jobId":12,"noteIds":[1],"files":["a.ts"],"missing":[]}',
+    'POST /api/worker/vault-progress Bearer rpmw_t {"jobId":12,"items":[{"name":"Boutique","status":"doing"}]}',
     `POST /api/worker/vault-attach Bearer rpmw_t {"jobId":12,"note":7,"source":"model","ref":"${'ab'.repeat(16)}","caption":"c"}`,
   ])
   const img = hostVaultApi('http://h:3000', 'rpmw_t', 12, (async (u: URL) => { seen.push(`GET ${u.pathname}${u.search}`); return new Response(new Uint8Array([1, 2, 3]), { headers: { 'x-image-mime': 'image/png' } }) }) as unknown as typeof fetch)
@@ -171,4 +174,19 @@ test('vault_attach : image triee ou modele valide attache a une note ; refus du 
   assert.match(textOf(await refused.attach.run({ note: 7, library_image: lib }, signal)), /Ajout refuse : Cette image n'est pas encore triee/)
   assert.equal(refused.v.turn.touched.size, 0)
   assert.match(textOf(await modelless().attach.run({ note: 7, model: lib }, signal)), /pas disponible/)
+})
+
+test('progress_update : liste a jour, erreurs du Host, rien sans items', async () => {
+  const t = setup()
+  const out = textOf(await t.progress.run({ items: [{ name: 'Boutique', status: 'doing' }, { name: 'Combat : combos', status: 'done' }, 'x'] }, signal))
+  assert.equal(out, 'Avancement a jour :\nEn cours : Boutique\nFait : Combat : combos')
+  assert.deepEqual(t.calls.at(-1), { fn: 'progress', arg: [{ name: 'Boutique', status: 'doing' }, { name: 'Combat : combos', status: 'done' }] })
+  assert.match(t.events.at(-1)!, /Avancement : Boutique → En cours, Combat : combos → Fait/)
+  assert.equal((await t.progress.run({ items: [] }, signal)).isError, true)
+  const bad = setup({ progress: async () => { throw new Error('Nom trop long') } })
+  const r = await bad.progress.run({ items: [{ name: 'x', status: 'done' }] }, signal)
+  assert.equal(r.isError, true)
+  assert.match(textOf(r), /Avancement refuse : Nom trop long/)
+  assert.match(vaultContext({ index: '', count: 0 }), /AVANCEMENT : une simple liste fait \/ en cours \/ a faire/)
+  assert.match(vaultContext({ index: '', count: 0 }), /aucune note de fin de chat/)
 })

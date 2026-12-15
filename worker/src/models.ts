@@ -26,7 +26,7 @@ export interface ModelMeta { slug: string; title: string; description: string; t
 export const isSlug = (s: unknown): s is string => typeof s === 'string' && SLUG.test(s)
 export const modelPaths = (atelier: string, slug: string) => {
   const dir = join(atelier, MODELS_DIR)
-  return { dir, glb: join(dir, `${slug}.glb`), png: join(dir, `${slug}.png`), json: join(dir, `${slug}.json`), fbx: join(dir, `${slug}.fbx`), py: join(dir, `${slug}.py`), anim: (i: number) => join(dir, `${slug}.anim${i}.fbx`) }
+  return { dir, glb: join(dir, `${slug}.glb`), png: join(dir, `${slug}.png`), json: join(dir, `${slug}.json`), fbx: join(dir, `${slug}.fbx`), py: join(dir, `${slug}.py`), blend: join(dir, `${slug}.blend`), anim: (i: number) => join(dir, `${slug}.anim${i}.fbx`), animRbx: (i: number) => join(dir, `${slug}.anim${i}.rbxmx`) }
 }
 /** Identifiant (sur le Host) du dernier envoi de ce modele, garde d'un tour a l'autre : meshy_texture vise le modele que l'utilisateur a valide. */
 const hostIdFile = (atelier: string, slug: string) => join(atelier, MODELS_DIR, `${slug}.host`)
@@ -37,18 +37,21 @@ export function persistedModelId(atelier: string, slug: string): string | null {
 /** Nom d'atelier d'un modele de la bibliotheque : stable, pour qu'une nouvelle construction du meme nom le mette a jour. */
 export const slugOfModel = (id: string) => `m-${id.slice(0, 8)}`
 
-export interface SavedFiles { glb: Buffer; thumb: Buffer | null; fbx: Buffer | null; script: string; animations: Buffer[] }
+export interface SavedFiles { glb: Buffer; thumb: Buffer | null; fbx: Buffer | null; script: string; animations: Buffer[]; /** KeyframeSequence Roblox de chaque animation R15 (null : FBX seul) */ animRbx?: (Buffer | null)[]; /** fichier .blend de depart (source du modele) */ blend?: Buffer | null }
 
 export function saveModel(atelier: string, meta: ModelMeta, f: SavedFiles) {
   const p = modelPaths(atelier, meta.slug)
   mkdirSync(p.dir, { recursive: true })
-  for (const name of readdirSync(p.dir)) if (name.startsWith(`${meta.slug}.anim`) && name.endsWith('.fbx')) rmSync(join(p.dir, name), { force: true }) // animations d'une version precedente
+  for (const name of readdirSync(p.dir)) if (name.startsWith(`${meta.slug}.anim`) && (name.endsWith('.fbx') || name.endsWith('.rbxmx'))) rmSync(join(p.dir, name), { force: true }) // animations d'une version precedente
   writeFileSync(p.glb, f.glb)
   if (f.thumb) writeFileSync(p.png, f.thumb)
   if (f.fbx) writeFileSync(p.fbx, f.fbx)
   else rmSync(p.fbx, { force: true })
   writeFileSync(p.py, f.script, 'utf8')
+  if (f.blend) writeFileSync(p.blend, f.blend)
+  else rmSync(p.blend, { force: true })
   f.animations.forEach((b, i) => writeFileSync(p.anim(i), b))
+  f.animRbx?.forEach((b, i) => { if (b) writeFileSync(p.animRbx(i), b) })
   writeFileSync(p.json, JSON.stringify(meta))
 }
 
@@ -91,8 +94,10 @@ export interface ModelUpload {
   modelId: string | null
   /** Tache Meshy dont vient le modele (le Host le relie a la tache : validation du maillage, puis texture). */
   meshyTask?: string | null
+  /** Fichier .blend dont le modele est construit (rig d'animation...), en base64. */
+  blend?: string | null
 }
-export interface AnimationUpload { name: string; duration: number; fps: number; fbx: string }
+export interface AnimationUpload { name: string; duration: number; fps: number; fbx: string; /** KeyframeSequence Roblox (base64), importee a la place du FBX */ rbxmx?: string | null }
 
 /** Ce que le Worker sait faire sur le Host (voir upload.ts) ; remplacable en test. */
 export interface ModelSink {
@@ -123,7 +128,7 @@ export class ModelSync {
   private stamp(slug: string): string | null {
     const p = modelPaths(this.atelier, slug)
     if (!existsSync(p.glb) || !existsSync(p.json)) return null
-    return createHash('sha1').update(readFileSync(p.glb)).update(readFileSync(p.json)).digest('hex')
+    return createHash('sha1').update(readFileSync(p.glb)).update(readFileSync(p.json)).update(existsSync(p.blend) ? readFileSync(p.blend) : '').digest('hex')
   }
 
   async sync(slug: string, n: number | null, title = ''): Promise<SyncResult> {
@@ -143,6 +148,7 @@ export class ModelSync {
       n, title: title || meta.title, description: meta.description, tags: meta.tags, stats: meta.stats, blender: meta.blender,
       glb: readFileSync(p.glb).toString('base64'), thumb: existsSync(p.png) ? readFileSync(p.png).toString('base64') : null,
       fbx: fbx && !isMeshyDraft(meta.meshy) ? fbx.toString('base64') : null, rig: meta.rig ?? null, script: existsSync(p.py) ? readFileSync(p.py, 'utf8') : '', modelId: this.idOf(slug), meshyTask: meta.meshy?.task ?? null,
+      blend: existsSync(p.blend) ? readFileSync(p.blend).toString('base64') : null,
     })
     this.done.set(slug, { id, stamp })
     try { writeFileSync(hostIdFile(this.atelier, slug), id) } catch { /* sans consequence : seul meshy_texture s'en sert */ }
@@ -152,7 +158,7 @@ export class ModelSync {
       if (!existsSync(f)) { animations.push({ name: a.name, status: 'fichier absent' }); continue }
       const data = readFileSync(f)
       if (data.length > MAX_FBX_BYTES) { animations.push({ name: a.name, status: 'fichier trop gros pour Roblox' }); continue }
-      try { animations.push({ name: a.name, status: await this.sink.addAnimation(id, { name: a.name, duration: a.duration, fps: a.fps, fbx: data.toString('base64') }) }) }
+      try { animations.push({ name: a.name, status: await this.sink.addAnimation(id, { name: a.name, duration: a.duration, fps: a.fps, fbx: data.toString('base64'), rbxmx: existsSync(p.animRbx(i)) ? readFileSync(p.animRbx(i)).toString('base64') : null }) }) }
       catch (e) { animations.push({ name: a.name, status: `refusee : ${e instanceof Error ? e.message.slice(0, 120) : 'erreur'}` }) }
     }
     return { id, animations }

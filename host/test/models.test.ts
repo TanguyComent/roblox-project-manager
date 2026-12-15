@@ -282,7 +282,7 @@ test('embed : commandes d animation seulement dans la version agrandie', async (
   assert.match(big, /data-controls="1"/)
 })
 
-test('brouillons : un modele construit par une IA n entre dans la bibliotheque que valide, supprime avec son chat, balaye apres 30 jours', async () => {
+test('brouillons : un modele construit par une IA n entre dans la bibliotheque que valide, supprime avec son chat, balaye apres 48 h', async () => {
   const t = await setup()
   const w = createWorker(t.c.db, t.userId, 'PC', null)
   assert.ok(w.ok)
@@ -305,7 +305,7 @@ test('brouillons : un modele construit par une IA n entre dans la bibliotheque q
   // l'utilisateur valide
   assert.equal((await t.c.call('POST', `/models/${id}/add`, { csrf: 'faux' }, { accept: 'application/json' })).res.status, 403)
   const ok = await t.c.call('POST', `/models/${id}/add`, { csrf: t.csrf }, { accept: 'application/json' })
-  assert.deepEqual([ok.res.status, JSON.parse(ok.text)], [200, { ok: true }])
+  assert.deepEqual([ok.res.status, JSON.parse(ok.text)], [200, { ok: true, id }])
   assert.equal(getModel(t.c.db, t.userId, id)!.in_library, 1)
   assert.match(await (await t.req('GET', '/models')).text(), new RegExp(`id="m${id}"`))
   assert.doesNotMatch(((await (await t.req('GET', `/models/${id}/info`, { headers: { accept: 'application/json' } })).json()) as { html: string }).html, /modal-add/)

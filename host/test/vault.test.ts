@@ -2,10 +2,10 @@ import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { createUser } from '../src/auth.ts'
 import { deleteModel } from '../src/models.ts'
-import { createChat } from '../src/chats.ts'
+import { DEFAULT_TITLE, aiTitle, createChat, getChat, renameChat, titleFromFirstMessage, wantsAiTitle } from '../src/chats.ts'
 import { createProject } from '../src/projects.ts'
 import {
-  INDEX_MAX_CHARS, JOURNAL_TITLE, LIMITS, MAX_EDGES, MAX_NOTE_IMAGES, VaultError, appendJournal, attachFiles, attachImage, cleanAliases, deleteNote, detachImage, imageCounts, noteImages, pinnedText, setImageCaption, findByTitle, getNote, indexText, isStale, keyFilesOf, listNotes, markStale, noteGraph, saveNoteByUser, searchNotes, stateText, writeNoteByAi,
+  INDEX_MAX_CHARS, LIMITS, MAX_EDGES, MAX_NOTE_IMAGES, PROGRESS_TITLE, VaultError, getProgress, updateProgress, attachFiles, attachImage, cleanAliases, deleteNote, detachImage, imageCounts, noteImages, pinnedText, setImageCaption, findByTitle, getNote, indexText, isStale, keyFilesOf, listNotes, markStale, noteGraph, saveNoteByUser, searchNotes, stateText, writeNoteByAi,
 } from '../src/vault.ts'
 import { createWorker, markJobRunning } from '../src/workers.ts'
 import { ORIGIN, client, csrfOf, registerAndEnable } from './helpers.ts'
@@ -94,20 +94,28 @@ test('ecriture par l IA : creation (resume obligatoire), notes de fond en ajouts
   assert.throws(() => writeNoteByAi(t.c.db, t.userId, t.project.id, { id: mech.note.id, title: 'Style : couleurs', body: 'x', mode: 'replace', by: 'IA' }), (e: unknown) => e instanceof VaultError && e.status === 409)
 })
 
-test('journal automatique, fichiers cles, fichiers disparus', async () => {
+test('avancement (fait / en cours / a faire), fichiers cles, fichiers disparus', async () => {
   const t = await setup()
   const n = t.note()
-  appendJournal(t.c.db, t.userId, t.project.id, 'Chat 1 : ajout des combos de base')
-  appendJournal(t.c.db, t.userId, t.project.id, 'courte')
-  for (let i = 0; i < 40; i++) appendJournal(t.c.db, t.userId, t.project.id, `Chat 2 : travail numero ${i} sur le jeu`)
-  const journal = findByTitle(t.c.db, t.userId, t.project.id, JOURNAL_TITLE)!
-  assert.deepEqual([journal.kind, journal.system, journal.locked], ['tracking', 1, 1])
-  const lines = journal.body.split('\n')
-  assert.ok(lines.length <= LIMITS.journalLines && lines.at(-1)!.endsWith('travail numero 39 sur le jeu'))
-  assert.ok(!journal.body.includes('courte'))
-  assert.throws(() => saveNoteByUser(t.c.db, t.userId, t.project.id, journal.id, { title: 'Journal', body: 'x' }), (e: unknown) => e instanceof VaultError && e.status === 409)
+  const up = (items: unknown[]) => updateProgress(t.c.db, t.userId, t.project.id, items as never, 'IA (chat 1)')
+  up([{ name: 'Combat : combos', status: 'done' }, { name: 'Boutique', status: 'doing' }, { name: 'Esquive', status: 'todo' }])
+  // meme element retrouve sans majuscules, accents ni ponctuation ; retrait
+  up([{ name: 'combat - COMBOS', status: 'doing' }, { name: 'Esquive', status: 'remove' }, { name: 'Peche', status: 'todo' }])
+  assert.deepEqual(getProgress(t.c.db, t.userId, t.project.id), [{ name: 'Boutique', status: 'doing' }, { name: 'combat - COMBOS', status: 'doing' }, { name: 'Peche', status: 'todo' }], 'groupes : en cours, a faire, fait')
+  const prog = findByTitle(t.c.db, t.userId, t.project.id, PROGRESS_TITLE)!
+  assert.deepEqual([prog.kind, prog.system], ['tracking', 1])
+  assert.equal(prog.body, '- [~] Boutique\n- [~] combat - COMBOS\n- [ ] Peche')
+  // pas d'historique : un nom trop long (un detail d'implementation) ou un statut inconnu est refuse
+  assert.throws(() => up([{ name: 'x'.repeat(LIMITS.progressName + 1), status: 'done' }]), (e: unknown) => e instanceof VaultError && /FONCTIONNALITE/.test(e.message))
+  assert.throws(() => up([{ name: 'Boutique', status: 'fini' }]), VaultError)
+  assert.throws(() => up([]), VaultError)
+  // l'IA ne l'ecrit pas avec vault_write ; l'utilisateur la modifie a la main (elle reste une liste)
+  assert.throws(() => writeNoteByAi(t.c.db, t.userId, t.project.id, { id: prog.id, body: 'x', by: 'IA' }), (e: unknown) => e instanceof VaultError && e.status === 409)
+  saveNoteByUser(t.c.db, t.userId, t.project.id, prog.id, { title: 'autre', body: 'En cours :\n- [~] Boutique\n- [x] Combat : combos\nPeche\nPeche' })
+  assert.deepEqual(getProgress(t.c.db, t.userId, t.project.id).map((i) => `${i.status} ${i.name}`), ['doing Boutique', 'todo Peche', 'done Combat : combos'])
+  assert.equal(findByTitle(t.c.db, t.userId, t.project.id, PROGRESS_TITLE)!.title, PROGRESS_TITLE)
   // fichiers cles : plus recents d'abord, 12 au plus, chemins sains seulement ; un fichier de nouveau cite n'est plus « a verifier »
-  assert.equal(attachFiles(t.c.db, t.userId, t.project.id, [n.id, journal.id], ['src/Combat.ts', '../secret', 'C:\\x\\y.ts', 'bad|name', 'src/Combo.ts']), 1, 'le journal ne recoit rien')
+  assert.equal(attachFiles(t.c.db, t.userId, t.project.id, [n.id, prog.id], ['src/Combat.ts', '../secret', 'C:\\x\\y.ts', 'bad|name', 'src/Combo.ts']), 1, 'l avancement ne recoit rien')
   assert.deepEqual(keyFilesOf(getNote(t.c.db, t.userId, t.project.id, n.id)!).map((f) => f.path), ['src/Combat.ts', 'src/Combo.ts'])
   attachFiles(t.c.db, t.userId, t.project.id, [n.id], Array.from({ length: 20 }, (_, i) => `f${i}.ts`))
   assert.equal(keyFilesOf(getNote(t.c.db, t.userId, t.project.id, n.id)!).length, LIMITS.keyFiles)
@@ -134,16 +142,15 @@ test('recherche : titre > mots-cles > resume > texte, sans accents ; index des t
   assert.match(idx.text, /^Mecaniques :\n- #\d+ Boutique — Acheter des objets\n- #\d+ Combat : combos — Enchainer/)
   assert.match(idx.text, /Technique :\n- #\d+ Arme de feu/)
   assert.match(idx.text, /Suivi :\n- #\d+ Etat : combat/)
-  assert.doesNotMatch(idx.text, /Journal/, 'le journal n est pas dans la liste des titres')
+  assert.doesNotMatch(idx.text, /Avancement/, 'l avancement n est pas dans la liste des titres')
   // beaucoup de notes : l'index reste dans son plafond et renvoie vers la recherche
   for (let i = 0; i < 150; i++) t.note({ title: `Mecanique numero ${i}`, summary: 'Une mecanique avec un resume assez long pour remplir la liste des titres. '.repeat(2) })
   const big = indexText(listNotes(t.c.db, t.userId, t.project.id))
   assert.ok(big.text.length <= INDEX_MAX_CHARS + 600, `index borne : ${big.text.length}`)
   assert.match(big.text, /\(\+ \d+ autre\(s\) note\(s\) : utilise vault_search\)/)
-  appendJournal(t.c.db, t.userId, t.project.id, 'Chat 3 : esquive terminee')
-  const state = stateText(listNotes(t.c.db, t.userId, t.project.id))
-  assert.match(state, /- Etat : combat — Combos faits, esquive en cours/)
-  assert.match(state, /Derniers travaux :\n- \d{4}-\d{2}-\d{2} : Chat 3 : esquive terminee/)
+  assert.equal(stateText(listNotes(t.c.db, t.userId, t.project.id)), '', 'pas d avancement : rien')
+  updateProgress(t.c.db, t.userId, t.project.id, [{ name: 'Combos', status: 'done' }, { name: 'Esquive', status: 'doing' }, { name: 'Parade', status: 'todo' }, { name: 'Boutique', status: 'done' }], 'IA')
+  assert.equal(stateText(listNotes(t.c.db, t.userId, t.project.id)), 'En cours : Esquive\nA faire : Parade\nFait : Combos ; Boutique', 'trois listes de noms, rien d autre')
   void combos
 })
 
@@ -151,7 +158,7 @@ test('page Contexte : liste, creation, modification, suppression, recherche, pro
   const t = await setup()
   const page = await (await t.get(`/projects/${t.project.id}/context`)).text()
   assert.match(page, /Contexte du projet/)
-  assert.match(page, /Aucune note pour l'instant/)
+  assert.match(page, /Avancement/, 'la note d avancement existe des la premiere visite')
   assert.match(page, /\/static\/vault\.js/)
   // creation
   const created = await t.form(`/projects/${t.project.id}/context`, { kind: 'mechanic', title: 'Combat : combos', aliases: 'enchainements', summary: 'Coups enchaines', body: 'Trois coups.', ai_may_rewrite: '1' })
@@ -181,9 +188,8 @@ test('page Contexte : liste, creation, modification, suppression, recherche, pro
   assert.match(await (await t.get(`/projects/${t.project.id}/context?q=enchainements`)).text(), /Combat : combos/)
   assert.match(await (await t.get(`/projects/${t.project.id}/context?q=zzz`)).text(), /Aucune note pour l'instant|Combat/)
   assert.match(await (await t.get(`/projects/${t.project.id}/context?new=art`)).text(), /Nouvelle note · Artistique/)
-  // journal : pas de suppression
-  appendJournal(t.c.db, t.userId, t.project.id, 'Chat 1 : un premier travail termine')
-  const j = findByTitle(t.c.db, t.userId, t.project.id, JOURNAL_TITLE)!
+  // avancement : pas de suppression
+  const j = findByTitle(t.c.db, t.userId, t.project.id, PROGRESS_TITLE)!
   assert.equal((await t.form(`/projects/${t.project.id}/context/${j.id}/delete`, {})).status, 409)
   // suppression
   assert.equal((await t.form(`/projects/${t.project.id}/context/${id}/delete`, {})).status, 303)
@@ -219,12 +225,17 @@ test('Worker : titres et etat, recherche, lecture, ecriture, fin de tour ; garde
   assert.equal(findByTitle(t.c.db, t.userId, t.project.id, 'Style')!.updated_by, `IA (chat ${t.chat.id})`)
   assert.equal((await t.wpost('/api/worker/vault-write', { title: 'Sans resume', kind: 'tech', body: 'x' })).status, 400)
   assert.equal((await t.wpost('/api/worker/vault-write', { id: 99999, body: 'x' })).status, 404)
-  // fin de tour : fichiers, fichiers disparus, journal
+  // avancement
+  const p1 = await t.wpost('/api/worker/vault-progress', { items: [{ name: 'Combat : combos', status: 'doing' }, { name: 'Boutique', status: 'todo' }] })
+  assert.deepEqual(await p1.json(), { items: [{ name: 'Combat : combos', status: 'doing' }, { name: 'Boutique', status: 'todo' }] })
+  assert.equal((await t.wpost('/api/worker/vault-progress', { items: [{ name: 'Boutique', status: 'fini' }] })).status, 400)
+  assert.equal(((await (await t.wget('/api/worker/vault')).json()) as { state: string }).state, 'En cours : Combat : combos\nA faire : Boutique')
+  // fin de tour : fichiers, fichiers disparus ; aucun historique
   const touch = await t.wpost('/api/worker/vault-touch', { noteIds: [n.id, 99999], files: ['src/Combat.ts', 'src/Combo.ts'], summary: 'Combos de base ajoutes', missing: [{ id: n.id, paths: ['src/Combo.ts'] }] })
   assert.deepEqual(await touch.json(), { ok: true, attached: 1 })
   const after = getNote(t.c.db, t.userId, t.project.id, n.id)!
   assert.deepEqual(keyFilesOf(after), [{ path: 'src/Combat.ts' }, { path: 'src/Combo.ts', stale: true }])
-  assert.match(findByTitle(t.c.db, t.userId, t.project.id, JOURNAL_TITLE)!.body, new RegExp(`Chat ${t.chat.id} : Combos de base ajoutes`))
+  assert.equal(findByTitle(t.c.db, t.userId, t.project.id, 'Journal'), undefined, 'plus de journal')
   // garde-fous
   const raw = (path: string, token: string, jobId: unknown) => t.c.app.request(`${ORIGIN}${path}?jobId=${jobId}`, { headers: { authorization: `Bearer ${token}` } })
   assert.equal((await raw('/api/worker/vault', 'faux', t.job)).status, 403)
@@ -242,14 +253,14 @@ test('Worker : titres et etat, recherche, lecture, ecriture, fin de tour ; garde
 })
 
 
-test('graphe : liens [[Titre]] (titre, mot-cle, texte avec |), fichiers cles partages, journal absent, plafonds', async () => {
+test('graphe : liens [[Titre]] (titre, mot-cle, texte avec |), fichiers cles partages, avancement absent, plafonds', async () => {
   const t = await setup()
   const combat = t.note({ title: 'Combat : combos', aliases: 'coups enchaines', summary: 'Enchainer des coups', body: 'Voir [[Boutique]] pour les armes.' })
   const shop = t.note({ title: 'Boutique', aliases: 'magasin', summary: 'Acheter', body: 'Cite [[combat : COMBOS|les combos]] et [[Inconnue]] et [[Boutique]] lui-meme.' })
   const eco = t.note({ title: 'Economie', kind: 'tech', aliases: '', summary: 'Pieces, voir [[magasin]]', body: '' })
   const lone = t.note({ title: 'Isolee', aliases: '', summary: 'Rien', body: 'Pas de lien.' })
   const art = t.note({ title: 'Style', kind: 'art', aliases: '', summary: 'Couleurs', body: '[[coups enchaines]]' })
-  appendJournal(t.c.db, t.userId, t.project.id, 'Chat 1 : un travail termine sur le jeu')
+  updateProgress(t.c.db, t.userId, t.project.id, [{ name: 'Combat : combos', status: 'done' }], 'IA')
   // fichiers cles : partage par 2 notes (lien), partage par 7 notes (ignore)
   attachFiles(t.c.db, t.userId, t.project.id, [combat.id, lone.id], ['src/Shared.ts'])
   const many = Array.from({ length: 7 }, (_, i) => t.note({ title: `M${i}`, aliases: '', summary: 's' }))
@@ -264,7 +275,7 @@ test('graphe : liens [[Titre]] (titre, mot-cle, texte avec |), fichiers cles par
     'Economie > Boutique (link)',
     'Style > Combat : combos (link)',
   ].sort(), 'liens par titre (casse et accents), mot-cle (alias), dans le resume ; [[Boutique]] -> Combat deja lie : un seul trait ; lien vers soi-meme et inconnu ignores')
-  assert.ok(!g.nodes.some((n) => n.title === 'Journal'), 'le journal n est pas un noeud')
+  assert.ok(!g.nodes.some((n) => n.title === PROGRESS_TITLE), 'l avancement n est pas un noeud')
   assert.equal(g.nodes.length, 5 + 7)
   assert.deepEqual(g.nodes.filter((n) => n.degree > 0).map((n) => [n.title, n.degree]).sort(), [['Boutique', 2], ['Combat : combos', 3], ['Economie', 1], ['Isolee', 1], ['Style', 1]].sort())
   const lonely = g.nodes.find((n) => n.id === lone.id)!
@@ -524,4 +535,32 @@ test('notes epinglees : page (case, marque) et donnees du Worker', async () => {
   // decocher : plus epinglee
   await t.form(`/projects/${t.project.id}/context`, { ...fields, nid: String(note.id) })
   assert.equal(getNote(t.c.db, t.userId, t.project.id, note.id)!.pinned, 0)
+})
+
+test('nom du chat choisi par l IA : remplace le titre provisoire et la branche ; jamais apres un renommage ni une branche ouverte', async () => {
+  const t = await setup()
+  const db = t.c.db
+  // la tache du setup porte sur t.chat : on le remet a l etat « nouveau chat »
+  db.prepare('UPDATE chats SET title = ? WHERE id = ?').run(DEFAULT_TITLE, t.chat.id)
+  titleFromFirstMessage(db, getChat(db, t.project.id, t.chat.id)!, 'Est-ce que tu peux ajouter un systeme de combos au combat ?')
+  assert.equal(wantsAiTitle(db, t.chat.id), true)
+  const r = (await (await t.wpost('/api/worker/chat-title', { title: '  Systeme de combos\n' })).json()) as { title: string; branch: string; renamed: boolean }
+  assert.deepEqual(r, { title: 'Systeme de combos', branch: `ai/chat-${t.chat.id}-systeme-de-combos`, renamed: true })
+  const after = getChat(db, t.project.id, t.chat.id)!
+  assert.deepEqual([after.title, after.branch], ['Systeme de combos', `ai/chat-${t.chat.id}-systeme-de-combos`])
+  assert.equal(wantsAiTitle(db, t.chat.id), false, 'une seule fois')
+  assert.equal(aiTitle(db, t.chat.id, 'Autre nom')!.renamed, false)
+  // renomme par l utilisateur avant la reponse de l IA : son titre reste
+  const c2 = createChat(db, t.project.id)
+  titleFromFirstMessage(db, c2, 'Une palette pour le lobby')
+  renameChat(db, t.project.id, c2.id, 'Mon titre')
+  assert.equal(wantsAiTitle(db, c2.id), false)
+  assert.deepEqual(aiTitle(db, c2.id, 'Palette du lobby'), { title: 'Mon titre', branch: getChat(db, t.project.id, c2.id)!.branch, renamed: false })
+  // branche deja ouverte : le nom ne change plus
+  const c3 = createChat(db, t.project.id)
+  titleFromFirstMessage(db, c3, 'Une boutique')
+  db.prepare('UPDATE chats SET branch_open = 1 WHERE id = ?').run(c3.id)
+  assert.equal(aiTitle(db, c3.id, 'Boutique')!.renamed, false)
+  // garde-fous : jeton
+  assert.equal((await t.c.app.request(`${ORIGIN}/api/worker/chat-title`, { method: 'POST', headers: { authorization: 'Bearer faux', 'content-type': 'application/json' }, body: '{}' })).status, 403)
 })

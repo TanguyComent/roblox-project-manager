@@ -19,6 +19,15 @@ export interface Chat {
   branch_open: boolean
   /** Derniere fusion de la branche dans la branche principale (PR GitHub), null si jamais. */
   merged_pr: number | null; merged_url: string | null; merged_method: string | null; merged_at: number | null
+  /** Mode de l'agent : executant (il fait tout lui-meme) ou orchestrateur (il delegue les grosses etapes a des sous-agents). */
+  agent_mode: AgentMode
+  /** Taille du contexte de la conversation Claude au dernier tour (tokens), null si inconnue (pas encore mesuree, ou conversation relayee). */
+  context_tokens: number | null
+  /** Compte rendu laisse par le dernier relais : la prochaine conversation Claude repart de ce resume (null : pas de relais en attente). */
+  relay_note: string | null
+  relay_count: number
+  /** Reponses ou l'agent a vraiment travaille (les questions de mode n'en sont pas) : 0 tant que le chat n'a pas commence. */
+  work_count: number
   state: ChatState
 }
 export interface ChatDetails {
@@ -27,6 +36,12 @@ export interface ChatDetails {
   pushed?: boolean; pushError?: string | null; leftoverFiles?: number
   /** Un plafond (tours ou cout) a interrompu la reponse. */
   limit?: 'turns' | 'budget' | null
+  /** Taille du contexte de la conversation a la fin de ce tour (tokens). */
+  contextTokens?: number | null
+  /** La conversation a ete resumee a la fin de ce tour : le message suivant repart d'un contexte neuf. */
+  relayed?: boolean
+  /** Verification du mode : la demande ne correspond pas au mode choisi ; rien n'a ete lance, l'utilisateur choisit (resolved : son choix). */
+  modeCheck?: { chosen: AgentMode; suggested: AgentMode; reason: string; resolved?: AgentMode } | null
 }
 export interface ChatMessage {
   id: number; chat_id: number; role: 'user' | 'assistant'; content: string; status: 'done' | 'pending' | 'failed' | 'cancelled'
@@ -46,12 +61,33 @@ export const EFFORTS: { value: string; label: string }[] = [
   { value: '', label: 'Effort par defaut' }, { value: 'low', label: 'Faible' }, { value: 'medium', label: 'Moyen' },
   { value: 'high', label: 'Eleve' }, { value: 'xhigh', label: 'Tres eleve' }, { value: 'max', label: 'Maximum' },
 ]
+export type AgentMode = 'executant' | 'orchestrateur'
+export const AGENT_MODES: { value: AgentMode; label: string; hint: string }[] = [
+  { value: 'executant', label: 'Executant', hint: "L'agent fait tout lui-meme : ideal pour les questions et les petites taches." },
+  { value: 'orchestrateur', label: 'Orchestrateur', hint: "L'agent delegue les grosses etapes a des sous-agents et ne garde que leurs comptes rendus : ideal pour les grosses taches, son contexte grossit beaucoup moins vite." },
+]
+export const agentModeOk = (v: string): v is AgentMode => v === 'executant' || v === 'orchestrateur'
+export const modeLabel = (m: AgentMode) => AGENT_MODES.find((x) => x.value === m)!.label
+
+/**
+ * Le mode demande pour le prochain message, compte tenu des regles : avant le premier message, libre ; ensuite, seul le passage executant -> orchestrateur
+ * est possible (un orchestrateur le reste). Une valeur absente ou inconnue garde le mode actuel.
+ */
+export function nextMode(chat: Pick<Chat, 'agent_mode' | 'work_count'>, wanted: string): AgentMode {
+  if (!agentModeOk(wanted)) return chat.agent_mode
+  if (chat.work_count > 0 && chat.agent_mode === 'orchestrateur') return 'orchestrateur'
+  return wanted
+}
+export const setAgentMode = (db: Db, chatId: number, mode: AgentMode) => db.prepare('UPDATE chats SET agent_mode = ? WHERE id = ?').run(mode, chatId)
+
 export const modelOk = (v: string) => MODELS.some((m) => m.value === v)
 export const effortOk = (v: string) => EFFORTS.some((m) => m.value === v)
 
 const CHAT_SELECT = `SELECT c.id, c.project_id, c.title, c.branch, c.session_id, c.worker_id, w.name AS worker_name, c.created_at, c.updated_at,
   c.model, c.effort, c.seen_message_id, c.branch_open, c.folder_id, c.three_d, c.merged_pr, c.merged_url, c.merged_method, c.merged_at,
+  c.agent_mode, c.context_tokens, c.relay_note, c.relay_count,
   (SELECT COUNT(*) FROM chat_messages m WHERE m.chat_id = c.id) AS message_count,
+  (SELECT COUNT(*) FROM chat_messages m WHERE m.chat_id = c.id AND m.role = 'assistant' AND (m.details_json IS NULL OR m.details_json NOT LIKE '{"modeCheck"%')) AS work_count,
   (SELECT m.id FROM chat_messages m WHERE m.chat_id = c.id AND m.role = 'assistant' AND m.status != 'pending' ORDER BY m.id DESC LIMIT 1) AS last_done_id,
   (SELECT m.status FROM chat_messages m WHERE m.chat_id = c.id AND m.role = 'assistant' AND m.status != 'pending' ORDER BY m.id DESC LIMIT 1) AS last_done_status,
   (SELECT CASE WHEN j.id IS NULL THEN 'queued' ELSE j.status END FROM chat_messages m LEFT JOIN jobs j ON j.id = m.job_id
@@ -116,15 +152,33 @@ export function createChat(db: Db, projectId: number, title: string = DEFAULT_TI
 }
 
 export const renameChat = (db: Db, projectId: number, id: number, title: string) =>
-  Number(db.prepare('UPDATE chats SET title = ? WHERE id = ? AND project_id = ?').run(title, id, projectId).changes) > 0
+  Number(db.prepare('UPDATE chats SET title = ?, title_auto = 0 WHERE id = ? AND project_id = ?').run(title, id, projectId).changes) > 0
 
-/** Premier message d'un chat encore intitule « Nouveau chat » : le titre (et la branche, pas encore utilisee) en sont deduits. */
+/** Premier message d'un chat encore intitule « Nouveau chat » : un titre PROVISOIRE (et la branche, pas encore utilisee) en est deduit ; l'IA le remplace (aiTitle). */
 export function titleFromFirstMessage(db: Db, chat: Chat, prompt: string) {
   if (chat.title !== DEFAULT_TITLE || chat.message_count > 0) return
   const first = prompt.split('\n').find((l) => l.trim())?.trim().replace(/\s+/g, ' ') ?? ''
   const title = first.length > 60 ? `${first.slice(0, 59).trimEnd()}…` : first
   if (!title || titleProblem(title)) return
-  db.prepare('UPDATE chats SET title = ?, branch = ? WHERE id = ?').run(title, branchFor(chat.id, title), chat.id)
+  db.prepare('UPDATE chats SET title = ?, branch = ?, title_auto = 1 WHERE id = ?').run(title, branchFor(chat.id, title), chat.id)
+}
+
+/** Le chat attend-il son nom de l'IA ? (titre provisoire, pas renomme par l'utilisateur, branche pas encore ouverte) */
+export const wantsAiTitle = (db: Db, chatId: number) =>
+  !!db.prepare('SELECT 1 FROM chats WHERE id = ? AND title_auto = 1 AND branch_open = 0').get(chatId)
+
+/**
+ * Le nom choisi par l'IA au premier message : il remplace le titre provisoire, et la branche (pas encore ouverte) prend ce nom. Rien ne change si
+ * l'utilisateur a renomme le chat entre-temps ou si la branche est deja ouverte. Renvoie le titre et la branche du chat (null : chat introuvable).
+ */
+export function aiTitle(db: Db, chatId: number, raw: unknown): { title: string; branch: string; renamed: boolean } | null {
+  const row = db.prepare('SELECT title, branch, title_auto, branch_open FROM chats WHERE id = ?').get(chatId) as { title: string; branch: string; title_auto: number; branch_open: number } | undefined
+  if (!row) return null
+  const title = (typeof raw === 'string' ? raw : '').replace(/[\u0000-\u001f\u007f]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 60).trim()
+  if (!row.title_auto || row.branch_open || !title || titleProblem(title)) return { title: row.title, branch: row.branch, renamed: false }
+  const branch = branchFor(chatId, title)
+  db.prepare('UPDATE chats SET title = ?, branch = ?, title_auto = 0 WHERE id = ?').run(title, branch, chatId)
+  return { title, branch, renamed: true }
 }
 
 /** Branche suivante d'un chat dont la branche a ete fusionnee en squash : « …-v2 », « …-v3 »… (repartir de main evite les conflits avec son propre squash). */
@@ -253,7 +307,24 @@ const pick = (r: Record<string, unknown>): ChatDetails => ({
   pushError: typeof r.pushError === 'string' ? r.pushError : null,
   leftoverFiles: typeof r.leftoverFiles === 'number' ? r.leftoverFiles : 0,
   limit: r.limit === 'turns' || r.limit === 'budget' ? r.limit : null,
+  contextTokens: tokensOf(r.contextTokens),
+  relayed: typeof r.relay === 'string' && !!r.relay.trim(),
 })
+const tokensOf = (v: unknown) => (typeof v === 'number' && Number.isFinite(v) && v >= 0 ? Math.round(v) : null)
+const MAX_RELAY = 6000
+
+/** Verification du mode renvoyee par le Worker (la tache s'est arretee avant de lancer Claude), null si absente ou illisible. */
+function modeCheckOf(r: Record<string, unknown>): ChatDetails['modeCheck'] {
+  const m = r.modeCheck as Record<string, unknown> | null | undefined
+  if (!m || typeof m !== 'object') return null
+  const chosen = String(m.chosen ?? ''), suggested = String(m.suggested ?? '')
+  if (!agentModeOk(chosen) || !agentModeOk(suggested) || chosen === suggested) return null
+  return { chosen, suggested, reason: typeof m.reason === 'string' ? m.reason.replace(/[\u0000-\u001f]/g, ' ').slice(0, 300) : '' }
+}
+
+/** Texte de la reponse « verification du mode » (les boutons de choix sont ajoutes par l'affichage). */
+export const modeCheckText = (c: NonNullable<ChatDetails['modeCheck']>) =>
+  `Cette demande semble ${c.suggested === 'orchestrateur' ? 'GROSSE' : 'SIMPLE'} : le mode **${modeLabel(c.suggested)}** conviendrait mieux que **${modeLabel(c.chosen)}**.${c.reason ? `\n\nPourquoi : ${c.reason}` : ''}\n\nRien n'a encore ete lance : choisis le mode pour cette demande.`
 
 /**
  * Reporte dans le chat l'issue des taches terminees (reponse, echec ou annulation). Appelee a chaque affichage : fonctionne aussi pour une tache
@@ -267,6 +338,12 @@ export function syncChat(db: Db, userId: number, chatId: number) {
     if (job.status === 'queued' || job.status === 'running') continue
     if (job.status === 'succeeded') {
       const r = (job.result && typeof job.result === 'object' ? job.result : {}) as Record<string, unknown>
+      const check = modeCheckOf(r)
+      if (check) { // rien n'a ete lance : la reponse est la question du mode, la conversation ne change pas
+        db.prepare("UPDATE chat_messages SET status = 'done', content = ?, details_json = ? WHERE id = ?").run(modeCheckText(check), JSON.stringify({ modeCheck: check }), m.id)
+        db.prepare('UPDATE chats SET updated_at = ? WHERE id = ?').run(Date.now(), chatId)
+        continue
+      }
       const text = typeof r.text === 'string' ? r.text : ''
       db.prepare("UPDATE chat_messages SET status = 'done', content = ?, details_json = ? WHERE id = ?").run(text || '(reponse vide)', JSON.stringify(pick(r)).slice(0, 60_000), m.id)
       // La conversation Claude et le dossier de travail vivent sur CE Worker : les messages suivants y retournent.
@@ -274,6 +351,10 @@ export function syncChat(db: Db, userId: number, chatId: number) {
       const hash = typeof r.contextHash === 'string' && /^[0-9a-f]{8,64}$/.test(r.contextHash) ? r.contextHash : null
       db.prepare('UPDATE chats SET session_id = COALESCE(?, session_id), worker_id = COALESCE(?, worker_id), updated_at = ?, branch_open = CASE WHEN ? THEN 1 ELSE branch_open END, context_hash = COALESCE(?, context_hash), context_age = CASE WHEN ? THEN 0 ELSE context_age + 1 END WHERE id = ?')
         .run(typeof r.sessionId === 'string' ? r.sessionId : null, job.worker_id, Date.now(), typeof r.branch === 'string' && r.branch ? 1 : 0, hash, r.contextSent === false ? 0 : 1, chatId)
+      // relais : la conversation a ete resumee, la suivante repart de ce compte rendu ; sinon le compte rendu precedent a servi (il est oublie)
+      const relay = typeof r.relay === 'string' ? r.relay.trim().slice(0, MAX_RELAY) : ''
+      if (relay) db.prepare('UPDATE chats SET session_id = NULL, relay_note = ?, context_tokens = NULL, relay_count = relay_count + 1 WHERE id = ?').run(relay, chatId)
+      else db.prepare('UPDATE chats SET relay_note = NULL, context_tokens = COALESCE(?, context_tokens) WHERE id = ?').run(tokensOf(r.contextTokens), chatId)
     } else {
       db.prepare('UPDATE chat_messages SET status = ?, content = ? WHERE id = ?')
         .run(job.status === 'cancelled' ? 'cancelled' : 'failed', job.error ?? (job.status === 'cancelled' ? 'Annulee.' : 'La tache a echoue.'), m.id)

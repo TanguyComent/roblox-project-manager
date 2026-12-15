@@ -32,6 +32,12 @@ export interface ModelRow {
   meshy_approved: number
   /** Etape Meshy du modele (tache liee) : maillage brut, texture (non reduit), ou reduction (modele final) ; null hors Meshy. */
   meshy_kind?: 'mesh' | 'texture' | 'remesh' | null
+  /** Taille du fichier .blend dont le modele est construit (0 : aucun) : un rig d'animation, avec ses contraintes et controleurs. */
+  blend_size: number
+  /** Modification PROPOSEE (par une IA) de ce modele de la bibliotheque : elle ne s'applique qu'une fois validee par l'utilisateur. */
+  proposal_of: string | null
+  /** Empreinte (sha256) du modele vise au moment de la proposition : s'il a change depuis, la proposition est perimee. */
+  proposal_base: string | null
 }
 
 export interface AnimationRow {
@@ -60,6 +66,18 @@ const glbOf = (id: string) => join(dir(), `${id}.glb`)
 const thumbOf = (id: string) => join(dir(), `${id}.png`)
 const fbxOf = (id: string) => join(dir(), `${id}.fbx`)
 const animOf = (id: string) => join(dir(), `${id}.anim.fbx`)
+/** Version Roblox (KeyframeSequence XML) d'une animation R15 : importee a la place du FBX, car elle porte le poids des poses (os non animes sans effet). */
+const animRbxOf = (id: string) => join(dir(), `${id}.anim.rbxmx`)
+export const MAX_RBXMX_BYTES = 20 * 1024 * 1024
+/** Une KeyframeSequence au format XML de Roblox (le seul contenu accepte : pas de script ni d'autre instance). */
+export function checkRbxmx(data: Buffer): void {
+  if (data.length > MAX_RBXMX_BYTES) throw new ModelError("Le fichier Roblox de l'animation est trop lourd.", 413)
+  const text = data.toString('utf8')
+  if (!text.startsWith('<roblox') || !/^<roblox[^>]*><Item class="KeyframeSequence"/.test(text)) throw new ModelError("Le fichier Roblox de l'animation n'est pas une KeyframeSequence.")
+  for (const m of text.matchAll(/<Item class="([^"]+)"/g)) if (!['KeyframeSequence', 'Keyframe', 'Pose'].includes(m[1])) throw new ModelError(`Le fichier Roblox de l'animation contient un objet interdit (${m[1]}).`)
+}
+const blendOf = (id: string) => join(dir(), `${id}.blend`)
+export const MAX_BLEND_BYTES = 50 * 1024 * 1024
 
 // --- valeurs saisies ---------------------------------------------------------------------------------------------------------------------------
 
@@ -123,7 +141,7 @@ export function parseGlb(buf: Buffer): GlbCheck {
 
 // --- ajout, lecture, modification, suppression ------------------------------------------------------------------------------------------------
 
-const COLS = 'id, user_id, title, description, tags, triangles, vertices, objects, materials, dims, size, sha256, source, blender, job_id, block_n, has_thumb, created_at, in_library, animations, rig, script, fbx_size, roblox_status, roblox_asset_id, roblox_op, roblox_error, roblox_owner, roblox_account_id, published_by, published_at, meshy_task, meshy_approved, (SELECT kind FROM meshy_tasks WHERE meshy_tasks.id = meshy_task) AS meshy_kind'
+const COLS = 'id, user_id, title, description, tags, triangles, vertices, objects, materials, dims, size, sha256, source, blender, job_id, block_n, has_thumb, created_at, in_library, animations, rig, script, fbx_size, roblox_status, roblox_asset_id, roblox_op, roblox_error, roblox_owner, roblox_account_id, published_by, published_at, meshy_task, meshy_approved, blend_size, proposal_of, proposal_base, (SELECT kind FROM meshy_tasks WHERE meshy_tasks.id = meshy_task) AS meshy_kind'
 const ACOLS = 'id, model_id, user_id, name, duration, fps, size, sha256, created_at, roblox_status, roblox_asset_id, roblox_op, roblox_error, roblox_owner, roblox_account_id, published_by, published_at'
 const num = (v: unknown, max = 1e9) => (typeof v === 'number' && Number.isFinite(v) && v >= 0 ? Math.min(Math.floor(v), max) : 0)
 
@@ -138,6 +156,16 @@ export interface NewModel {
   rig?: unknown
   /** Script Blender (pour reconstruire le modele et lui ajouter une animation). */
   script?: unknown
+  /** Fichier .blend dont le modele est construit (sa source : rig, contraintes, controleurs). */
+  blend?: Buffer | null
+}
+
+/** Un fichier .blend de Blender (en-tete BLENDER, ou compresse : zstd, gzip), de taille raisonnable. */
+export function checkBlend(b: Buffer): void {
+  if (b.length > MAX_BLEND_BYTES) throw new ModelError(`Fichier .blend trop gros (${MAX_BLEND_BYTES / 1048576} Mo maximum).`, 413)
+  const zstd = b.length > 4 && b[0] === 0x28 && b[1] === 0xb5 && b[2] === 0x2f && b[3] === 0xfd
+  const gzip = b.length > 2 && b[0] === 0x1f && b[1] === 0x8b
+  if (b.length < 32 || !(b.toString('latin1', 0, 7) === 'BLENDER' || zstd || gzip)) throw new ModelError("La source du modele n'est pas un fichier .blend.")
 }
 
 /** Un FBX binaire de Blender, de taille raisonnable (Roblox en refuse plus de 20 Mo). */
@@ -164,7 +192,7 @@ export const bonesOf = (m: Pick<ModelRow, 'rig'>): RigBone[] => { try { return (
 
 /** Octets occupes par les modeles d'un utilisateur : GLB, FBX, animations et variantes de texture (voir model-textures.ts). */
 export const modelBytesUsed = (db: Db, userId: number) => {
-  const a = db.prepare('SELECT COALESCE(SUM(size + fbx_size), 0) AS b FROM models WHERE user_id = ?').get(userId) as { b: number }
+  const a = db.prepare('SELECT COALESCE(SUM(size + fbx_size + blend_size), 0) AS b FROM models WHERE user_id = ?').get(userId) as { b: number }
   const b = db.prepare('SELECT COALESCE(SUM(size), 0) AS b FROM model_animations WHERE user_id = ?').get(userId) as { b: number }
   const t = db.prepare('SELECT COALESCE(SUM(size), 0) AS b FROM model_textures WHERE user_id = ?').get(userId) as { b: number }
   return a.b + b.b + t.b
@@ -185,24 +213,26 @@ export function addModel(db: Db, userId: number, m: NewModel): ModelRow {
     thumb = m.thumb
   }
   if (m.fbx) checkFbx(m.fbx)
+  if (m.blend) checkBlend(m.blend)
   const t = db.prepare('SELECT COUNT(*) AS n FROM models WHERE user_id = ?').get(userId) as { n: number }
   if (t.n >= l.maxModels) throw new ModelError(`Bibliotheque de modeles pleine (${l.maxModels} modeles maximum).`, 413)
-  if (usedBytes(db, userId) + m.glb.length + (m.fbx?.length ?? 0) > l.userQuota) throw new ModelError('Espace des modeles plein : supprime des modeles.', 413)
+  if (usedBytes(db, userId) + m.glb.length + (m.fbx?.length ?? 0) + (m.blend?.length ?? 0) > l.userQuota) throw new ModelError('Espace des modeles plein : supprime des modeles.', 413)
   const id = randomBytes(16).toString('hex')
   mkdirSync(dir(), { recursive: true })
   writeFileSync(glbOf(id), m.glb)
   if (thumb) writeFileSync(thumbOf(id), thumb)
   if (m.fbx) writeFileSync(fbxOf(id), m.fbx)
+  if (m.blend) writeFileSync(blendOf(id), m.blend)
   const st = check.stats
   // les statistiques de Blender (si fournies) priment sur celles lues dans le fichier ; elles sont bornees et converties en nombres
   const given = m.stats ?? {}
   const size = Array.isArray(given.size) && given.size.length === 3 && given.size.every((x) => typeof x === 'number' && Number.isFinite(x)) ? (given.size as number[]) : st.size
-  db.prepare('INSERT INTO models (id, user_id, title, description, tags, triangles, vertices, objects, materials, dims, size, sha256, source, blender, job_id, block_n, has_thumb, created_at, in_library, animations, rig, script, fbx_size) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)').run(
+  db.prepare('INSERT INTO models (id, user_id, title, description, tags, triangles, vertices, objects, materials, dims, size, sha256, source, blender, job_id, block_n, has_thumb, created_at, in_library, animations, rig, script, fbx_size, blend_size) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)').run(
     id, userId, cleanTitle(m.title), cleanDescription(m.description), cleanTags(m.tags),
     num(given.triangles) || st.triangles, num(given.vertices) || st.vertices, num(given.objects) || st.objects, num(given.materials) || st.materials,
     size ? size.map((x) => Math.round(Math.abs(x) * 1e4) / 1e4).join(',') : '', m.glb.length, createHash('sha256').update(m.glb).digest('hex'),
     m.source, typeof m.blender === 'string' ? m.blender.slice(0, 20) : null, m.jobId ?? null, m.n ?? null, thumb ? 1 : 0, Date.now(),
-    (m.inLibrary ?? m.source === 'upload') ? 1 : 0, JSON.stringify(st.animations), cleanRig(m.rig), cleanScript(m.script), m.fbx?.length ?? 0,
+    (m.inLibrary ?? m.source === 'upload') ? 1 : 0, JSON.stringify(st.animations), cleanRig(m.rig), cleanScript(m.script), m.fbx?.length ?? 0, m.blend?.length ?? 0,
   )
   if (m.jobId && m.n !== null && m.n !== undefined) showModel(db, m.jobId, m.n, id)
   return getModel(db, userId, id)!
@@ -224,11 +254,7 @@ export function updateModel(db: Db, userId: number, id: string, m: NewModel): Mo
   const check = parseGlb(m.glb)
   if (!check.ok) throw new ModelError(check.error)
   const rig = cleanRig(m.rig)
-  if (old.rig) {
-    const was = new Map(bonesOf(old).map((b) => [b.name, b.parent]))
-    const now = new Map(bonesOf({ rig }).map((b) => [b.name, b.parent]))
-    if (was.size !== now.size || [...was].some(([k, v]) => now.get(k) !== v)) throw new ModelError("Le squelette a change (noms ou parentes des pieces) : les animations deja importees ne marcheraient plus. Garde les memes pieces, ou construis un nouveau modele.", 409)
-  }
+  checkSameRig(old, rig)
   let thumb: Buffer | null = null
   if (m.thumb && m.thumb.length) {
     const s = sniff(m.thumb, 'vignette.png')
@@ -236,12 +262,15 @@ export function updateModel(db: Db, userId: number, id: string, m: NewModel): Mo
     thumb = m.thumb
   }
   if (m.fbx) checkFbx(m.fbx)
+  if (m.blend) checkBlend(m.blend)
   const meshKept = old.roblox_status === 'published' || old.roblox_status === 'publishing'
   const newFbx = m.fbx && !meshKept ? m.fbx : null
-  if (usedBytes(db, userId) - old.size + m.glb.length + (newFbx?.length ?? 0) > config.models.userQuota) throw new ModelError('Espace des modeles plein : supprime des modeles.', 413)
+  if (usedBytes(db, userId) - old.size + m.glb.length + (newFbx?.length ?? 0) + (m.blend ? m.blend.length - old.blend_size : 0) > config.models.userQuota) throw new ModelError('Espace des modeles plein : supprime des modeles.', 413)
   writeFileSync(glbOf(id), m.glb)
   if (thumb) writeFileSync(thumbOf(id), thumb)
   if (newFbx) writeFileSync(fbxOf(id), newFbx)
+  // la source .blend : remplacee si la nouvelle version en a une, gardee sinon
+  if (m.blend) { writeFileSync(blendOf(id), m.blend); db.prepare('UPDATE models SET blend_size = ? WHERE id = ?').run(m.blend.length, id) }
   const st = check.stats
   const given = m.stats ?? {}
   const size = Array.isArray(given.size) && given.size.length === 3 && given.size.every((x) => typeof x === 'number' && Number.isFinite(x)) ? (given.size as number[]) : st.size
@@ -264,35 +293,44 @@ export const MAX_MODEL_ANIMATIONS = 12
 export const listAnimationRows = (db: Db, modelId: string) => db.prepare(`SELECT ${ACOLS} FROM model_animations WHERE model_id = ? ORDER BY created_at, rowid`).all(modelId) as unknown as AnimationRow[]
 export const getAnimationRow = (db: Db, userId: number, modelId: string, animId: string) =>
   isModelId(animId) ? (db.prepare(`SELECT ${ACOLS} FROM model_animations WHERE id = ? AND model_id = ? AND user_id = ?`).get(animId, modelId, userId) as unknown as AnimationRow | undefined) : undefined
-function removeAnimation(db: Db, a: Pick<AnimationRow, 'id'>) { rmSync(animOf(a.id), { force: true }); db.prepare('DELETE FROM model_animations WHERE id = ?').run(a.id) }
+function removeAnimation(db: Db, a: Pick<AnimationRow, 'id'>) { rmSync(animOf(a.id), { force: true }); rmSync(animRbxOf(a.id), { force: true }); db.prepare('DELETE FROM model_animations WHERE id = ?').run(a.id) }
 
 /** Ajoute (ou remplace) l'animation d'un modele. Une animation deja importee sur Roblox est conservee telle quelle (« kept »). */
-export function addAnimation(db: Db, userId: number, modelId: string, a: { name: unknown; duration: unknown; fps: unknown; fbx: Buffer }): 'added' | 'replaced' | 'kept' {
+export function addAnimation(db: Db, userId: number, modelId: string, a: { name: unknown; duration: unknown; fps: unknown; fbx: Buffer; rbxmx?: Buffer | null }): 'added' | 'replaced' | 'kept' {
   const m = getModel(db, userId, modelId)
   if (!m) throw new ModelError('Modele introuvable.', 404)
   const name = clean(a.name, 40)
   if (!name) throw new ModelError("Nom d'animation invalide.")
   checkFbx(a.fbx, "Le fichier de l'animation")
+  const rbxmx = a.rbxmx ?? null
+  if (rbxmx) checkRbxmx(rbxmx)
   const duration = typeof a.duration === 'number' && Number.isFinite(a.duration) ? Math.min(Math.max(a.duration, 0), 60) : 0
   const fps = typeof a.fps === 'number' && Number.isInteger(a.fps) && a.fps >= 1 && a.fps <= 60 ? a.fps : 24
-  const sha = createHash('sha256').update(a.fbx).digest('hex')
+  const hash = createHash('sha256').update(a.fbx)
+  if (rbxmx) hash.update(rbxmx)
+  const sha = hash.digest('hex')
+  const size = a.fbx.length + (rbxmx?.length ?? 0)
   const rows = listAnimationRows(db, modelId)
   const same = rows.find((r) => r.name === name)
   if (same && (same.roblox_status === 'published' || same.roblox_status === 'publishing')) return 'kept'
   if (!same && rows.length >= MAX_MODEL_ANIMATIONS) throw new ModelError(`Trop d'animations pour ce modele (${MAX_MODEL_ANIMATIONS} au plus).`, 413)
-  if (usedBytes(db, userId) - (same?.size ?? 0) + a.fbx.length > config.models.userQuota) throw new ModelError('Espace des modeles plein : supprime des modeles.', 413)
+  if (usedBytes(db, userId) - (same?.size ?? 0) + size > config.models.userQuota) throw new ModelError('Espace des modeles plein : supprime des modeles.', 413)
   mkdirSync(dir(), { recursive: true })
   if (same) {
     writeFileSync(animOf(same.id), a.fbx)
-    db.prepare("UPDATE model_animations SET duration = ?, fps = ?, size = ?, sha256 = ?, roblox_status = 'unpublished', roblox_error = NULL, roblox_op = NULL WHERE id = ?").run(duration, fps, a.fbx.length, sha, same.id)
+    if (rbxmx) writeFileSync(animRbxOf(same.id), rbxmx)
+    else rmSync(animRbxOf(same.id), { force: true })
+    db.prepare("UPDATE model_animations SET duration = ?, fps = ?, size = ?, sha256 = ?, roblox_status = 'unpublished', roblox_error = NULL, roblox_op = NULL WHERE id = ?").run(duration, fps, size, sha, same.id)
     return 'replaced'
   }
   const id = randomBytes(16).toString('hex')
   writeFileSync(animOf(id), a.fbx)
-  db.prepare('INSERT INTO model_animations (id, model_id, user_id, name, duration, fps, size, sha256, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)').run(id, modelId, userId, name, duration, fps, a.fbx.length, sha, Date.now())
+  if (rbxmx) writeFileSync(animRbxOf(id), rbxmx)
+  db.prepare('INSERT INTO model_animations (id, model_id, user_id, name, duration, fps, size, sha256, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)').run(id, modelId, userId, name, duration, fps, size, sha, Date.now())
   return 'added'
 }
 export const readAnimation = (id: string): Buffer | null => (isModelId(id) && existsSync(animOf(id)) ? readFileSync(animOf(id)) : null)
+export const readAnimationRbxmx = (id: string): Buffer | null => (isModelId(id) && existsSync(animRbxOf(id)) ? readFileSync(animRbxOf(id)) : null)
 export const readFbx = (id: string): Buffer | null => (isModelId(id) && existsSync(fbxOf(id)) ? readFileSync(fbxOf(id)) : null)
 
 export const getModel = (db: Db, userId: number, id: string) =>
@@ -320,24 +358,27 @@ export function editModel(db: Db, userId: number, id: string, f: { title?: unkno
   return getModel(db, userId, id)!
 }
 
-/** Supprime les fichiers de ces modeles : GLB, vignette, FBX et fichiers de leurs animations. */
+/** Supprime les fichiers de ces modeles : GLB, vignette, FBX, .blend et fichiers de leurs animations. */
 function removeFiles(db: Db, ids: string[]) {
   for (const id of ids) {
-    rmSync(glbOf(id), { force: true }); rmSync(thumbOf(id), { force: true }); rmSync(fbxOf(id), { force: true })
-    for (const a of listAnimationRows(db, id)) rmSync(animOf(a.id), { force: true })
+    rmSync(glbOf(id), { force: true }); rmSync(thumbOf(id), { force: true }); rmSync(fbxOf(id), { force: true }); rmSync(blendOf(id), { force: true })
+    for (const a of listAnimationRows(db, id)) { rmSync(animOf(a.id), { force: true }); rmSync(animRbxOf(a.id), { force: true }) }
     for (const t of db.prepare('SELECT id FROM model_textures WHERE model_id = ?').all(id) as unknown as { id: string }[]) rmSync(join(dir(), 'textures', t.id), { force: true })
   }
 }
 
 export function deleteModel(db: Db, userId: number, id: string): boolean {
   if (!getModel(db, userId, id)) return false
-  removeFiles(db, [id])
-  db.prepare('DELETE FROM models WHERE id = ?').run(id)
+  // les modifications proposees de ce modele n'ont plus d'objet
+  const ids = [id, ...(db.prepare('SELECT id FROM models WHERE proposal_of = ? AND user_id = ?').all(id, userId) as unknown as { id: string }[]).map((r) => r.id)]
+  removeFiles(db, ids)
+  db.prepare(`DELETE FROM models WHERE id IN (${ids.map(() => '?').join(',')})`).run(...ids)
   return true
 }
 
 export const readModel = (id: string): Buffer | null => (isModelId(id) && existsSync(glbOf(id)) ? readFileSync(glbOf(id)) : null)
 export const readThumb = (id: string): Buffer | null => (isModelId(id) && existsSync(thumbOf(id)) ? readFileSync(thumbOf(id)) : null)
+export const readBlend = (id: string): Buffer | null => (isModelId(id) && existsSync(blendOf(id)) ? readFileSync(blendOf(id)) : null)
 
 /** Depot d'un .glb par l'utilisateur : le titre vient du nom du fichier. */
 export function addUpload(db: Db, userId: number, rawName: unknown, data: Buffer): ModelRow {
@@ -350,13 +391,77 @@ export function deleteUserModels(db: Db, userId: number) {
   db.prepare('DELETE FROM models WHERE user_id = ?').run(userId)
 }
 
-/** L'utilisateur valide un modele montre dans un chat : il entre dans sa bibliotheque. */
+/** L'utilisateur valide un modele montre dans un chat : il entre dans sa bibliotheque. Une modification proposee, elle, s'applique au modele qu'elle vise (voir applyProposal). */
 export function addToLibrary(db: Db, userId: number, id: string): ModelRow {
   const m = getModel(db, userId, id)
   if (!m) throw new ModelError('Modele introuvable.', 404)
+  if (m.proposal_of) return applyProposal(db, userId, id)
   db.prepare('UPDATE models SET in_library = 1 WHERE id = ?').run(id)
   return getModel(db, userId, id)!
 }
+
+// --- modifications proposees ------------------------------------------------------------------------------------------------------------------------
+// N'importe quelle IA peut modifier n'importe quel modele de la bibliotheque, mais le modele ne change qu'une fois la modification VALIDEE par l'utilisateur :
+// une nouvelle version d'un modele de la bibliotheque devient un brouillon a part (proposal_of = le modele vise), avec ses fichiers et ses animations, montre dans le chat.
+// Valider l'applique au modele (fichiers, script, animations) et supprime le brouillon ; le refuser = le supprimer. Une proposition faite sur une version du modele qui a
+// change depuis (une autre modification validee entre-temps) est refusee : appliquee telle quelle, elle effacerait cette autre modification.
+
+/** Le squelette d'une nouvelle version doit rester IDENTIQUE (memes os, memes parents) : les animations deja importees sur Roblox en dependent. */
+function checkSameRig(old: Pick<ModelRow, 'rig'>, rig: string) {
+  if (!old.rig) return
+  const was = new Map(bonesOf(old).map((b) => [b.name, b.parent]))
+  const now = new Map(bonesOf({ rig }).map((b) => [b.name, b.parent]))
+  if (was.size !== now.size || [...was].some(([k, v]) => now.get(k) !== v)) throw new ModelError("Le squelette a change (noms ou parentes des pieces) : les animations deja importees ne marcheraient plus. Garde les memes pieces, ou construis un nouveau modele.", 409)
+}
+
+/** Nouvelle version d'un modele de la bibliotheque envoyee par l'IA d'une tache : la proposition de CETTE tache pour ce modele est mise a jour, ou creee. */
+export function proposeChange(db: Db, userId: number, targetId: string, m: NewModel & { jobId: number; n?: number | null }): ModelRow {
+  const target = getModel(db, userId, targetId)
+  if (!target) throw new ModelError('Modele introuvable.', 404)
+  if (target.proposal_of || !target.in_library) throw new ModelError("Ce modele n'est pas dans la bibliotheque : il se modifie directement.", 409)
+  checkSameRig(target, cleanRig(m.rig))
+  const mine = db.prepare('SELECT id FROM models WHERE proposal_of = ? AND user_id = ? AND job_id = ? ORDER BY created_at DESC LIMIT 1').get(targetId, userId, m.jobId) as { id: string } | undefined
+  if (mine) return updateModel(db, userId, mine.id, m)
+  const row = addModel(db, userId, { ...m, title: target.title, description: target.description, tags: target.tags, source: 'ai', inLibrary: false, n: m.n ?? null })
+  db.prepare('UPDATE models SET proposal_of = ?, proposal_base = ? WHERE id = ?').run(targetId, target.sha256, row.id)
+  return getModel(db, userId, row.id)!
+}
+
+/** L'utilisateur valide une modification proposee : le modele vise prend ses fichiers, son script et ses animations ; la proposition disparait. */
+export function applyProposal(db: Db, userId: number, id: string): ModelRow {
+  const p = getModel(db, userId, id)
+  if (!p || !p.proposal_of) throw new ModelError('Modification introuvable.', 404)
+  const target = getModel(db, userId, p.proposal_of)
+  if (!target) {
+    // le modele vise a ete supprime : la proposition devient un modele de la bibliotheque a part entiere
+    db.prepare('UPDATE models SET in_library = 1, proposal_of = NULL, proposal_base = NULL WHERE id = ?').run(id)
+    return getModel(db, userId, id)!
+  }
+  if (p.proposal_base && p.proposal_base !== target.sha256) throw new ModelError("Ce modele a change depuis cette proposition (une autre modification a ete validee) : demande a l'IA de refaire la sienne a partir de la version actuelle.", 409)
+  const glb = readModel(id)
+  if (!glb) throw new ModelError('Fichier de la modification introuvable.', 404)
+  let rig: unknown = null
+  try { rig = p.rig ? JSON.parse(p.rig) : null } catch { /* squelette illisible : aucun */ }
+  const dims = p.dims ? p.dims.split(',').map(Number) : null
+  db.exec('BEGIN')
+  try {
+    updateModel(db, userId, target.id, {
+      title: target.title, glb, thumb: readThumb(id), fbx: readFbx(id), rig, script: p.script, blender: p.blender, source: 'ai', blend: readBlend(id),
+      stats: { triangles: p.triangles, vertices: p.vertices, objects: p.objects, materials: p.materials, size: dims && dims.length === 3 && dims.every(Number.isFinite) ? dims : undefined },
+    })
+    for (const a of listAnimationRows(db, id)) {
+      const fbx = readAnimation(a.id)
+      if (fbx) addAnimation(db, userId, target.id, { name: a.name, duration: a.duration, fps: a.fps, fbx, rbxmx: readAnimationRbxmx(a.id) })
+    }
+    db.prepare('UPDATE model_shows SET model_id = ? WHERE model_id = ?').run(target.id, id)
+    deleteModel(db, userId, id)
+    db.exec('COMMIT')
+  } catch (e) { db.exec('ROLLBACK'); throw e }
+  return getModel(db, userId, target.id)!
+}
+
+/** Modifications en attente de validation, par modele vise. */
+export const pendingProposals = (db: Db, userId: number, targetId: string) => db.prepare(`SELECT ${COLS} FROM models WHERE user_id = ? AND proposal_of = ? ORDER BY created_at DESC`).all(userId, targetId) as unknown as ModelRow[]
 
 /** Les brouillons (modeles jamais valides) de ces taches : supprimes avec le chat. Les modeles de la bibliotheque restent. */
 export function deleteDraftsOfJobs(db: Db, jobIds: number[]): number {
@@ -367,8 +472,8 @@ export function deleteDraftsOfJobs(db: Db, jobIds: number[]): number {
   return rows.length
 }
 
-export const DRAFT_TTL_MS = 30 * 24 * 3600_000
-/** Brouillons jamais valides depuis 30 jours : supprimes. */
+export const DRAFT_TTL_MS = 48 * 3600_000
+/** Modeles hors bibliotheque (brouillons et propositions jamais validees) depuis 48 h : supprimes, fichiers compris. */
 export function sweepDrafts(db: Db, now = Date.now()): number {
   const rows = db.prepare('SELECT id FROM models WHERE in_library = 0 AND created_at < ?').all(now - DRAFT_TTL_MS) as unknown as { id: string }[]
   removeFiles(db, rows.map((r) => r.id))

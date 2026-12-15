@@ -3,13 +3,16 @@ import { ratioKind, type LibraryImage } from './library.ts'
 import { FORMATS, type TargetOption } from './library-publish.ts'
 import { alert, appPage, csrfField, esc, type Viewer } from './views.ts'
 
-export type Group = 'scope' | 'style' | 'subject'
-export const GROUPS: { id: Group; label: string }[] = [{ id: 'scope', label: 'Par scope' }, { id: 'style', label: 'Par style' }, { id: 'subject', label: 'Par sujet' }]
+/** Regroupement des images triees : par facette (sections), ou « recent » : toutes, de la plus recente a la plus ancienne (ordre d'ajout), sans sections. */
+export type Group = 'scope' | 'style' | 'subject' | 'recent'
+export const GROUPS: { id: Group; label: string }[] = [{ id: 'scope', label: 'Par scope' }, { id: 'style', label: 'Par style' }, { id: 'subject', label: 'Par sujet' }, { id: 'recent', label: 'Plus recentes' }]
+/** Plus recente d'abord (date d'ajout a la bibliotheque). */
+export const byRecent = (a: { created_at: number; id: string }, b: { created_at: number; id: string }) => b.created_at - a.created_at || b.id.localeCompare(a.id)
 /** Les deux vues de la page : images triees (regroupees par scope, style ou sujet) et images en attente. */
 export type View = 'sorted' | 'pending'
 export const viewOf = (v: unknown, counts: { sorted: number; pending: number; sorting: number }): View =>
   v === 'pending' || v === 'sorted' ? v : counts.sorted === 0 && counts.pending + counts.sorting > 0 ? 'pending' : 'sorted'
-export const groupOf = (v: unknown): Group => (v === 'style' || v === 'subject' ? v : 'scope')
+export const groupOf = (v: unknown): Group => (v === 'style' || v === 'subject' || v === 'recent' ? v : 'scope')
 
 const fmtSize = (n: number) => (n < 1024 ? `${n} o` : n < 1048576 ? `${Math.round(n / 1024)} Ko` : `${(n / 1048576).toFixed(1)} Mo`)
 const chips = (csv: string, cls = 'tag') => (csv ? csv.split(',').map((t) => `<span class="${cls}">${esc(t)}</span>`).join('') : '')
@@ -76,13 +79,14 @@ export function libraryGridHtml(images: LibraryImage[], csrf: string, opts: Grid
   }
   const shown = q ? inView.filter((i) => matches(i, q)) : inView
   if (!shown.length) return `<div class="hello"><h2>Aucune image ne correspond</h2><p>Rien pour « ${esc(q)} ». <a href="/library?view=${view}&group=${group}">Voir toutes les images</a></p></div>`
-  const key = (i: LibraryImage) => i[group] || '(non defini)'
-  const ordered = view === 'sorted' ? [...shown].sort((a, b) => key(a).localeCompare(key(b)) || a.title.localeCompare(b.title)) : shown
+  const flat = view === 'pending' || group === 'recent'
+  const key = (i: LibraryImage) => (group === 'recent' ? '' : i[group]) || '(non defini)'
+  const ordered = group === 'recent' ? [...shown].sort(byRecent) : view === 'sorted' ? [...shown].sort((a, b) => key(a).localeCompare(key(b)) || a.title.localeCompare(b.title)) : shown
   const pages = Math.max(1, Math.ceil(ordered.length / PAGE_SIZE))
   const page = Math.min(Math.max(1, Math.floor(opts.page ?? 1) || 1), pages)
   const slice = ordered.slice((page - 1) * PAGE_SIZE, page * PAGE_SIZE)
   const parts: string[] = []
-  if (view === 'pending') {
+  if (flat) {
     parts.push(`<div class="lib-grid">${slice.map((i) => card(i)).join('')}</div>`)
   } else {
     const totals = new Map<string, number>()

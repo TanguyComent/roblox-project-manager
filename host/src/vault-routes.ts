@@ -7,11 +7,12 @@ import { readImage, searchImages } from './library.ts'
 import { listModels, readThumb } from './models.ts'
 import { getProject, type Project } from './projects.ts'
 import {
-  JOURNAL_TITLE, NOTE_KINDS, VaultError, appendJournal, noteGraph, attachFiles, attachImage, attachedImage, deleteNote, detachImage, findByTitle, getNote, imageCounts, indexText, noteImages, pinnedText, setImageCaption, isKind, isStale, keyFilesOf, listNotes, markStale, saveNoteByUser, searchNotes, stateText, writeNoteByAi,
+  NOTE_KINDS, VaultError, ensureProgressNote, updateProgress, noteGraph, attachFiles, attachImage, attachedImage, deleteNote, detachImage, findByTitle, getNote, imageCounts, indexText, noteImages, pinnedText, setImageCaption, isKind, isStale, keyFilesOf, listNotes, markStale, saveNoteByUser, searchNotes, stateText, writeNoteByAi,
   type NoteRow,
 } from './vault.ts'
 import { MAX_IMPORT_CHARS, applyImport, planImport } from './vault-import.ts'
 import { contextGraphPage, contextPage } from './vault-views.ts'
+import { aiTitle } from './chats.ts'
 import { findWorkerByToken } from './workers.ts'
 
 type Auth = NonNullable<Context<Env>['var']['auth']>
@@ -43,6 +44,7 @@ export function vaultRoutes(app: Hono<Env>, ctx: Ctx) {
 
   const render = (c: Context, a: Auth, project: Project, o: { note?: number | null; newKind?: string | null; q?: string; error?: string; notice?: string; status?: 200 | 400 | 404 | 409 } = {}) => {
     const q = (o.q ?? '').slice(0, 100)
+    ensureProgressNote(db, a.user.id, project.id)
     const all = listNotes(db, a.user.id, project.id)
     const notes = q ? searchNotes(db, a.user.id, project.id, q, 200) : all
     const selected = o.note ? all.find((n) => n.id === o.note) ?? null : null
@@ -142,7 +144,7 @@ export function vaultRoutes(app: Hono<Env>, ctx: Ctx) {
     const g = await guard(c, true)
     if ('res' in g) return g.res
     const n = getNote(db, g.a.user.id, g.project.id, Number(c.req.param('nid')))
-    if (n?.system) return render(c, g.a, g.project, { note: n.id, error: 'Le journal est tenu automatiquement : il ne se supprime pas.', status: 409 })
+    if (n?.system) return render(c, g.a, g.project, { note: n.id, error: "L'avancement ne se supprime pas : vide sa liste si besoin.", status: 409 })
     if (!n || !deleteNote(db, g.a.user.id, g.project.id, n.id)) return render(c, g.a, g.project, { error: 'Note introuvable.', status: 404 })
     return c.redirect(`/projects/${g.project.id}/context`, 303)
   })
@@ -221,9 +223,32 @@ export function vaultRoutes(app: Hono<Env>, ctx: Ctx) {
     } catch (e) { return fail(c, e) }
   })
 
-  // Fin de tour : fichiers modifies rattaches aux notes qui ont servi, fichiers cles disparus, ligne du journal.
+  // L'IA change le statut d'elements de l'avancement (fait / en cours / a faire).
+  app.post('/api/worker/vault-progress', async (c) => {
+    let b: Record<string, unknown>
+    try { b = (await c.req.json()) as Record<string, unknown> } catch { return c.json({ error: 'Corps JSON invalide.' }, 400) }
+    const w = workerChat(c, b?.jobId)
+    if (w instanceof Response) return w
+    try {
+      const items = updateProgress(db, w.userId, w.projectId, Array.isArray(b.items) ? b.items.filter((x): x is Record<string, unknown> => !!x && typeof x === 'object') : [], `IA (chat ${w.chatId})`)
+      return c.json({ items })
+    } catch (e) { return fail(c, e) }
+  })
+
+  // Premier message d'un chat : le nom choisi par l'IA (titre du chat, et nom de sa branche tant qu'elle n'est pas ouverte). Le Worker utilise la branche renvoyee.
+  // (Ici parce que l'authentification « tache de chat en cours » est celle des appels du contexte.)
+  app.post('/api/worker/chat-title', async (c) => {
+    let b: Record<string, unknown>
+    try { b = (await c.req.json()) as Record<string, unknown> } catch { return c.json({ error: 'Corps JSON invalide.' }, 400) }
+    const w = workerChat(c, b?.jobId)
+    if (w instanceof Response) return w
+    const r = aiTitle(db, w.chatId, b.title)
+    return r ? c.json(r) : c.json({ error: 'Conversation introuvable.' }, 404)
+  })
+
+  // Fin de tour : fichiers modifies rattaches aux notes qui ont servi, fichiers cles disparus (aucun historique : l'avancement est tenu par l'IA).
   app.post('/api/worker/vault-touch', async (c) => {
-    let b: { jobId?: unknown; noteIds?: unknown; files?: unknown; summary?: unknown; missing?: unknown }
+    let b: { jobId?: unknown; noteIds?: unknown; files?: unknown; missing?: unknown }
     try { b = (await c.req.json()) as typeof b } catch { return c.json({ error: 'Corps JSON invalide.' }, 400) }
     const w = workerChat(c, b?.jobId)
     if (w instanceof Response) return w
@@ -232,9 +257,8 @@ export function vaultRoutes(app: Hono<Env>, ctx: Ctx) {
     const attached = attachFiles(db, w.userId, w.projectId, ids, files)
     const missing = Array.isArray(b.missing) ? b.missing.slice(0, 20) : []
     for (const m of missing) { const id = m && typeof m === 'object' ? int((m as { id?: unknown }).id) : null; if (id !== null) markStale(db, w.userId, w.projectId, id, Array.isArray((m as { paths?: unknown }).paths) ? (m as { paths: unknown[] }).paths.slice(0, 20) : []) }
-    if (typeof b.summary === 'string' && b.summary.trim()) appendJournal(db, w.userId, w.projectId, `Chat ${w.chatId} : ${b.summary}`)
     return c.json({ ok: true, attached })
   })
 
-  void NOTE_KINDS; void JOURNAL_TITLE
+  void NOTE_KINDS
 }

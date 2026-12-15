@@ -48,7 +48,13 @@ export function setViewportSize(w: number, h: number) {
 }
 
 let mouse = new Vector2(0, 0)
-if (typeof window !== 'undefined') window.addEventListener('pointermove', (e) => { mouse = new Vector2(e.clientX, e.clientY) })
+// position dans l'ecran emule (l'apercu peut etre zoome et deplace dans la page)
+if (typeof window !== 'undefined') window.addEventListener('pointermove', (e) => {
+  const v = document.getElementById('viewport')
+  const r = v?.getBoundingClientRect()
+  const k = r && v!.offsetWidth ? r.width / v!.offsetWidth : 1
+  mouse = r ? new Vector2((e.clientX - r.left) / k, (e.clientY - r.top) / k) : new Vector2(e.clientX, e.clientY)
+})
 
 const heartbeat = new Signal<[number]>()
 const renderStepped = new Signal<[number]>()

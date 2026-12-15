@@ -116,16 +116,39 @@
     let inflight = false
     let destroyed = false
     let stuck = true // on suit le bas du fil, sauf si l'utilisateur est remonte lire plus haut
+    let touching = false // doigt pose sur le fil (mobile) : on ne deplace jamais le fil sous le doigt
 
     // --- defilement ---
     const nearBottom = () => !messages || messages.scrollHeight - messages.scrollTop - messages.clientHeight < 90
-    const toBottom = () => { if (messages) messages.scrollTop = messages.scrollHeight }
+    const toBottom = () => { if (messages && !touching) messages.scrollTop = messages.scrollHeight }
+    // Position de lecture : le premier message visible et son ecart au haut du fil. Une mise a jour REMPLACE le message qui change (souvent celui qu'on lit,
+    // en cours d'ecriture) : le navigateur perd alors son point d'ancrage et le fil sautait (surtout sur mobile). On remet ce message a sa place apres coup.
+    const readingAnchor = () => {
+      if (!messages) return null
+      const top = messages.getBoundingClientRect().top
+      for (const m of messages.querySelectorAll('.thread > [id]')) {
+        const r = m.getBoundingClientRect()
+        if (r.bottom > top + 1) return { id: m.id, offset: r.top - top }
+      }
+      return null
+    }
+    const keepAnchor = (a) => {
+      if (!a || !messages) return
+      const m = document.getElementById(a.id)
+      if (!m || !messages.contains(m)) return
+      const delta = (m.getBoundingClientRect().top - messages.getBoundingClientRect().top) - a.offset
+      if (Math.abs(delta) >= 1) messages.scrollTop += delta
+    }
     let ro = null
     if (messages) {
       messages.addEventListener('scroll', () => { stuck = nearBottom() }, { passive: true })
+      messages.addEventListener('touchstart', () => { touching = true }, { passive: true })
+      const release = () => { touching = false; stuck = nearBottom() }
+      messages.addEventListener('touchend', release, { passive: true })
+      messages.addEventListener('touchcancel', release, { passive: true })
       toBottom()
       window.requestAnimationFrame(toBottom)
-      // un volet qui change de taille (division, separation tiree) garde le bas du fil visible
+      // un volet qui change de taille (division, separation tiree, clavier du telephone) garde le bas du fil visible
       if (typeof ResizeObserver === 'function') { ro = new ResizeObserver(() => { if (stuck) toBottom() }); ro.observe(messages) }
     }
 
@@ -156,10 +179,13 @@
     let lastMeta = null
     const apply = (j) => {
       if (messages && j.thread !== lastThread) {
+        const follow = stuck && !touching
+        const anchor = follow ? null : readingAnchor()
         patchThread(messages, j.thread)
         lastThread = j.thread
         restoreDetails(messages)
-        if (stuck) toBottom()
+        if (follow) toBottom()
+        else keepAnchor(anchor)
       }
       const wasPending = el.dataset.pending === 'true'
       setPending(j.pending)
@@ -355,6 +381,12 @@
       textarea.style.overflowY = textarea.scrollHeight > 240 ? 'auto' : 'hidden'
     }
     if (composer) {
+      // mode de l'agent : passer un chat deja commence en orchestrateur est definitif, on le confirme
+      composer.addEventListener('change', (e) => {
+        const sel = e.target
+        if (!(sel instanceof HTMLSelectElement) || sel.name !== 'mode') return
+        if (sel.value === 'orchestrateur' && sel.dataset.mode === 'executant' && sel.dataset.confirmOrch && !window.confirm(sel.dataset.confirmOrch)) sel.value = 'executant'
+      })
       composer.addEventListener('submit', async (e) => {
         e.preventDefault()
         const submitter = e.submitter
@@ -1036,6 +1068,7 @@
     if (act === 'delete') { leaf.chat = null; await mountLeaf(leaf); markSidebar(); syncUrl(); save() }
     else if (act === 'rename') pane.setTitle(r.j.title)
     else if (act === 'three-d') await mountLeaf(leaf) // la pilule et le menu changent : le volet est recharge
+    else if (act === 'mode-choice') await mountLeaf(leaf) // le mode (pastille, liste du composeur) change et la reponse est lancee
     else if (act === 'develop') {
       // changement DEVELOP valide : on demande aussitot a l'IA de l'appliquer (si elle est occupee, l'utilisateur le lui redemandera)
       if (r.j.prompt) {
@@ -1293,3 +1326,15 @@
   window.matchMedia('(max-width: 900px)').addEventListener('change', applyLayout)
   sbTimer = window.setTimeout(refreshSidebar, 3000)
 })()
+
+// Pages ```rpm-page de l'IA : chacune vit dans un cadre isole (origine opaque) et signale seulement sa hauteur ; le cadre s'y ajuste (60 a 1 200 px).
+// Le message n'est cru que s'il vient de la fenetre d'un de ces cadres, et seule une hauteur numerique en est lue.
+window.addEventListener('message', (e) => {
+  const d = e.data
+  if (!d || d.rpmPage !== 1 || typeof d.h !== 'number' || !Number.isFinite(d.h)) return
+  for (const f of document.querySelectorAll('iframe[data-page-embed]')) {
+    if (f.contentWindow !== e.source) continue
+    f.style.height = `${Math.max(60, Math.min(1200, Math.round(d.h)))}px`
+    break
+  }
+})

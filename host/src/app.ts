@@ -66,6 +66,7 @@ export function createApp(db: Db, opts: { githubFor?: GithubFactory; roblox?: Ro
     await next()
     if (/^\/(projects\/\d+\/chats\/\d+\/attachments|library|models|generated)\/[0-9a-f]{32}(\/(file|thumb|embed|fbx|animations\/[0-9a-f]{32}\/file))?$/.test(c.req.path) && c.res.headers.has('Content-Security-Policy')) return // fichier joint : politique propre (sandbox), voir chat-routes.ts
     if (c.req.path.startsWith('/preview/')) return // les apercus d'interface portent leur propre politique (voir preview-routes.ts)
+    if (/^\/projects\/\d+\/chats\/\d+\/messages\/\d+\/pages\/\d+$/.test(c.req.path) && c.res.headers.has('Content-Security-Policy')) return // page ```rpm-page : politique propre (sandbox), voir chat-routes.ts
     c.header('Content-Security-Policy', "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; frame-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'")
     c.header('X-Content-Type-Options', 'nosniff')
     c.header('Referrer-Policy', 'same-origin')

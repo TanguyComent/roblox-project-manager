@@ -11,7 +11,7 @@ const switchHtml = (p: Project, active: 'list' | 'graph') => `<div class="seg" r
 
 export interface ContextPageData { project: Project; notes: NoteRow[]; selected: NoteRow | null; images?: ImageView[]; counts?: Map<number, number>; newKind: NoteKind | null; q: string; error?: string; notice?: string }
 
-const flags = (n: NoteRow) => `${n.pinned ? '<span class="pill" title="Epinglee : toujours dans le contexte de l\'IA">📌</span>' : ''}${n.system ? '<span class="pill" title="Tenue automatiquement">auto</span>' : n.locked ? '<span class="pill" title="Modifiee a la main : l\'IA n\'y ajoute que des lignes datees">🔒</span>' : ''}${isStale(n) ? '<span class="pill warn" title="Un fichier cite n\'existe plus">a verifier</span>' : ''}`
+const flags = (n: NoteRow) => `${n.pinned ? '<span class="pill" title="Epinglee : toujours dans le contexte de l\'IA">📌</span>' : ''}${n.system ? '<span class="pill" title="Liste fait / en cours / a faire, tenue par l\'IA ; tu peux la modifier">liste</span>' : n.locked ? '<span class="pill" title="Modifiee a la main : l\'IA n\'y ajoute que des lignes datees">🔒</span>' : ''}${isStale(n) ? '<span class="pill warn" title="Un fichier cite n\'existe plus">a verifier</span>' : ''}`
 
 function listHtml(p: Project, notes: NoteRow[], selectedId: number | null, counts?: Map<number, number>): string {
   if (!notes.length) return '<p class="muted small">Aucune note pour l\'instant. L\'IA en cree quand tu lui decris une mecanique, ou ecris la premiere ici.</p>'
@@ -41,22 +41,23 @@ function editorHtml(o: ContextPageData & { csrf: string }): string {
   if (!n && !o.newKind) return '<div class="hello"><h2>Choisis une note</h2><p class="muted">Les titres sont ce que l\'IA voit en permanence ; elle ouvre une note seulement quand elle sert a sa decision. Garde-les courts et parlants (« Combat : combos »), avec des mots-cles pour les retrouver quand tu parles de facon floue.</p></div>'
   const kind = n?.kind ?? o.newKind!
   const files = n ? keyFilesOf(n) : []
+  // l'avancement (note systeme) : seule sa liste se modifie
   const readonly = n?.system === 1
   return `<form method="post" action="/projects/${p.id}/context" class="vault-form" autocomplete="off">
     ${csrfField(o.csrf)}${n ? `<input type="hidden" name="nid" value="${n.id}">` : ''}
     <h2>${n ? esc(n.title) : `Nouvelle note · ${KIND_SINGULAR[kind]}`} ${n ? flags(n) : ''}</h2>
-    ${readonly ? '<p class="muted small">Journal automatique : une ligne par tour de l\'IA, les plus anciennes disparaissent. Il ne se modifie pas a la main.</p>' : ''}
-    <label>Type <select name="kind"${readonly ? ' disabled' : ''}>${NOTE_KINDS.map((k) => `<option value="${k}"${k === kind ? ' selected' : ''}>${KIND_SINGULAR[k]}</option>`).join('')}</select></label>
+    ${readonly ? '<p class="muted small">Avancement du projet : une ligne par fonctionnalite, <code>- [x]</code> fait, <code>- [~]</code> en cours, <code>- [ ]</code> a faire. L\'IA le tient a jour et le lit au debut de chaque chat ; pas de details d\'implementation ici.</p>' : ''}
+${readonly ? '' : `    <label>Type <select name="kind"${readonly ? ' disabled' : ''}>${NOTE_KINDS.map((k) => `<option value="${k}"${k === kind ? ' selected' : ''}>${KIND_SINGULAR[k]}</option>`).join('')}</select></label>
     <label>Titre <input type="text" name="title" maxlength="${LIMITS.title}" value="${esc(n?.title ?? '')}" required${readonly ? ' readonly' : ''} placeholder="Combat : combos"></label>
     <label>Mots-cles <input type="text" name="aliases" maxlength="${LIMITS.aliases}" value="${esc(n?.aliases ?? '')}"${readonly ? ' readonly' : ''} placeholder="coups enchaines, enchainements, combo"></label>
     <label>Resume <span class="muted small">(une ligne : c'est ce que l'IA voit dans la liste des titres)</span><input type="text" name="summary" maxlength="${LIMITS.summary}" value="${esc(n?.summary ?? '')}"${readonly ? ' readonly' : ''}></label>
-    <label>Texte <span class="muted small">(${LIMITS.body} caracteres au plus ; <code>[[Titre d'une note]]</code> la relie a une autre dans le graphe)</span><textarea name="body" rows="12" maxlength="${LIMITS.body}"${readonly ? ' readonly' : ''}>${esc(n?.body ?? '')}</textarea></label>
-    ${readonly ? '' : `<label class="check"><input type="checkbox" name="ai_may_rewrite" value="1"${n && !n.locked ? ' checked' : ''}> Autoriser l'IA a reecrire cette note <span class="muted small">(sinon elle n'y ajoute que des lignes datees)</span></label>
+`}    <label>${readonly ? 'Liste' : `Texte <span class="muted small">(${LIMITS.body} caracteres au plus ; <code>[[Titre d'une note]]</code> la relie a une autre dans le graphe)</span>`}<textarea name="body" rows="12" maxlength="${readonly ? 8000 : LIMITS.body}">${esc(n?.body ?? '')}</textarea></label>
+    ${readonly ? '<div class="actions"><button type="submit" class="primary">Enregistrer</button></div>' : `<label class="check"><input type="checkbox" name="ai_may_rewrite" value="1"${n && !n.locked ? ' checked' : ''}> Autoriser l'IA a reecrire cette note <span class="muted small">(sinon elle n'y ajoute que des lignes datees)</span></label>
     <label class="check"><input type="checkbox" name="pinned" value="1"${n?.pinned ? ' checked' : ''}> Epingler <span class="muted small">(son texte entier est alors envoye a l'IA a CHAQUE conversation du projet : reserve-la aux regles a respecter partout, 1 500 caracteres au plus, 3 000 pour toutes les notes epinglees)</span></label>
     <div class="actions"><button type="submit" class="primary">${n ? 'Enregistrer' : 'Creer la note'}</button></div>`}
   </form>
   ${n && !n.system ? imagesHtml(o.project, n, o.images ?? [], o.csrf) : ''}
-  ${n ? `<div class="vault-files"><h3>Fichiers cles</h3>${files.length ? `<ul>${files.map((f) => `<li><code>${esc(f.path)}</code>${f.stale ? ' <span class="pill warn">a verifier : le fichier n\'existe plus</span>' : ''}</li>`).join('')}</ul>` : '<p class="muted small">Aucun pour l\'instant : ils s\'ajoutent tout seuls quand l\'IA modifie du code en s\'appuyant sur cette note.</p>'}</div>
+  ${n ? `${readonly ? '' : `<div class="vault-files"><h3>Fichiers cles</h3>${files.length ? `<ul>${files.map((f) => `<li><code>${esc(f.path)}</code>${f.stale ? ' <span class="pill warn">a verifier : le fichier n\'existe plus</span>' : ''}</li>`).join('')}</ul>` : '<p class="muted small">Aucun pour l\'instant : ils s\'ajoutent tout seuls quand l\'IA modifie du code en s\'appuyant sur cette note.</p>'}</div>`}
   <p class="muted small">${n.updated_by ? `Derniere modification : ${esc(n.updated_by)}, ` : ''}${day(n.updated_at)} · creee le ${day(n.created_at)}</p>
   ${readonly ? '' : `<form method="post" action="/projects/${p.id}/context/${n.id}/delete" class="vault-delete">${csrfField(o.csrf)}<button type="submit" class="danger">Supprimer la note</button></form>`}` : ''}`
 }

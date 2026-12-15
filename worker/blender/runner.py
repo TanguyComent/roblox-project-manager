@@ -12,6 +12,12 @@
 # le script le trouve dans `base` (objets importes) et `base_mesh` (le plus gros maillage), et peut le modifier, le simplifier, retoucher ses textures (numpy).
 # SQUELETTE DU SCRIPT : si le script cree lui-meme UNE armature (os places a la main, maillage lie par un modificateur Armature, par exemple bpy.ops.object.parent_set(type='ARMATURE_AUTO')),
 # le runner la garde telle quelle au lieu de construire le squelette « une piece = un os » ; les cles d'animation visent alors les os par leur NOM (rotation dans les axes de l'os).
+# FICHIER .BLEND DE DEPART : si `base` est un .blend, le runner l'OUVRE (scripts du fichier desactives, bibliotheques liees refusees) au lieu d'importer un GLB : contraintes,
+# pilotes et controleurs d'un rig d'animation sont conserves. Le script travaille dans cette scene.
+# RIG R15 (armature qui contient les 16 os d'un personnage R15 : HumanoidRootPart, LowerTorso, UpperTorso, Head, bras, mains, jambes, pieds) : le script anime les CONTROLEURS
+# du rig (FK_..., IK_..., TORSO...), pas les os R15 (pilotes par le rig) ; rotations (degres) et decalages sont dans les axes du PERSONNAGE au repos. A l'export, la pose des
+# 16 os R15 est echantillonnee image par image sur une armature PROPRE (16 os, memes noms et memes articulations, tournee pour regarder vers -Y comme les autres modeles),
+# avec un maillage skinne fait des pieces attachees aux os : c'est elle (et elle seule) qui part dans le GLB et les FBX. Les controleurs ne sortent jamais du runner.
 # TEXTURES : une image modifiee par le script (pixels) est re-empaquetee avant les exports, pour que le GLB et le FBX contiennent la version modifiee.
 #
 # SECURITE (defense en profondeur, PAS une frontiere etanche) : le script de l'IA est lu comme une donnee. Il est analyse (AST) AVANT d'etre execute : seuls quelques modules
@@ -157,7 +163,7 @@ def build_rig(bpy, mathutils, scene):
     """Squelette a partir des pieces : un os par piece (maillage ou vide, visible), place a son pivot et parente comme l'objet, sous un os `Root`.
     Les maillages sont fusionnes en un seul maillage skinne. Retourne les infos du rig, ou None s'il n'y a rien a skinner."""
     Vector = mathutils.Vector
-    objs = [o for o in scene.objects if o.type in ('MESH', 'EMPTY') and not o.hide_get() and not o.hide_render]
+    objs = [o for o in scene.objects if o.type in ('MESH', 'EMPTY') and shown(bpy, o)]
     meshes = [o for o in objs if o.type == 'MESH']
     if not meshes:
         return None
@@ -272,11 +278,81 @@ def script_rig(arm, scene):
     return {'arm': arm, 'mesh': skinned[0], 'meshes': skinned, 'bones': bones, 'warnings': warnings}
 
 
-def bake_animations(bpy, math, arm):
+def shown(bpy, o):
+    """Objet visible de la scene active (un objet d'une collection exclue n'est pas dans la couche de vue : hide_get() leverait une erreur)."""
+    return o.name in bpy.context.view_layer.objects and not o.hide_get() and not o.hide_render
+
+
+R15_PARTS = ('HumanoidRootPart', 'LowerTorso', 'UpperTorso', 'Head', 'LeftUpperArm', 'LeftLowerArm', 'LeftHand', 'RightUpperArm', 'RightLowerArm', 'RightHand',
+             'LeftUpperLeg', 'LeftLowerLeg', 'LeftFoot', 'RightUpperLeg', 'RightLowerLeg', 'RightFoot')
+# os internes d'un rig (mecanique, copies, aides visuelles) : jamais animes directement
+R15_INTERNAL = ('MCH_', 'ORG_', 'VIS_', 'DEF_')
+
+
+def is_r15(arm):
+    return all(n in arm.data.bones for n in R15_PARTS)
+
+
+def driven(pb):
+    return any(not c.mute and c.influence > 0 for c in pb.constraints)
+
+
+def r15_controllers(arm):
+    return [pb.name for pb in arm.pose.bones if pb.name not in R15_PARTS and not pb.name.startswith(R15_INTERNAL) and not driven(pb)]
+
+
+def r15_check_keys(arm):
+    ctrl = set(r15_controllers(arm))
+    listing = ', '.join(sorted(ctrl))[:900]
+    for a in ANIMATIONS:
+        for o in a.keys:
+            if not isinstance(o, str):
+                raise ValueError("animation « %s » : sur le rig R15, une cle vise un CONTROLEUR par son nom (a.key('FK_UpperArm.R', ...)), pas un objet. Controleurs : %s" % (a.name, listing))
+            if o not in ctrl:
+                what = "est un os R15 pilote par le rig" if o in R15_PARTS else ("est un os interne du rig" if o in arm.pose.bones else "n'existe pas")
+                raise ValueError("animation « %s » : « %s » %s ; anime ses CONTROLEURS : %s" % (a.name, o, what, listing))
+
+
+def bake_animations(bpy, math, arm, world_axes=False):
     """Une action par animation sur l'armature, rangee dans une piste NLA du nom de l'animation (c'est ce que lit l'export glTF). Chaque animation commence a l'image 1.
-    Un os sans cle reste au repos ; une cle donne l'etat de TOUS les canaux de l'os (position et rotation non precisees = repos)."""
+    Un os sans cle reste au repos ; une cle donne l'etat de TOUS les canaux de l'os (position et rotation non precisees = repos).
+    world_axes : rotation et decalage sont donnes dans les axes du monde au repos (rig R15 : axes du personnage) et convertis dans ceux de l'os."""
+    import mathutils
     ad = arm.animation_data_create()
     prefs = bpy.context.preferences.edit
+    if world_axes:
+        for anim in ANIMATIONS:
+            frames = [k[0] for ks in anim.keys.values() for k in ks]
+            if not frames:
+                raise ValueError("animation « %s » : aucune cle (utilise a.key(controleur, image, rotation=...))" % anim.name)
+            base = min(frames)
+            anim.f0 = 1
+            anim.f1 = max(1, int(round(max(frames) - base))) + 1
+            act = bpy.data.actions.new(anim.name + '_ctrl')
+            ad.action = act
+            prefs.keyframe_new_interpolation_type = anim.interpolation
+            for bone, keys in anim.keys.items():
+                pb = arm.pose.bones[bone]
+                rest = (arm.matrix_world.to_3x3() @ arm.data.bones[bone].matrix_local.to_3x3()).normalized()
+                inv = rest.inverted()
+                pb.rotation_mode = 'QUATERNION'
+                prev = None
+                for frame, location, rotation in sorted(keys, key=lambda k: k[0]):
+                    f = frame - base + 1
+                    pb.location = inv @ mathutils.Vector(location) if location is not None else (0.0, 0.0, 0.0)
+                    q = (inv @ mathutils.Euler([math.radians(x) for x in rotation], 'XYZ').to_matrix() @ rest).to_quaternion() if rotation is not None else mathutils.Quaternion()
+                    if prev is not None:
+                        q.make_compatible(prev)
+                    prev = q
+                    pb.rotation_quaternion = q
+                    pb.keyframe_insert('location', frame=f)
+                    pb.keyframe_insert('rotation_quaternion', frame=f)
+            reset_pose(arm)
+            anim.action = act
+            ad.action = None
+        if ANIMATIONS:
+            bpy.context.scene.render.fps = ANIMATIONS[0].fps
+        return
     for anim in ANIMATIONS:
         frames = [k[0] for ks in anim.keys.values() for k in ks]
         if not frames:
@@ -308,6 +384,257 @@ def bake_animations(bpy, math, arm):
     bpy.context.scene.render.fps = ANIMATIONS[0].fps
 
 
+def r15_rbxmx(path, name, fps, f0, frames, keyed, parent):
+    """Animation R15 au format de Roblox (KeyframeSequence en XML), televersable telle quelle comme asset Animation.
+    Contrairement a l'import d'un FBX, elle porte le POIDS des poses : les parents non animes d'un os anime (racine, torse...) y sont des poses de structure
+    de poids 0, qui situent l'os dans la hierarchie sans ecraser la marche ; un FBX partiel donnait des poses sans parents, que Roblox n'appliquait pas
+    (verifie en Studio), et un FBX complet clait tout le corps.
+    Repere : la pose d'un os est sa rotation dans les axes du personnage de Roblox (X droite, Y haut, Z arriere) ; les os de l'export ont X a gauche et Z devant,
+    d'ou la conjugaison par un demi-tour autour de Y : (x, y, z) -> (-x, y, -z)."""
+    from xml.sax.saxutils import escape
+    need = set()
+    for n in keyed:
+        p = parent[n]
+        while p:
+            need.add(p)
+            p = parent[p]
+    tree = [n for n in R15_PARTS if n in keyed or n in need]
+
+    def cframe(loc, rot):
+        if loc is None:
+            v = (0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1)
+        else:
+            w, x, y, z = rot.w, -rot.x, rot.y, -rot.z
+            m = [[1 - 2 * (y * y + z * z), 2 * (x * y - w * z), 2 * (x * z + w * y)],
+                 [2 * (x * y + w * z), 1 - 2 * (x * x + z * z), 2 * (y * z - w * x)],
+                 [2 * (x * z - w * y), 2 * (y * z + w * x), 1 - 2 * (x * x + y * y)]]
+            v = (-loc.x, loc.y, -loc.z, m[0][0], m[0][1], m[0][2], m[1][0], m[1][1], m[1][2], m[2][0], m[2][1], m[2][2])
+        return '<CoordinateFrame name="CFrame">' + ''.join('<%s>%.6f</%s>' % (k, val, k) for k, val in zip(('X', 'Y', 'Z', 'R00', 'R01', 'R02', 'R10', 'R11', 'R12', 'R20', 'R21', 'R22'), v)) + '</CoordinateFrame>'
+
+    out = ['<roblox xmlns:xmime="http://www.w3.org/2005/05/xmlmime" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:noNamespaceSchemaLocation="http://www.roblox.com/roblox.xsd" version="4">',
+           # Priority 2 = Action, comme l'import FBX ; Loop comme l'import FBX (le jeu le change par AnimationTrack.Looped)
+           '<Item class="KeyframeSequence" referent="RBX0"><Properties><string name="Name">%s</string><bool name="Loop">true</bool><token name="Priority">2</token></Properties>' % escape(name)]
+    ref = [1]
+
+    def pose(n, pz):
+        ref[0] += 1
+        kept = n in keyed
+        loc, rot = pz[n] if kept else (None, None)
+        out.append('<Item class="Pose" referent="RBX%d"><Properties><string name="Name">%s</string>%s<float name="Weight">%d</float><token name="EasingStyle">0</token><token name="EasingDirection">0</token></Properties>'
+                   % (ref[0], n, cframe(loc, rot), 1 if kept else 0))
+        for c in tree:
+            if parent[c] == n:
+                pose(c, pz)
+        out.append('</Item>')
+
+    for f, pz in frames:
+        ref[0] += 1
+        out.append('<Item class="Keyframe" referent="RBX%d"><Properties><string name="Name">Keyframe</string><float name="Time">%.6f</float></Properties>' % (ref[0], (f - f0) / fps))
+        for n in tree:
+            if not parent[n]:
+                pose(n, pz)
+        out.append('</Item>')
+    out.append('</Item></roblox>')
+    with open(path, 'w', encoding='utf-8') as fh:
+        fh.write(''.join(out))
+
+
+def reset_pose(arm):
+    for pb in arm.pose.bones:
+        pb.location = (0.0, 0.0, 0.0)
+        pb.rotation_quaternion = (1.0, 0.0, 0.0, 0.0)
+        pb.rotation_euler = (0.0, 0.0, 0.0)
+        pb.scale = (1.0, 1.0, 1.0)
+
+
+def r15_export_rig(bpy, mathutils, scene, src):
+    """Armature PROPRE pour l'export : les 16 os R15 (memes articulations, tournees de 180 degres autour de Z : le rig regarde vers +Y, les modeles du runner et Roblox vers -Y),
+    un maillage skinne fait des pieces du personnage, et une action par animation echantillonnee image par image sur la pose finale des os R15 du rig (contraintes et IK compris).
+    Tout le reste de la scene (rig de controle, formes des controleurs...) est supprime. Retourne les infos du rig."""
+    Matrix = mathutils.Matrix
+    turn = Matrix.Rotation(math.pi, 4, 'Z') @ src.matrix_world
+    parts = set(R15_PARTS)
+
+    def r15_parent(b):
+        p = b.parent
+        while p is not None and p.name not in parts:
+            p = p.parent
+        return p.name if p is not None else None
+    parent = {n: r15_parent(src.data.bones[n]) for n in R15_PARTS}
+    # Orientation des os de l'export : Roblox lit la pose d'un os dans les AXES DE L'OS et la reporte telle quelle (a un demi-tour fixe autour de la verticale pres) dans le
+    # repere de l'articulation R15. Pour que chaque articulation recoive la bonne rotation, TOUS les os doivent avoir le meme repere : pointes vers le HAUT, roulis nul
+    # (X = +X, Y = haut, Z = -Y : l'avant du personnage). Mesure en Studio sur les cibles des articulations : avec les axes du rig, la rotation du bras droit autour de l'axe
+    # avant etait inversee ; avec des os alignes sur le monde (pointes vers +Y), le haut devenait l'avant.
+    src_rest = {n: turn @ src.data.bones[n].matrix_local for n in R15_PARTS}
+    up = Matrix.Rotation(math.pi / 2, 4, 'X')
+    rest = {n: Matrix.Translation(src_rest[n].translation) @ up for n in R15_PARTS}
+    # l'os de l'export suit rigidement l'os R15 du rig : pose_export = pose_rig @ (repos_rig^-1 @ repos_export)
+    follow = {n: src_rest[n].inverted() @ rest[n] for n in R15_PARTS}
+    warnings = []
+
+    # pieces du personnage, a la pose de repos
+    src.data.pose_position = 'REST'
+    bpy.context.view_layer.update()
+    dg = bpy.context.evaluated_depsgraph_get()
+    pieces = []
+    for o in [o for o in scene.objects if o.type == 'MESH' and shown(bpy, o)]:
+        if o.parent == src and o.parent_type == 'BONE':
+            b = src.data.bones.get(o.parent_bone)
+            group = o.parent_bone if o.parent_bone in parts else (r15_parent(b) if b is not None else None)
+            if group is None:
+                warnings.append("piece « %s » attachee a l'os « %s », qui ne depend d'aucun os R15 : ignoree" % (o.name, o.parent_bone))
+                continue
+            me = bpy.data.meshes.new_from_object(o.evaluated_get(dg))
+            me.transform(turn @ src.matrix_world.inverted() @ o.matrix_world)
+            obj = bpy.data.objects.new(o.name + '_r15', me)
+            scene.collection.objects.link(obj)
+            obj.vertex_groups.new(name=group).add(list(range(len(me.vertices))), 1.0, 'REPLACE')
+            pieces.append(obj)
+        elif any(m.type == 'ARMATURE' and m.object == src for m in o.modifiers):
+            obj = o.copy()
+            obj.data = o.data.copy()
+            scene.collection.objects.link(obj)
+            obj.parent = None
+            for m in list(obj.modifiers):
+                obj.modifiers.remove(m)
+            obj.data.transform(turn @ src.matrix_world.inverted() @ o.matrix_world)
+            obj.matrix_world = Matrix.Identity(4)
+            for g in list(obj.vertex_groups):
+                if g.name not in parts:
+                    obj.vertex_groups.remove(g)
+            pieces.append(obj)
+        else:
+            warnings.append("maillage « %s » ni attache a un os ni lie au rig : ignore" % o.name)
+    if not pieces:
+        raise ValueError("le rig R15 n'a aucune piece visible attachee a ses os")
+    src.data.pose_position = 'POSE'
+
+    # armature propre
+    arm_data = bpy.data.armatures.new('R15')
+    arm = bpy.data.objects.new('R15', arm_data)
+    scene.collection.objects.link(arm)
+    bpy.ops.object.select_all(action='DESELECT')
+    arm.select_set(True)
+    bpy.context.view_layer.objects.active = arm
+    bpy.ops.object.mode_set(mode='EDIT')
+    for n in R15_PARTS:
+        eb = arm_data.edit_bones.new(n)
+        eb.head = rest[n].translation
+        eb.tail = rest[n].translation + mathutils.Vector((0.0, 0.0, max(src.data.bones[n].length * 0.25, 0.05)))
+        eb.roll = 0.0
+    for n in R15_PARTS:
+        if parent[n]:
+            arm_data.edit_bones[n].parent = arm_data.edit_bones[parent[n]]
+    bpy.ops.object.mode_set(mode='OBJECT')
+
+    bpy.ops.object.select_all(action='DESELECT')
+    for o in pieces:
+        o.select_set(True)
+    bpy.context.view_layer.objects.active = pieces[0]
+    if len(pieces) > 1:
+        bpy.ops.object.join()
+    mesh = bpy.context.view_layer.objects.active
+    mesh.name = MODEL_NAME
+    mesh.data.name = MODEL_NAME + 'Mesh'
+    mesh.parent = arm
+    mesh.modifiers.new('Armature', 'ARMATURE').object = arm
+    # un personnage R15 est opaque : la texture du rig branche son canal alpha (transparent seulement hors des zones UV), ce qui exportait le GLB en alphaMode BLEND
+    # et le rendait semi-transparent dans la visionneuse
+    for slot in mesh.material_slots:
+        mat = slot.material
+        if mat and mat.use_nodes:
+            for n in mat.node_tree.nodes:
+                if n.type == 'BSDF_PRINCIPLED' and 'Alpha' in n.inputs:
+                    for link in list(n.inputs['Alpha'].links):
+                        mat.node_tree.links.remove(link)
+                    n.inputs['Alpha'].default_value = 1.0
+
+    # animations : pose finale des os R15 du rig -> os de l'armature propre (une cle par image), SEULEMENT pour les os qui s'ecartent du repos.
+    # Un os cle ecrase dans le jeu les animations de priorite plus basse (marche, course) : une attaque qui clerait aussi les jambes au repos les figerait.
+    # Tolerance : le bruit numerique des contraintes et de l'IK ne doit pas compter comme un mouvement.
+    EPS_LOC, EPS_ROT = 1e-4, 1e-4
+    ad = src.animation_data_create()
+    for tr in ad.nla_tracks:
+        tr.mute = True
+    cad = arm.animation_data_create()
+    prefs = bpy.context.preferences.edit
+    prefs.keyframe_new_interpolation_type = 'LINEAR'
+    for pb in arm.pose.bones:
+        pb.rotation_mode = 'QUATERNION'
+    for anim in ANIMATIONS:
+        # un controleur absent de cette animation reste au repos (sinon il garderait la derniere pose de l'animation precedente)
+        reset_pose(src)
+        ad.action = anim.action
+        act = bpy.data.actions.new(anim.name)
+        cad.action = act
+        def sample():
+            posed = {n: turn @ src.pose.bones[n].matrix @ follow[n] for n in R15_PARTS}
+            out = {}
+            for n in R15_PARTS:
+                p = parent[n]
+                basis = ((rest[p].inverted() @ rest[n]).inverted() @ (posed[p].inverted() @ posed[n])) if p else (rest[n].inverted() @ posed[n])
+                loc, rot, _scale = basis.decompose()
+                out[n] = (loc, rot)
+            return out
+
+        # pose NEUTRE du rig (sans animation, memes reglages IK/FK) : l'IK laisse les bras a 0,2-0,4 degre du repos ; compare au repos, un bras jamais anime serait cle
+        action = ad.action
+        ad.action = None
+        scene.frame_set(anim.f0)
+        neutral = sample()
+        ad.action = action
+        prev = {}
+        frames = []
+        moved = {n: 0.0 for n in R15_PARTS}
+        for f in range(anim.f0, anim.f1 + 1):
+            scene.frame_set(f)
+            pose = sample()
+            for n in R15_PARTS:
+                loc, rot = pose[n]
+                if n in prev:
+                    rot.make_compatible(prev[n])
+                prev[n] = rot
+                nloc, nrot = neutral[n]
+                moved[n] = max(moved[n], (loc - nloc).length / EPS_LOC, nrot.rotation_difference(rot).angle / EPS_ROT)
+            frames.append((f, pose))
+        keyed = [n for n in R15_PARTS if moved[n] > 1.0]
+        if not keyed:
+            # animation immobile : un seul os cle, pour que Roblox accepte le fichier
+            keyed = ['LowerTorso']
+        anim.bones = keyed
+        anim.rbxmx = 'animrbx_%d.rbxmx' % ANIMATIONS.index(anim)
+        r15_rbxmx(os.path.join(OUT, anim.rbxmx), anim.name, anim.fps, anim.f0, frames, keyed, parent)
+        # L'export FBX simplifie les courbes (sinon il cle TOUS les os) : un canal constant n'a plus de courbe et garde sa valeur par defaut (la pose de l'image 1).
+        # Un os tenu dans une pose fixe hors repos n'aurait alors AUCUNE courbe et Roblox le laisserait au repos : sa derniere image recoit un ecart de 5 mm,
+        # au-dessus du seuil de simplification (0,1 % de l'ecart a l'os parent, en cm dans le FBX) et invisible en jeu.
+        nudge_loc = mathutils.Vector((5e-3, 5e-3, 5e-3))
+        last = frames[-1][0]
+        for f, pose in frames:
+            for n in keyed:
+                pb = arm.pose.bones[n]
+                loc, rot = pose[n]
+                if f == last and len(frames) > 1:
+                    loc = loc + nudge_loc
+                pb.location, pb.rotation_quaternion = loc, rot
+                pb.keyframe_insert('location', frame=f)
+                pb.keyframe_insert('rotation_quaternion', frame=f)
+        reset_pose(arm)
+        cad.action = None
+        track = cad.nla_tracks.new()
+        track.name = anim.name
+        track.strips.new(anim.name, 1, act).name = anim.name
+        anim.action = act
+    ad.action = None
+    scene.frame_set(1)
+
+    # le rig de controle et le reste de la scene ne sortent pas du runner
+    for o in list(bpy.data.objects):
+        if o not in (arm, mesh):
+            bpy.data.objects.remove(o, do_unlink=True)
+    bones = [{'name': n, 'parent': parent[n]} for n in R15_PARTS]
+    return {'arm': arm, 'mesh': mesh, 'bones': bones, 'warnings': warnings, 'r15': True}
+
+
 try:
     import bpy
     import bmesh  # noqa: F401
@@ -325,7 +652,26 @@ try:
 
     bpy.ops.wm.read_factory_settings(use_empty=True)
     base_objects = []
-    if ARGS.get('base'):
+    if ARGS.get('base') and str(ARGS['base']).lower().endswith('.blend'):
+        try:
+            bpy.ops.wm.open_mainfile(filepath=ARGS['base'], load_ui=False, use_scripts=False)
+        except Exception:
+            fail('Ouverture du fichier .blend de depart impossible : ' + '\n'.join(traceback.format_exc().strip().splitlines()[-4:]))
+        if len(bpy.data.libraries):
+            fail('Le fichier .blend de depart lie des fichiers externes (bibliotheques) : refuse. Rends-le autonome (Fichier > Externe > Rendre local / Empaqueter).')
+        # les animations viennent du script : aucune action ni piste NLA du fichier ne doit s'y melanger
+        for o in bpy.context.scene.objects:
+            if o.animation_data:
+                o.animation_data.action = None
+                for tr in list(o.animation_data.nla_tracks):
+                    o.animation_data.nla_tracks.remove(tr)
+            if o.type == 'ARMATURE':
+                reset_pose(o)
+        bpy.context.scene.frame_set(1)
+        base_objects = [o for o in bpy.context.scene.objects if shown(bpy, o)]
+        if not any(o.type == 'MESH' for o in base_objects):
+            fail('Le fichier .blend de depart ne contient aucun maillage visible.')
+    elif ARGS.get('base'):
         try:
             bpy.ops.import_scene.gltf(filepath=ARGS['base'])
         except Exception:
@@ -339,7 +685,8 @@ try:
     safe_builtins['__import__'] = safe_import
     safe_builtins['__build_class__'] = _b.__build_class__
     namespace = {'__builtins__': safe_builtins, '__name__': '__main__', 'bpy': bpy, 'bmesh': bmesh, 'mathutils': mathutils, 'math': math, 'animation': make_animation, 'rig': request_rig,
-                 'base': base_objects, 'base_mesh': base_meshes[0] if base_meshes else None}
+                 'base': base_objects, 'base_mesh': base_meshes[0] if base_meshes else None,
+                 'armature': next((o for o in base_objects if o.type == 'ARMATURE'), None)}
     t0 = time.time()
     try:
         exec(compile(tree, 'script.py', 'exec'), namespace)
@@ -357,7 +704,19 @@ try:
     armatures = [o for o in scene.objects if o.type == 'ARMATURE']
     if len(armatures) > 1:
         fail('Le script a cree %d armatures : une seule est possible (un squelette par modele).' % len(armatures))
-    if armatures:
+    if armatures and is_r15(armatures[0]):
+        try:
+            r15_check_keys(armatures[0])
+            if ANIMATIONS:
+                bake_animations(bpy, math, armatures[0], world_axes=True)
+            rig = r15_export_rig(bpy, mathutils, scene, armatures[0])
+            arm = rig['arm']
+        except Exception:
+            fail('Erreur dans le rig R15 ou les animations : ' + '\n'.join(traceback.format_exc().strip().splitlines()[-8:]))
+        REPORT['rig'] = {'bones': rig['bones'], 'armature': arm.name, 'mesh': rig['mesh'].name, 'r15': True}
+        if rig['warnings']:
+            REPORT['warnings'] = rig['warnings']
+    elif armatures:
         try:
             rig = script_rig(armatures[0], scene)
             arm = rig['arm']
@@ -399,7 +758,7 @@ try:
             pass
 
     dg = bpy.context.evaluated_depsgraph_get()
-    meshes = [o for o in scene.objects if o.type == 'MESH' and not o.hide_get() and not o.hide_render]
+    meshes = [o for o in scene.objects if o.type == 'MESH' and shown(bpy, o)]
     if not meshes:
         fail("Le script n'a cree aucun objet maillage visible (bpy.ops.mesh.primitive_*, bmesh...).")
     verts = tris = 0
@@ -466,11 +825,17 @@ try:
             o.select_set(True)
         return {'MESH'}
 
+    # R15 : simplification (ecart de 0,1 % entre images, sans perte visible) pour que les os sans mouvement n'aient AUCUNE courbe ; avec 0, l'exportateur cle tous les os.
+    # Plus bas, le bruit des calculs de matrices (un os immobile sous un parent qui tourne) passe pour un mouvement.
+    simplify = 1.0 if rig and rig.get('r15') else 0
+
     def export_fbx(path, animated):
         kinds = select_for_fbx()
         bpy.ops.export_scene.fbx(
             filepath=path, use_selection=True, apply_scale_options='FBX_SCALE_UNITS', axis_forward='Z', axis_up='Y', add_leaf_bones=False, path_mode='COPY', embed_textures=True,
-            object_types=kinds, use_mesh_modifiers=True, bake_anim=animated, bake_anim_use_all_actions=False, bake_anim_use_nla_strips=False, bake_anim_simplify_factor=0,
+            object_types=kinds, use_mesh_modifiers=True, bake_anim=animated, bake_anim_use_all_actions=False, bake_anim_use_nla_strips=False, bake_anim_simplify_factor=simplify,
+            # seulement les os qui ont des courbes : un os sans cle ne doit pas sortir avec des cles de repos (il ecraserait la marche dans le jeu)
+            bake_anim_use_all_bones=False,
         )
 
     if arm is not None:
@@ -486,7 +851,7 @@ try:
         scene.render.fps = anim.fps
         fname = 'animfbx_%d.fbx' % i
         export_fbx(os.path.join(OUT, fname), True)
-        REPORT['animations'].append({'name': anim.name, 'duration': round((anim.f1 - anim.f0) / anim.fps, 3), 'fps': anim.fps, 'channels': channels.get(anim.name, 0), 'fbx': fname})
+        REPORT['animations'].append({'name': anim.name, 'duration': round((anim.f1 - anim.f0) / anim.fps, 3), 'fps': anim.fps, 'channels': channels.get(anim.name, 0), 'fbx': fname, **({'bones': anim.bones, 'rbxmx': anim.rbxmx} if getattr(anim, 'bones', None) else {})})
     if arm is not None and arm.animation_data:
         arm.animation_data.action = None
         for tr in arm.animation_data.nla_tracks:

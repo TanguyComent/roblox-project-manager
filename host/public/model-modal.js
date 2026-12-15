@@ -90,7 +90,7 @@
     if (!kind) return
     e.preventDefault()
     const id = /\/models\/([0-9a-f]{32})\//.exec(f.getAttribute('action') || '')?.[1]
-    if (kind === 'delete' && !confirm('Supprimer ce modele ? Cette action est definitive.')) return
+    if (kind === 'delete' && !confirm(f.dataset.confirm || 'Supprimer ce modele ? Cette action est definitive.')) return
     const btn = e.submitter instanceof HTMLButtonElement ? e.submitter : f.querySelector('button[type=submit]')
     const body = new URLSearchParams(new FormData(f, e.submitter instanceof HTMLButtonElement ? e.submitter : undefined)) // avant de desactiver le bouton : un bouton desactive n'est pas envoye
     btn.disabled = true
@@ -129,11 +129,14 @@
         const ok = body.get('approved') !== '0'
         if (st) { st.textContent = ok ? '✓ Maillage valide' : 'Meshy : maillage a valider'; st.classList.toggle('ok', ok); st.classList.toggle('accent', !ok) }
       }
+      // une modification validee s'applique au modele de la bibliotheque : la fenetre montre ensuite celui-ci (j.id)
+      const shown = kind === 'add' && typeof j.id === 'string' && /^[0-9a-f]{32}$/.test(j.id) ? j.id : id
       if (kind === 'add' && block) {
         const st = block.querySelector('.model-state')
-        if (st) { st.textContent = '✓ Dans ta bibliotheque'; st.classList.remove('draft'); st.classList.add('ok') }
+        if (st) { st.textContent = shown !== id ? '✓ Modification validee' : '✓ Dans ta bibliotheque'; st.classList.remove('draft'); st.classList.add('ok') }
+        if (shown !== id) { block.setAttribute('data-mid', shown); block.querySelectorAll('[data-model-expand]').forEach((b) => b.setAttribute('data-model-expand', shown)) }
       }
-      if (id) await showInfo(id)
+      if (shown) await showInfo(shown)
     } catch { btn.disabled = false }
   }
 

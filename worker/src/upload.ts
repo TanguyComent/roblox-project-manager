@@ -59,9 +59,10 @@ export function hostModelsApi(hostUrl: string, token: string, fetchImpl: typeof 
       return hostJson(url, token, { method: 'GET', timeoutMs: 30_000 }, fetchImpl)
     },
     publish: (req) => hostJson(new URL('/api/worker/model-publish', hostUrl), token, { method: 'POST', body: req, timeoutMs: 180_000 }, fetchImpl),
-    async file(id) {
+    async file(id, kind = 'glb') {
       const url = new URL(`/api/worker/models/${id}/file`, hostUrl)
       url.searchParams.set('jobId', String(jobId))
+      if (kind === 'blend') url.searchParams.set('kind', 'blend')
       const res = await fetchImpl(url, { headers: { Authorization: `Bearer ${token}` }, signal: AbortSignal.timeout(120_000) })
       if (!res.ok) { const b = (await res.json().catch(() => ({}))) as { error?: unknown }; throw new Error(typeof b.error === 'string' ? b.error : `refuse par le Host (${res.status})`) }
       return Buffer.from(await res.arrayBuffer())
@@ -119,6 +120,15 @@ export function hostMeshyApi(hostUrl: string, token: string, jobId: number, fetc
   }
 }
 
+/** Le nom d'un chat choisi par l'IA au premier message : le Host le garde (sauf si l'utilisateur a deja renomme le chat) et renvoie le titre et la branche. */
+export function hostChatTitleApi(hostUrl: string, token: string, jobId: number, fetchImpl: typeof fetch = fetch): (title: string) => Promise<{ title: string; branch: string }> {
+  return async (title) => {
+    const b = await hostJson(new URL('/api/worker/chat-title', hostUrl), token, { method: 'POST', body: { jobId, title }, timeoutMs: 30_000 }, fetchImpl)
+    if (typeof b.title !== 'string' || typeof b.branch !== 'string') throw new Error('reponse du Host invalide')
+    return { title: b.title, branch: b.branch }
+  }
+}
+
 /** Le contexte du projet (vault) : titres, recherche, lecture, ecriture, fin de tour. Le Host retrouve le projet par la tache (jobId). */
 export function hostVaultApi(hostUrl: string, token: string, jobId: number, fetchImpl: typeof fetch = fetch): import('./vault-tools.ts').VaultApi {
   const get = (path: string, params: Record<string, string>) => {
@@ -136,6 +146,7 @@ export function hostVaultApi(hostUrl: string, token: string, jobId: number, fetc
     search: (q) => get('/api/worker/vault-search', { q: q.query ?? '', id: q.id === undefined ? '' : String(q.id) }),
     write: (w) => post('/api/worker/vault-write', w),
     touch: (t) => post('/api/worker/vault-touch', t),
+    progress: (items) => post('/api/worker/vault-progress', { items }),
     attach: (a) => post('/api/worker/vault-attach', a),
     async image(noteId, imageId) {
       const url = new URL('/api/worker/vault-image', hostUrl)

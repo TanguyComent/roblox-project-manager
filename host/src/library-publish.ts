@@ -81,7 +81,7 @@ async function pollOne(db: Db, client: Client, userId: number, img: LibraryImage
 type Row = LibraryImage & { roblox_op: string | null; roblox_account_id: number | null }
 const rowOf = (db: Db, userId: number, id: string) => getImage(db, userId, id) as Row | undefined
 
-/** Publie ces images (deja triees) pour la cible donnee. Une image deja publiee n'est jamais renvoyee ; deux images identiques (meme empreinte) partagent le meme asset. */
+/** Publie ces images (triees ou non) pour la cible donnee. Une image deja publiee n'est jamais renvoyee ; deux images identiques (meme empreinte) partagent le meme asset. */
 export async function publishImages(db: Db, client: Client, userId: number, ids: string[], target: PublishTarget, by: string, opts: Opts = {}): Promise<PublishResult[]> {
   const sleep = opts.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)))
   const results: PublishResult[] = []
@@ -96,7 +96,7 @@ export async function publishImages(db: Db, client: Client, userId: number, ids:
   for (const id of [...new Set(ids)]) {
     const img = rowOf(db, userId, id)
     if (!img) { results.push({ id, status: 'failed', reference: null, error: 'Image introuvable.' }); continue }
-    if (img.status !== 'sorted') { results.push({ id, status: 'failed', reference: null, error: "L'image n'est pas encore triee." }); continue }
+    // pas besoin d'attendre le tri : l'asset prend le titre de l'image (son nom de fichier avant le tri) ; une image generee par une IA se publie aussitot
     if (img.roblox_status === 'published' && img.roblox_asset_id) { results.push({ id, status: 'published', reference: referenceOfAsset(img.roblox_asset_id), error: null }); continue }
     if (img.roblox_status === 'publishing') { results.push(await pollOne(db, client, userId, img)); if (results.at(-1)!.status === 'publishing') pending.push(id); continue }
     const contentType = FORMATS[img.mime]

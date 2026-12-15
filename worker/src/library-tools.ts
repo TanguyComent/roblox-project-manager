@@ -131,27 +131,25 @@ export function libraryTools(s: LibraryToolsState): ToolDef[] {
 
   const publish: ToolDef = {
     name: 'library_publish',
-    description: "Publie sur Roblox les images de la bibliotheque utilisees dans le PROJET (references rbxlib://...), puis remplace ces references par les vrais rbxassetid://... dans le code. "
-      + "A appeler a l'INTEGRATION d'un concept valide, une fois la branche du projet ouverte et le code ecrit, AVANT de montrer le resultat final. Sans argument, publie toutes les images referencees dans le projet. "
+    description: "Publie sur Roblox (compte et groupe du projet) des images de la bibliotheque ou generees dans ce chat, LIBREMENT, et te donne leurs rbxassetid://... Si la branche du projet est ouverte, remplace aussi leurs references rbxlib://... par ces rbxassetid://... dans le code. "
+      + "A l'integration d'un concept : une fois la branche ouverte et le code ecrit, appelle-le SANS argument pour publier toutes les images referencees dans le projet, AVANT de montrer le resultat final. Avec `ids`, publie ces images-la (meme sans branche). "
       + "Si une image est en cours de moderation, refusee, ou demande la confirmation de l'utilisateur (reglage ou image generee), la reference rbxlib:// reste : dis-le clairement dans ta reponse.",
     inputSchema: { type: 'object', properties: { ids: { type: 'array', items: { type: 'string' }, description: 'Identifiants des images (facultatif : par defaut toutes celles referencees dans le projet).' } } },
     async run(args): Promise<ToolResult> {
       if (!s.ctx.publishLibrary) return unavailable()
       const p = s.project?.()
-      if (!p?.open || !p.dir) return text("La publication sur Roblox ne se fait qu'a l'integration dans le projet : ouvre d'abord la branche de travail (outil project, action open_branch) et ecris le code qui utilise l'image.", true)
-      const used = referencedIds(p.dir)
+      const dir = p?.open && p.dir ? p.dir : null
+      const used = dir ? referencedIds(dir) : new Set<string>()
       const wanted = Array.isArray(args.ids) ? args.ids.filter((x): x is string => typeof x === 'string').map((x) => x.trim().toLowerCase()) : [...used]
       const ids = [...new Set(wanted)].filter((id) => /^[0-9a-f]{32}$/.test(id))
-      const notUsed = ids.filter((id) => !used.has(id))
-      if (notUsed.length) return text(`Ces images ne sont referencees (rbxlib://) nulle part dans le projet : ${notUsed.join(', ')}. N'en publie que celles que le code utilise.`, true)
-      if (!ids.length) return text('Aucune reference rbxlib:// dans le projet : rien a publier.')
+      if (!ids.length) return text(dir ? 'Aucune reference rbxlib:// dans le projet : rien a publier (donne `ids` pour publier des images precises).' : "Donne `ids` (images de la bibliotheque ou generees dans ce chat), ou ouvre la branche du projet pour publier les images qu'il reference.", !dir)
       let results: { id: string; status: string; reference: string | null; error: string | null }[]
       try {
         const body = await s.ctx.publishLibrary(ids) as { results?: unknown }
         results = (Array.isArray(body.results) ? body.results : []).flatMap((r) => (isObj(r) && typeof r.id === 'string' ? [{ id: r.id, status: String(r.status), reference: typeof r.reference === 'string' && /^rbxassetid:\/\/\d{1,20}$/.test(r.reference) ? r.reference : null, error: typeof r.error === 'string' ? r.error.slice(0, 200) : null }] : []))
       } catch (e) { return text(`Publication impossible : ${e instanceof Error ? e.message.slice(0, 200) : 'erreur'}`, true) }
       const map = new Map(results.filter((r) => r.status === 'published' && r.reference).map((r) => [r.id, r.reference!]))
-      const changed = map.size ? replaceReferences(p.dir, map) : []
+      const changed = map.size && dir ? replaceReferences(dir, map) : []
       const lines = results.map((r) => `- ${r.id} : ${r.status === 'published' ? `publiee → ${r.reference}` : r.status === 'publishing' ? 'en cours de moderation chez Roblox (reference rbxlib:// conservee ; rappelle library_publish plus tard)' : r.status === 'needs-confirmation' ? "a confirmer par l'utilisateur dans la bibliotheque (reference rbxlib:// conservee)" : `ECHEC : ${r.error ?? 'erreur'} (reference rbxlib:// conservee : propose une autre image)`}`)
       return text(`${map.size} image(s) publiee(s) sur ${results.length}.\n${lines.join('\n')}${changed.length ? `\nReferences remplacees dans : ${changed.slice(0, 20).join(', ')}` : ''}\nIndique a l'utilisateur ce qui a ete publie et ce qui reste a faire.`)
     },

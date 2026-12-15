@@ -314,6 +314,14 @@ test('dimensions lues dans les octets, ratio, renommage et fusion d une facette'
   const page = (await t.c.call('GET', '/library?group=style')).text
   assert.match(page, /cartoon-final/)
   assert.match((await t.c.call('GET', '/library?group=subject')).text, /Par sujet/)
+  // plus recentes : liste a plat, de la plus recente a la plus ancienne
+  t.c.db.prepare('UPDATE library_images SET created_at = ? WHERE id = ?').run(1000, a)
+  t.c.db.prepare('UPDATE library_images SET created_at = ? WHERE id = ?').run(2000, b)
+  const recent = (await t.c.call('GET', '/library?group=recent')).text
+  assert.match(recent, /aria-current="page">Plus recentes</)
+  assert.ok(recent.indexOf(`id="i${b}"`) < recent.indexOf(`id="i${a}"`), 'la plus recente d abord')
+  assert.doesNotMatch(recent, /lib-rename/, 'pas de sections a renommer')
+  assert.equal((await t.post('/library/rename', { facet: 'recent', from: 'x', to: 'y' })).res.status, 400)
 })
 test('pagination : 48 images par page, recherche, page hors limites, suivi en direct borne a la page', async () => {
   const t = await setup()

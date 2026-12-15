@@ -79,15 +79,31 @@ export function placeTools(st: PlaceToolsState): { tools: ToolDef[]; finish(): P
     if (working?.server) { await working.server.stop().catch(() => {}); working.server = null }
   }
 
-  /** Liberation : etat 3D (avant de fermer Studio, pour pouvoir refuser sans rien casser), fermeture de Studio et du sync, Template.rbxl, Host. */
-  async function release(state: 'testing' | 'available'): Promise<ToolResult> {
+  /**
+   * Sauvegarde la place de travail dans Studio (sur Roblox) : sans elle, ce que l'IA a fait dans Studio est perdu a la fermeture, et une place publiee pour un test
+   * n'a rien de son travail. Faite d'office a la liberation et a la relance, que l'IA y ait pense ou non.
+   */
+  async function saveWorking(why: string): Promise<{ ok: boolean; note: string }> {
+    if (!working?.instanceId || !st.studio) return { ok: true, note: '' }
+    st.ctx.event('info', `Sauvegarde de la place ${working.label}…`)
+    const r = await st.studio.save(working.instanceId, `Agent : ${why}`).catch((e: unknown) => ({ status: 'Failed', version: null, message: msg(e) }))
+    if (r.status === 'Saved') return { ok: true, note: `Place sauvegardee${r.version ? ` (version ${r.version})` : ''}.` }
+    if (r.status === 'NotNeeded') return { ok: true, note: 'Place deja sauvegardee (aucun changement depuis).' }
+    return { ok: false, note: `La SAUVEGARDE de la place a echoue (${r.status}${r.message ? ` : ${s(r.message, 200)}` : ''}).` }
+  }
+
+  /** Liberation : sauvegarde, etat 3D (avant de fermer Studio, pour pouvoir refuser sans rien casser), fermeture de Studio et du sync, Template.rbxl, Host. */
+  async function release(state: 'testing' | 'available', o: { mustSave: boolean } = { mustSave: true }): Promise<ToolResult> {
     const api = st.api!
+    const saved = await saveWorking(state === 'testing' ? 'a tester' : 'liberation')
+    if (!saved.ok && o.mustSave) return text(`${saved.note} La place n'est PAS liberee : publiee ou fermee maintenant, elle n'aurait pas ton travail. Arrete le mode Play s'il tourne (studio_start_stop_play), sauvegarde avec studio_save_place, puis rappelle test_place(action="release").`, true)
     let snap: Awaited<ReturnType<PlacesApi['snapshot']>>
     try { snap = await api.snapshot() } catch (e) { return text(`Liberation impossible : ${msg(e)}`, true) }
     const dir = branchDir()
     const rel = templateRel(snap?.slot ?? working?.slot ?? null)
     if (snap && !dir) return text(`Ce chat fait des modifications 3D : l'etat de la place doit etre sauvegarde dans ${rel} sur ta branche. Ouvre-la d'abord (project action « open_branch »), puis rappelle test_place release. La place n'est pas liberee.`, true)
-    const notes: string[] = []
+    const notes: string[] = saved.note ? [saved.note] : []
+    if (!saved.ok) st.ctx.event('warn', `${saved.note} La place est liberee quand meme (fin du tour).`)
     if (working && st.studio) {
       // fermer AVANT de publier, et verifier : Roblox refuse de publier une place ouverte dans Studio
       const closed = await closeStudio()
@@ -261,12 +277,12 @@ export function placeTools(st: PlaceToolsState): { tools: ToolDef[]; finish(): P
     name: 'test_place',
     description: "Places de test Roblox du projet. "
       + "action « lease » avec `place` (l'EMPLACEMENT du jeu que tu modifies : lobby, game... ; le message d'erreur liste ceux du projet) : reserve une place de test, l'ouvre dans Roblox Studio sur ta machine, compile l'emplacement et y synchronise le code de ta branche (ouverte au besoin) ; ne rend la main que quand tout est pret (quelques minutes au plus). Ensuite, les outils studio_* agissent sur CE Studio. La place part du fichier places/<emplacement>/Template.rbxl de ta branche s'il existe (ton environnement 3D), sinon de la place DEVELOP de l'emplacement. Si tu avais mis ta place en test, tu la reprends telle quelle (l'utilisateur t'a fait un retour). "
-      + "action « release » : rend la place quand tu as fini. `test: true` la met en TEST : elle est publiee pour que l'utilisateur teste ce que tu as fait, et elle reste a toi ; `test: false` (defaut) la rend disponible pour les autres. Studio, le compilateur et Rojo sont arretes automatiquement : ne ferme rien toi-meme, mais SAUVEGARDE la place dans Studio avant (Ctrl+S ou save_place), sinon les modifications non sauvegardees sont perdues. "
+      + "action « release » : rend la place quand tu as fini. `test: true` la met en TEST : elle est publiee pour que l'utilisateur teste ce que tu as fait, et elle reste a toi ; `test: false` (defaut) la rend disponible pour les autres. La place est SAUVEGARDEE d'office juste avant (si la sauvegarde echoue, rien n'est libere : corrige, par exemple en arretant le mode Play, et rappelle release). Studio, le compilateur et Rojo sont arretes automatiquement : ne ferme rien toi-meme. Sauvegarde aussi toi-meme (studio_save_place) apres chaque etape importante : Studio peut planter, et seule la derniere sauvegarde compte (c'est elle qui est publiee). "
       + "Si ce chat fait des modifications 3D, l'etat de la place est ecrit dans le Template.rbxl de l'emplacement sur ta branche (commit et push en fin de tour), et ta prochaine place en repartira. Si tu termines ton tour sans liberer, la place est liberee (disponible) automatiquement. "
       + "CHANGER DEVELOP (la place de reference, que l'utilisateur modifie sinon a la main) : seulement des changements PUREMENT 3D (decors, terrain, eclairage, modeles), jamais de code, et seulement avec son accord. "
       + "action « develop_propose » avec `title` et `script` (Luau idempotent, execute en mode Edit, qui retrouve les objets par leur chemin et pose / modifie / retire des objets 3D ; jamais de Script, ni d'interface) : le script est EXECUTE sur ta place de test reservee (meme emplacement) et verifie (aucun script ni service hors 3D touche), puis propose a l'utilisateur. "
       + "action « develop_apply » avec `patch` (numero) : UNIQUEMENT apres que l'utilisateur a valide ce numero ; le Worker ouvre DEVELOP, y execute le script valide, verifie, sauvegarde et ferme Studio en quelques minutes, sans que tu y aies acces. "
-      + "action « sync » : relance la compilation et le sync s'ils se sont coupes. action « restart » : ferme puis rouvre Studio sur ta place SANS la liberer (Studio bloque, rendu 3D noir...) : SAUVEGARDE avant (save_place), Studio repart de la derniere sauvegarde. action « mark_3d » : a appeler des que tu modifies l'environnement 3D de la place (terrain, decors, modeles poses dans Workspace...).",
+      + "action « sync » : relance la compilation et le sync s'ils se sont coupes. action « restart » : ferme puis rouvre Studio sur ta place SANS la liberer (Studio bloque, rendu 3D noir...) : la place est sauvegardee d'office avant, Studio repart de cette sauvegarde. action « mark_3d » : a appeler des que tu modifies l'environnement 3D de la place (terrain, decors, modeles poses dans Workspace...).",
     inputSchema: {
       type: 'object',
       properties: {
@@ -319,8 +335,10 @@ export function placeTools(st: PlaceToolsState): { tools: ToolDef[]; finish(): P
         const head = r.status === 'resumed' ? `Tu reprends ta place en test « ${label} » : elle est de nouveau en travail, dans l'etat ou tu l'avais laissee`
           : r.status === 'already-leased' ? `Tu as deja la place de test « ${label} »`
           : `Place de test « ${label} »${slot ? ` (${slot})` : ''} reservee, partie de ${from}${r.status === 'publishing' ? " (Roblox finit de traiter la publication : si Studio n'affiche pas la bonne version, rouvre-la dans une minute)" : ''}`
-        st.ctx.event('info', `Place de test : ${label} (place ${placeId})`)
-        return text(`${head}.\nPlace ${placeId}, univers ${universeId}. ${studio}\nQuand tu as fini : test_place(action="release", test=true) pour la faire tester a l'utilisateur, ou test=false pour la rendre.${r.source === 'template' || r.status !== 'published' ? '' : "\nSi tu modifies l'environnement 3D, appelle test_place(action=\"mark_3d\")."}`)
+        const skipped = Array.isArray(r.skipped) ? r.skipped.slice(0, 10).map((x) => s(x, 60)).filter(Boolean) : []
+        const skipNote = skipped.length ? ` (${skipped.join(', ')} : refusee${skipped.length > 1 ? 's' : ''} par Roblox, un Studio y est encore ouvert ; une autre place a ete prise)` : ''
+        st.ctx.event('info', `Place de test : ${label} (place ${placeId})${skipNote}`)
+        return text(`${head}${skipNote}.\nPlace ${placeId}, univers ${universeId}. ${studio}\nQuand tu as fini : test_place(action="release", test=true) pour la faire tester a l'utilisateur, ou test=false pour la rendre.${r.source === 'template' || r.status !== 'published' ? '' : "\nSi tu modifies l'environnement 3D, appelle test_place(action=\"mark_3d\")."}`)
       }
 
       if (args.action === 'release') return release(args.test === true ? 'testing' : 'available')
@@ -334,18 +352,19 @@ export function placeTools(st: PlaceToolsState): { tools: ToolDef[]; finish(): P
       if (args.action === 'restart') {
         if (!working) return text("Aucune place de test reservee : appelle d'abord test_place(action=\"lease\").", true)
         if (!st.studio) return text("Studio n'est pas disponible sur ce Worker.", true)
+        const saved = await saveWorking('avant relance')
         st.ctx.event('info', `Relance de Studio sur ${working.label}…`)
         await stopSync()
         const closed = await closeStudio()
-        if (!closed.ok) return text(`${closed.note} Studio n'a pas ete relance ; reessaie dans une minute, ou previens l'utilisateur.`, true)
+        if (!closed.ok) return text(`${saved.note} ${closed.note} Studio n'a pas ete relance ; reessaie dans une minute, ou previens l'utilisateur.`.trim(), true)
         const o = await openStudio()
-        if ('error' in o) return text(`${closed.note}\nStudio n'a pas pu etre rouvert : ${o.error} La place reste a toi : rappelle test_place(action="restart").`, true)
-        return text(`${closed.note}\nStudio relance sur la place ${working.placeId}, dans l'etat de sa DERNIERE SAUVEGARDE (ce qui n'etait pas sauvegarde est perdu). ${o.note}`)
+        if ('error' in o) return text(`${saved.note} ${closed.note}\nStudio n'a pas pu etre rouvert : ${o.error} La place reste a toi : rappelle test_place(action="restart").`.trim(), true)
+        return text(`${saved.note ? `${saved.note} ` : ''}${closed.note}\nStudio relance sur la place ${working.placeId}, dans l'etat de sa DERNIERE SAUVEGARDE${saved.ok ? '' : ' (la sauvegarde avant relance a echoue : ce qui n\'etait pas sauvegarde est perdu)'}. ${o.note}`)
       }
 
       if (args.action === 'mark_3d') {
         try { await st.api.mark3d() } catch (e) { return text(`Impossible : ${msg(e)}`, true) }
-        return text(`Ce chat est marque « Modifications 3D » : a la liberation de la place, son etat sera sauvegarde dans ${templateRel(working?.slot ?? null)} sur ta branche. Sauvegarde la place dans Studio (Ctrl+S ou save_place) avant de la liberer.`)
+        return text(`Ce chat est marque « Modifications 3D » : a la liberation de la place, son etat sera sauvegarde dans ${templateRel(working?.slot ?? null)} sur ta branche. C'est la DERNIERE SAUVEGARDE qui compte : la liberation sauvegarde d'office, et sauvegarde toi-meme (studio_save_place) apres chaque etape importante.`)
       }
       if (args.action === 'develop_propose') return developPropose(s(args.title, 120).replace(/\s+/g, ' ').trim(), typeof args.script === 'string' ? args.script : '')
       if (args.action === 'develop_apply') {
@@ -364,7 +383,7 @@ export function placeTools(st: PlaceToolsState): { tools: ToolDef[]; finish(): P
     async finish() {
       if (!working || !st.api) return
       st.ctx.event('info', `Fin du tour : liberation de la place de test ${working.label}…`)
-      const r = await release('available')
+      const r = await release('available', { mustSave: false })
       if (r.isError) { st.ctx.event('warn', (r.content[0] as { text: string }).text.slice(0, 300)); await stopSync() }
     },
   }

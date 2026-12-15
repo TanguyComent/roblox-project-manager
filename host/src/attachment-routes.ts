@@ -10,6 +10,7 @@ import { autoPublishOf, publishImages, targetForProject, type PublishResult } fr
 import type { RobloxClient } from './roblox.ts'
 import type { Db } from './db.ts'
 import { findWorkerByToken } from './workers.ts'
+import { addToLibrary, getGenerated } from './generated.ts'
 
 export function attachmentRoutes(app: Hono<Env>, ctx: { db: Db; roblox: RobloxClient }) {
   const { db, roblox } = ctx
@@ -61,13 +62,22 @@ export function attachmentRoutes(app: Hono<Env>, ctx: { db: Db; roblox: RobloxCl
     const auto = autoPublishOf(db, worker.user_id)
     const results: (PublishResult | { id: string; status: 'needs-confirmation'; reference: null; error: null })[] = []
     const go: string[] = []
+    // une image GENEREE par une IA (rbxlib://<id de l'image generee>) est publiee librement : ajoutee d'office a la bibliotheque, puis publiee ;
+    // le resultat garde l'identifiant demande, pour que le Worker remplace la bonne reference
+    const asked = new Map<string, string>() // identifiant dans la bibliotheque -> identifiant demande
     for (const id of ids) {
-      const row = db.prepare("SELECT source FROM library_images WHERE id = ? AND user_id = ?").get(id, worker.user_id) as { source: string } | undefined
-      if (!row) results.push({ id, status: 'failed', reference: null, error: 'Image introuvable.' })
-      else if (!auto || row.source === 'generated') results.push({ id, status: 'needs-confirmation', reference: null, error: null })
-      else go.push(id)
+      let libId: string | null = (db.prepare('SELECT id FROM library_images WHERE id = ? AND user_id = ?').get(id, worker.user_id) as { id: string } | undefined)?.id ?? null
+      if (!libId) {
+        const g = getGenerated(db, worker.user_id, id)
+        if (g) {
+          try { libId = g.library_id ?? addToLibrary(db, worker.user_id, id).image.id } catch (e) { results.push({ id, status: 'failed', reference: null, error: e instanceof Error ? e.message : 'Ajout a la bibliotheque impossible.' }); continue }
+        }
+      }
+      if (!libId) results.push({ id, status: 'failed', reference: null, error: 'Image introuvable.' })
+      else if (!auto) results.push({ id, status: 'needs-confirmation', reference: null, error: null })
+      else { go.push(libId); asked.set(libId, id) }
     }
-    if (go.length) results.push(...await publishImages(db, roblox, worker.user_id, go, target, `chat ${chat.id}`))
+    if (go.length) results.push(...(await publishImages(db, roblox, worker.user_id, go, target, `chat ${chat.id}`)).map((r) => ({ ...r, id: asked.get(r.id) ?? r.id })))
     return c.json({ results })
   })
 

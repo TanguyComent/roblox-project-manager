@@ -5,7 +5,7 @@
 // l'operation jusqu'a son terme. Qui declenche : l'utilisateur (boutons de la fenetre du modele) ou l'IA d'un chat (outil model_publish, voir models-routes.ts).
 import type { Db } from './db.ts'
 import { referenceOfAsset, type PublishTarget } from './library-publish.ts'
-import { getModel, listAnimationRows, readAnimation, readFbx, readModel, type AnimationRow, type ModelRow } from './models.ts'
+import { getModel, listAnimationRows, readAnimation, readAnimationRbxmx, readFbx, readModel, type AnimationRow, type ModelRow } from './models.ts'
 import { listTextures, readTexture, type TextureRow } from './model-textures.ts'
 import { canUploadAssets, getAccount, usableKey } from './roblox-accounts.ts'
 import { RobloxError, type RobloxClient } from './roblox.ts'
@@ -52,6 +52,12 @@ async function pollOne(db: Db, client: Client, userId: number, table: Table, kin
   } catch (e) { return e instanceof RobloxError && e.status >= 500 ? result(kind, name, row.id, 'publishing') : fail(db, table, kind, name, row.id, e instanceof Error ? e.message : 'erreur Roblox') }
 }
 
+/** Le fichier importe pour une animation : sa KeyframeSequence (R15 : poses de structure de poids 0) si elle existe, sinon son FBX. */
+function animationFile(id: string): Pick<Item, 'data' | 'contentType' | 'fileName'> {
+  const rbxmx = readAnimationRbxmx(id)
+  return rbxmx ? { data: rbxmx, contentType: 'model/x-rbxm', fileName: 'animation.rbxmx' } : { data: readAnimation(id), contentType: 'model/fbx', fileName: 'animation.fbx' }
+}
+
 interface Item { table: Table; kind: PartResult['kind']; name: string; id: string; assetType: 'Model' | 'Animation' | 'Image'; assetName: string; description: string; data: Buffer | null; contentType: string; fileName: string }
 
 const items = (db: Db, m: ModelRow, rows: AnimationRow[], want: WantedParts, textures: TextureRow[] = []): { items: Item[]; missing: PartResult[] } => {
@@ -66,7 +72,7 @@ const items = (db: Db, m: ModelRow, rows: AnimationRow[], want: WantedParts, tex
   for (const name of names) {
     const r = rows.find((x) => x.name === name)
     if (!r) { missing.push(result('animation', name, '', 'failed', null, `Animation « ${name} » introuvable pour ce modele (pas de fichier FBX pour Roblox).`)); continue }
-    out.push({ table: 'model_animations', kind: 'animation', name, id: r.id, assetType: 'Animation', assetName: `${m.title} - ${name}`, description: `Animation « ${name} » du modele « ${m.title} »`, data: readAnimation(r.id), contentType: 'model/fbx', fileName: 'animation.fbx' })
+    out.push({ table: 'model_animations', kind: 'animation', name, id: r.id, assetType: 'Animation', assetName: `${m.title} - ${name}`, description: `Animation « ${name} » du modele « ${m.title} »`, ...animationFile(r.id) })
   }
   for (const name of [...new Set(want.textures ?? [])]) {
     const t = textures.find((x) => x.name.toLowerCase() === name.toLowerCase())
@@ -85,6 +91,7 @@ export async function publishModelParts(db: Db, client: Client, userId: number, 
   const sleep = opts.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)))
   const m = getModel(db, userId, modelId)
   if (!m) return [result('mesh', '', modelId, 'failed', null, 'Modele introuvable.')]
+  if (m.proposal_of) return [result('mesh', '', modelId, 'failed', null, "Modification en attente de validation : l'utilisateur doit la valider dans le chat avant tout import sur Roblox.")]
   const { items: todo, missing } = items(db, m, listAnimationRows(db, modelId), want, listTextures(db, modelId))
   const results: PartResult[] = [...missing]
   let creds: ReturnType<typeof keyOf> | null = null

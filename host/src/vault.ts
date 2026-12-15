@@ -1,6 +1,7 @@
 // Contexte du projet (« vault ») : la memoire des notes d'un projet, partagee par tous ses chats IA. Le HOST en est la source de verite (table project_notes).
 //
-// Quatre sortes de notes : MECANIQUES (ce que fait le jeu, leur etat, les decisions), ARTISTIQUE, TECHNIQUE, SUIVI (fait / en cours / plus tard). Pas d'index du code : chaque note de mecanique
+// Quatre sortes de notes : MECANIQUES (ce que fait le jeu, les decisions), ARTISTIQUE, TECHNIQUE, SUIVI. L'AVANCEMENT du projet est une note a part (« Avancement », tenue
+// par l'IA avec l'outil progress_update) : une simple liste fait / en cours / a faire, un nom court par element, sans aucun detail d'implementation. Pas d'index du code : chaque note de mecanique
 // garde une liste « Fichiers clés » alimentee toute seule (fichiers modifies par l'IA pendant les tours ou la note a servi).
 //
 // L'IA voit d'abord les TITRES (une ligne de resume chacun) et ne lit une note que si elle sert a sa decision. Une note perimee est pire que pas de note : les notes sont COURTES
@@ -13,10 +14,11 @@ export const KIND_LABEL: Record<NoteKind, string> = { mechanic: 'Mecaniques', ar
 export const KIND_SINGULAR: Record<NoteKind, string> = { mechanic: 'Mecanique', art: 'Artistique', tech: 'Technique', tracking: 'Suivi' }
 export const isKind = (v: unknown): v is NoteKind => typeof v === 'string' && (NOTE_KINDS as readonly string[]).includes(v)
 
-export const LIMITS = { notes: 200, title: 60, aliases: 200, summary: 160, body: 2000, keyFiles: 12, journalLines: 30, line: 300, pinnedBody: 1500, pinnedTotal: 3000 }
+export const LIMITS = { notes: 200, title: 60, aliases: 200, summary: 160, body: 2000, keyFiles: 12, line: 300, pinnedBody: 1500, pinnedTotal: 3000, progressItems: 60, progressName: 80 }
 /** Les notes de fond ne sont jamais reecrites par l'IA : elle y ajoute des lignes datees. */
 const APPEND_ONLY_KINDS: NoteKind[] = ['art', 'tech']
-export const JOURNAL_TITLE = 'Journal'
+/** La note d'avancement (note « systeme ») : une liste, jamais un historique. */
+export const PROGRESS_TITLE = 'Avancement'
 
 export interface KeyFile { path: string; stale?: boolean }
 export interface NoteRow {
@@ -88,7 +90,12 @@ export function saveNoteByUser(db: Db, userId: number, projectId: number, id: nu
   if (!owns(db, userId, projectId)) throw new VaultError('Projet introuvable.', 404)
   const old = id === null ? undefined : getNote(db, userId, projectId, id)
   if (id !== null && !old) throw new VaultError('Note introuvable.', 404)
-  if (old?.system) throw new VaultError('Le journal est tenu automatiquement : il ne se modifie pas a la main.', 409)
+  if (old?.system) {
+    // l'avancement se modifie a la main, mais reste une liste : chaque ligne devient un element (titre, type et resume fixes)
+    const items = parseProgress(cleanBody(m.body))
+    db.prepare("UPDATE project_notes SET body = ?, updated_at = ?, updated_by = 'toi' WHERE id = ?").run(progressBody(items), Date.now(), old.id)
+    return getNote(db, userId, projectId, old.id)!
+  }
   const pinned = m.pinned === true
   const f = fields(m, old, pinned ? LIMITS.pinnedBody : LIMITS.body)
   const clash = findByTitle(db, userId, projectId, f.title)
@@ -142,12 +149,13 @@ export interface AiWriteResult { note: NoteRow; status: 'created' | 'updated' | 
 
 /**
  * Ecriture d'une note par l'IA d'un chat. Regles : une note neuve est creee telle quelle ; une note de MECANIQUE ou de SUIVI non verrouillee peut etre remplacee ou completee ;
- * une note de fond (art, technique), une note verrouillee (modifiee a la main) ou le journal ne recoit que des LIGNES DATEES (jamais de reecriture).
+ * une note de fond (art, technique) ou une note verrouillee (modifiee a la main) ne recoit que des LIGNES DATEES (jamais de reecriture) ; l'avancement passe par updateProgress.
  */
 export function writeNoteByAi(db: Db, userId: number, projectId: number, w: AiWrite): AiWriteResult {
   if (!owns(db, userId, projectId)) throw new VaultError('Projet introuvable.', 404)
   const old = w.id ? getNote(db, userId, projectId, Number(w.id)) : typeof w.title === 'string' && w.title.trim() ? findByTitle(db, userId, projectId, w.title) : undefined
   if (w.id && !old) throw new VaultError('Note introuvable : cherche-la avec vault_search.', 404)
+  if (old?.system) throw new VaultError("L'avancement se tient avec l'outil progress_update (fait / en cours / a faire), pas avec vault_write.", 409)
   const now = Date.now()
   if (!old) {
     const f = fields(w)
@@ -157,14 +165,14 @@ export function writeNoteByAi(db: Db, userId: number, projectId: number, w: AiWr
     const r = db.prepare('INSERT INTO project_notes (project_id, kind, title, aliases, summary, body, created_at, updated_at, updated_by) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)').run(projectId, f.kind, f.title, f.aliases, f.summary, f.body, now, now, w.by.slice(0, 40))
     return { note: getNote(db, userId, projectId, Number(r.lastInsertRowid))!, status: 'created', message: 'Note creee.' }
   }
-  const appendOnly = old.system === 1 || old.locked === 1 || APPEND_ONLY_KINDS.includes(old.kind)
+  const appendOnly = old.locked === 1 || APPEND_ONLY_KINDS.includes(old.kind)
   const mode = w.mode === 'append' || appendOnly ? 'append' : 'replace'
   const text = oneLine(w.body, LIMITS.line)
   if (mode === 'append') {
     if (!text) throw new VaultError('Rien a ajouter : donne le texte de la ligne dans `body`.')
     const body = trimDated(`${old.body}${old.body ? '\n' : ''}- ${day(now)} : ${text}`, old.pinned ? LIMITS.pinnedBody : LIMITS.body)
     db.prepare('UPDATE project_notes SET body = ?, updated_at = ?, updated_by = ? WHERE id = ?').run(body, now, w.by.slice(0, 40), old.id)
-    const why = old.locked === 1 ? 'note modifiee a la main : ligne datee ajoutee, texte inchange' : old.system === 1 ? 'journal' : APPEND_ONLY_KINDS.includes(old.kind) ? 'note de fond : ligne datee ajoutee, texte inchange' : ''
+    const why = old.locked === 1 ? 'note modifiee a la main : ligne datee ajoutee, texte inchange' : APPEND_ONLY_KINDS.includes(old.kind) ? 'note de fond : ligne datee ajoutee, texte inchange' : ''
     return { note: getNote(db, userId, projectId, old.id)!, status: 'appended', message: `Ligne ajoutee${why ? ` (${why})` : ''}.` }
   }
   const f = fields({ ...w, kind: old.kind, title: old.title }, old, old.pinned ? LIMITS.pinnedBody : LIMITS.body)
@@ -175,23 +183,79 @@ export function writeNoteByAi(db: Db, userId: number, projectId: number, w: AiWr
   return { note: getNote(db, userId, projectId, old.id)!, status: 'updated', message: 'Note mise a jour.' }
 }
 
-// --- journal et fichiers cles (alimentes par le Worker, sans travail pour l'IA) --------------------------------------------------------------------
+// --- avancement : fait / en cours / a faire (tenu par l'IA avec progress_update, modifiable a la main) ----------------------------------------
 
-/** Une ligne au journal du projet (note automatique « Journal », du suivi) ; les plus anciennes partent au-dela de 30 lignes. */
-export function appendJournal(db: Db, userId: number, projectId: number, text: string, now = Date.now()): void {
-  if (!owns(db, userId, projectId)) return
-  const line = `- ${day(now)} : ${oneLine(text, LIMITS.line)}`
-  if (line.length < 16) return
-  const row = db.prepare("SELECT id, body FROM project_notes WHERE project_id = ? AND system = 1 AND lower(title) = lower(?)").get(projectId, JOURNAL_TITLE) as { id: number; body: string } | undefined
-  if (!row) {
-    db.prepare("INSERT INTO project_notes (project_id, kind, title, summary, body, system, locked, created_at, updated_at, updated_by) VALUES (?, 'tracking', ?, 'Journal automatique : ce qui a ete fait dans les chats', ?, 1, 1, ?, ?, 'auto')").run(projectId, JOURNAL_TITLE, line, now, now)
-    return
+export const PROGRESS_STATUSES = ['done', 'doing', 'todo'] as const
+export type ProgressStatus = (typeof PROGRESS_STATUSES)[number]
+export interface ProgressItem { name: string; status: ProgressStatus }
+const MARK: Record<ProgressStatus, string> = { doing: '~', todo: ' ', done: 'x' }
+const ORDER: ProgressStatus[] = ['doing', 'todo', 'done']
+export const PROGRESS_LABEL: Record<ProgressStatus, string> = { doing: 'En cours', todo: 'A faire', done: 'Fait' }
+const itemKey = (name: string) => norm(name).replace(/[^a-z0-9]+/g, ' ').trim()
+
+/** Lit la liste : une ligne `- [x] nom` (fait), `- [~] nom` (en cours), `- [ ] nom` ou `- nom` (a faire) ; sans doublon, 60 elements au plus. */
+export function parseProgress(body: string): ProgressItem[] {
+  const out: ProgressItem[] = []
+  for (const raw of body.split('\n')) {
+    const m = /^\s*(?:[-*+]\s*)?(?:\[([ xX~])\]\s*)?(.*)$/.exec(raw)
+    const name = oneLine(m?.[2] ?? '', LIMITS.progressName)
+    if (!name || /^#|^(en cours|a faire|à faire|fait)\s*:?$/i.test(name)) continue
+    const mark = (m?.[1] ?? ' ').toLowerCase()
+    const status: ProgressStatus = mark === 'x' ? 'done' : mark === '~' ? 'doing' : 'todo'
+    const k = itemKey(name)
+    if (!k || out.some((i) => itemKey(i.name) === k)) continue
+    out.push({ name, status })
+    if (out.length >= LIMITS.progressItems) break
   }
-  const lines = [...row.body.split('\n').filter(Boolean), line].slice(-LIMITS.journalLines)
-  let body = lines.join('\n')
-  while (body.length > LIMITS.body && lines.length > 1) { lines.shift(); body = lines.join('\n') }
-  db.prepare("UPDATE project_notes SET body = ?, updated_at = ?, updated_by = 'auto' WHERE id = ?").run(body, now, row.id)
+  return out
 }
+export function progressBody(items: ProgressItem[]): string {
+  return ORDER.flatMap((st) => items.filter((i) => i.status === st).map((i) => `- [${MARK[st]}] ${i.name}`)).join('\n')
+}
+
+function progressNote(db: Db, projectId: number): NoteRow | undefined {
+  return db.prepare(`SELECT ${COLS} FROM project_notes n WHERE n.project_id = ? AND n.system = 1 AND lower(n.title) = lower(?)`).get(projectId, PROGRESS_TITLE) as unknown as NoteRow | undefined
+}
+/** Cree la note d'avancement (vide) si elle n'existe pas, pour que l'utilisateur puisse la remplir lui-meme. */
+export function ensureProgressNote(db: Db, userId: number, projectId: number, now = Date.now()): void {
+  if (!owns(db, userId, projectId) || progressNote(db, projectId)) return
+  db.prepare("INSERT INTO project_notes (project_id, kind, title, summary, body, system, locked, created_at, updated_at, updated_by) VALUES (?, 'tracking', ?, 'Ce qui est fait, en cours et a faire', '', 1, 1, ?, ?, 'auto')").run(projectId, PROGRESS_TITLE, now, now)
+}
+export function getProgress(db: Db, userId: number, projectId: number): ProgressItem[] {
+  if (!owns(db, userId, projectId)) return []
+  const n = progressNote(db, projectId)
+  return n ? parseProgress(n.body) : []
+}
+
+export interface ProgressChange { name?: unknown; status?: unknown }
+/**
+ * Change le statut d'elements de l'avancement (ajoute ceux qui n'y sont pas ; status « remove » retire). Le nom est retrouve sans tenir compte
+ * des majuscules, accents et ponctuation. Renvoie la liste a jour.
+ */
+export function updateProgress(db: Db, userId: number, projectId: number, changes: ProgressChange[], by: string, now = Date.now()): ProgressItem[] {
+  if (!owns(db, userId, projectId)) throw new VaultError('Projet introuvable.', 404)
+  if (!changes.length) throw new VaultError('Rien a changer : donne au moins un element (name, status).')
+  const old = progressNote(db, projectId)
+  const items = old ? parseProgress(old.body) : []
+  for (const c of changes.slice(0, 30)) {
+    const name = oneLine(c.name, LIMITS.progressName + 40)
+    if (!name) throw new VaultError('Chaque element a besoin d\'un nom (`name`).')
+    if (name.length > LIMITS.progressName) throw new VaultError(`Nom trop long (« ${name.slice(0, 40)}… ») : ${LIMITS.progressName} caracteres au plus. Un element est une FONCTIONNALITE (« Combat : combos »), pas un detail d'implementation.`)
+    const status = c.status === 'remove' ? 'remove' : (PROGRESS_STATUSES as readonly unknown[]).includes(c.status) ? (c.status as ProgressStatus) : null
+    if (!status) throw new VaultError(`Statut inconnu pour « ${name} » : done, doing, todo ou remove.`)
+    const i = items.findIndex((x) => itemKey(x.name) === itemKey(name))
+    if (status === 'remove') { if (i >= 0) items.splice(i, 1); continue }
+    if (i >= 0) items[i] = { name, status }
+    else if (items.length >= LIMITS.progressItems) throw new VaultError(`L'avancement a deja ${LIMITS.progressItems} elements : regroupe ou retire des elements faits depuis longtemps.`, 413)
+    else items.push({ name, status })
+  }
+  const body = progressBody(items)
+  if (old) db.prepare('UPDATE project_notes SET body = ?, updated_at = ?, updated_by = ? WHERE id = ?').run(body, now, by.slice(0, 40), old.id)
+  else db.prepare("INSERT INTO project_notes (project_id, kind, title, summary, body, system, locked, created_at, updated_at, updated_by) VALUES (?, 'tracking', ?, 'Ce qui est fait, en cours et a faire', ?, 1, 1, ?, ?, ?)").run(projectId, PROGRESS_TITLE, body, now, now, by.slice(0, 40))
+  return items
+}
+
+// --- fichiers cles (alimentes par le Worker, sans travail pour l'IA) ---------------------------------------------------------------------------
 
 const cleanPath = (p: unknown) => (typeof p === 'string' ? p.replace(/\\/g, '/').replace(/^\.?\//, '').trim() : '')
 const SAFE_PATH = /^[\w@.+ /()[\]-]{1,200}$/
@@ -270,14 +334,12 @@ export function pinnedText(notes: NoteRow[]): { text: string; count: number } {
   return { text: pinned.map((n) => `### ${n.title}\n${n.body}`).join('\n\n').slice(0, LIMITS.pinnedTotal + 200), count: pinned.length }
 }
 
-/** L'etat du suivi, donne une fois au debut d'un chat : notes de suivi (une ligne chacune) et dernieres lignes du journal. */
-export function stateText(notes: NoteRow[], maxChars = 1800): string {
-  const lines: string[] = []
-  for (const n of notes.filter((x) => x.kind === 'tracking' && !x.system)) lines.push(`- ${n.title} — ${n.summary || '(sans resume)'}`.slice(0, 260))
-  const journal = notes.find((n) => n.system === 1)
-  const recent = journal ? journal.body.split('\n').filter(Boolean).slice(-8) : []
-  if (recent.length) lines.push('Derniers travaux :', ...recent)
-  const out = lines.join('\n')
+/** L'avancement, donne une fois au debut d'un chat : trois listes de noms, rien d'autre. */
+export function stateText(notes: NoteRow[], maxChars = 2400): string {
+  const n = notes.find((x) => x.system === 1 && x.title.toLowerCase() === PROGRESS_TITLE.toLowerCase())
+  const items = n ? parseProgress(n.body) : []
+  if (!items.length) return ''
+  const out = ORDER.flatMap((st) => { const l = items.filter((i) => i.status === st); return l.length ? [`${PROGRESS_LABEL[st]} : ${l.map((i) => i.name).join(' ; ')}`] : [] }).join('\n')
   return out.length > maxChars ? out.slice(0, maxChars - 1) + '…' : out
 }
 
@@ -293,7 +355,7 @@ export interface GraphEdge { source: number; target: number; type: 'link' | 'fil
 const WIKILINK = /\[\[([^[\]\n|]{1,80})(?:\|[^[\]\n]{0,80})?\]\]/g
 export const MAX_EDGES = 800
 
-/** Les liens entre les notes : [[Titre]] ou [[mot-cle]] dans le resume ou le texte (comme dans Obsidian), et fichiers cles partages (au plus 6 notes par fichier). Le journal n'en fait pas partie. */
+/** Les liens entre les notes : [[Titre]] ou [[mot-cle]] dans le resume ou le texte (comme dans Obsidian), et fichiers cles partages (au plus 6 notes par fichier). L'avancement n'en fait pas partie. */
 export function noteGraph(all: NoteRow[], images?: Map<number, ImageView[]>): { nodes: GraphNode[]; edges: GraphEdge[] } {
   const notes = all.filter((n) => !n.system)
   const byName = new Map<string, number>()

@@ -61,7 +61,9 @@ test('bibliotheque dans un chat : selecteur, copie en piece jointe, payload du W
   let list = await get(`${base}/library-picker?type=images&q=bouclier`)
   assert.deepEqual(list.items.map((i) => i.id), [img.id])
   assert.equal(list.items[0].thumb, `/library/${img.id}/file`)
-  assert.equal((await get(`${base}/library-picker?type=images`)).items.length, 2)
+  c.db.prepare('UPDATE library_images SET created_at = ? WHERE id = ?').run(1000, img.id)
+  c.db.prepare('UPDATE library_images SET created_at = ? WHERE id = ?').run(2000, other.id)
+  assert.deepEqual((await get(`${base}/library-picker?type=images`)).items.map((i) => i.id), [other.id, img.id], 'la plus recente d abord')
   list = await get(`${base}/library-picker?type=models&q=cheval`)
   assert.deepEqual(list.items.map((i) => [i.id, i.title]), [[model.id, 'Chevalier']])
 

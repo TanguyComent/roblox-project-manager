@@ -205,6 +205,26 @@ test('import sur Roblox : maillage = Model (FBX, groupe du projet), animation = 
   assert.deepEqual([nope[0].status, /introuvable/.test(nope[0].error!)], ['failed', true])
 })
 
+test('animation R15 : sa KeyframeSequence (.rbxmx) est importee a la place du FBX ; un .rbxmx avec autre chose que des poses est refuse', async () => {
+  const t = await setup({ group: true })
+  const m = t.robot()
+  const ks = Buffer.from('<roblox version="4"><Item class="KeyframeSequence" referent="RBX0"><Properties><string name="Name">Coup</string></Properties><Item class="Keyframe" referent="RBX1"><Properties></Properties><Item class="Pose" referent="RBX2"><Properties></Properties></Item></Item></Item></roblox>')
+  assert.equal(addAnimation(t.c.db, t.userId, m.id, { name: 'Coup', duration: 0.5, fps: 30, fbx: fbx('coup'), rbxmx: ks }), 'added')
+  assert.throws(() => addAnimation(t.c.db, t.userId, m.id, { name: 'X', duration: 1, fps: 24, fbx: fbx(), rbxmx: Buffer.from(ks.toString().replace('class="Pose"', 'class="Script"')) }), /objet interdit/)
+  assert.throws(() => addAnimation(t.c.db, t.userId, m.id, { name: 'X', duration: 1, fps: 24, fbx: fbx(), rbxmx: Buffer.from('<roblox><Item class="Model">') }), /KeyframeSequence/)
+  // par le Worker (base64) ; une valeur illisible est refusee (brouillon : un modele de la bibliotheque passe par une proposition)
+  t.c.db.prepare('UPDATE models SET in_library = 0 WHERE id = ?').run(m.id)
+  assert.equal((await t.wpost('/api/worker/models/animations', { jobId: t.job, modelId: m.id, name: 'Garde', duration: 1, fps: 30, fbx: fbx('g').toString('base64'), rbxmx: ks.toString('base64') })).status, 200)
+  assert.equal((await t.wpost('/api/worker/models/animations', { jobId: t.job, modelId: m.id, name: 'Y', duration: 1, fps: 30, fbx: fbx('y').toString('base64'), rbxmx: 42 })).status, 400)
+  const target = { accountId: t.accountId, creator: { groupId: '99' }, owner: 'group:99' }
+  await publishModelParts(t.c.db, t.roblox as never, t.userId, m.id, { mesh: false, animations: ['Coup', 'Garde'] }, target, 'test', { sleep: async () => {} })
+  for (const u of t.roblox.uploads) {
+    assert.deepEqual([u.up.type, u.up.contentType, u.up.fileName], ['Animation', 'model/x-rbxm', 'animation.rbxmx'])
+    assert.deepEqual(u.up.data, ks)
+  }
+  assert.equal(t.roblox.uploads.length, 2)
+})
+
 test('import sur Roblox : moderation en cours puis suivie a l ouverture de la fenetre ; refus et echec d envoi enregistres ; GLB si pas de FBX', async () => {
   const t = await setup({ roblox: fakeAssets((op, n) => (op === 'op1' ? (n < 3 ? { done: false, assetId: null, moderation: 'unknown', error: null } : { done: true, assetId: '4242', moderation: 'approved', error: null }) : { done: true, assetId: '7', moderation: 'rejected', error: null })) })
   const m = t.robot()
@@ -287,4 +307,100 @@ test('routes : import manuel (compte au choix), fenetre du modele avec ses bouto
   assert.equal((await t.wpost('/api/worker/model-publish', { modelId: '0'.repeat(32), mesh: true })).status, 404)
   assert.equal((await t.wpost('/api/worker/model-publish', { modelId: m.id })).status, 400)
   assert.equal((await t.c.app.request(`${ORIGIN}/api/worker/model-search`, { headers: { authorization: 'Bearer faux' } })).status, 403)
+})
+
+const BLEND = (tag = 'b') => Buffer.concat([Buffer.from('BLENDER-v405RENDH'), Buffer.alloc(40, 2), Buffer.from(tag)])
+
+test('modification proposee : une IA ne change un modele de la bibliotheque qu\'apres validation ; perimee si le modele a change ; refusable', async () => {
+  const t = await setup()
+  const robot = t.robot({ blend: BLEND('v1') })
+  await addAnimation(t.c.db, t.userId, robot.id, { name: 'Wave', duration: 1.5, fps: 24, fbx: fbx('wave') })
+  const before = getModel(t.c.db, t.userId, robot.id)!
+  const body = { jobId: t.job, n: 0, title: 'Autre titre', glb: glb(anim('Wave', 'Dance'), 'v2').toString('base64'), thumb: null, fbx: fbx('mesh2').toString('base64'), rig: RIG, script: 'rig()  # danse', blender: '5.3.1', modelId: robot.id, blend: BLEND('v2').toString('base64') }
+  const r = await t.wpost('/api/worker/models', body)
+  assert.equal(r.status, 200)
+  const { id } = (await r.json()) as { id: string }
+  assert.notEqual(id, robot.id, 'une proposition a part')
+  const p = getModel(t.c.db, t.userId, id)!
+  assert.deepEqual([p.in_library, p.proposal_of, p.proposal_base, p.title, p.script, p.blend_size], [0, robot.id, before.sha256, 'Robot', 'rig()  # danse', BLEND('v2').length])
+  const same = getModel(t.c.db, t.userId, robot.id)!
+  assert.deepEqual([same.sha256, same.script, same.blend_size], [before.sha256, 'rig()', BLEND('v1').length], 'le modele de la bibliotheque ne change pas')
+  assert.equal(modelsForJobs(t.c.db, [t.job]).get(t.job)?.[0]?.id, id, 'le chat montre la proposition')
+  // meme tache : la meme proposition est mise a jour
+  assert.deepEqual(await (await t.wpost('/api/worker/models', { ...body, script: 'rig()  # danse v2' })).json(), { id })
+  assert.equal(getModel(t.c.db, t.userId, id)!.script, 'rig()  # danse v2')
+  // animations : jamais directement sur le modele de la bibliotheque ; sur la proposition, oui
+  assert.equal((await t.wpost('/api/worker/models/animations', { jobId: t.job, modelId: robot.id, name: 'Dance', duration: 2, fps: 24, fbx: fbx('d').toString('base64') })).status, 409)
+  assert.deepEqual(await (await t.wpost('/api/worker/models/animations', { jobId: t.job, modelId: id, name: 'Dance', duration: 2, fps: 24, fbx: fbx('d').toString('base64') })).json(), { status: 'added' })
+  // pas d'import sur Roblox avant la validation
+  const held = (await (await t.wpost('/api/worker/model-publish', { modelId: id, animations: ['Dance'] })).json()) as { results: { status: string; error: string }[] }
+  assert.equal(held.results[0].status, 'failed')
+  assert.match(held.results[0].error, /en attente de validation/)
+  assert.equal(t.roblox.uploads.length, 0)
+  // l'IA voit la proposition et sa source .blend
+  const found = (await (await t.wget(`/api/worker/model-search?id=${id}`)).json()) as { models: { proposal_of: string; blend: boolean }[] }
+  assert.deepEqual([found.models[0].proposal_of, found.models[0].blend], [robot.id, true])
+  // fenetres : la proposition (valider / refuser), et le modele vise (modification en attente)
+  const info = async (mid: string) => ((await (await t.req('GET', `/models/${mid}/info`, { headers: { accept: 'application/json' } })).json()) as { html: string }).html
+  const pi = await info(id)
+  assert.match(pi, /Modification proposee/)
+  assert.match(pi, /Valider la modification/)
+  assert.match(pi, /« Robot »/)
+  assert.match(await info(robot.id), /1 modification proposee/)
+  // validation : le modele prend la nouvelle version et ses animations, la proposition disparait, le chat montre le modele
+  const ok = await t.form(`/models/${id}/add`, {})
+  assert.deepEqual(await ok.json(), { ok: true, id: robot.id })
+  const after = getModel(t.c.db, t.userId, robot.id)!
+  assert.deepEqual([after.script, after.blend_size, after.in_library, after.title], ['rig()  # danse v2', BLEND('v2').length, 1, 'Robot'])
+  assert.deepEqual(listAnimationRows(t.c.db, robot.id).map((a) => a.name).sort(), ['Dance', 'Wave'])
+  assert.equal(getModel(t.c.db, t.userId, id), undefined)
+  assert.equal(modelsForJobs(t.c.db, [t.job]).get(t.job)?.[0]?.id, robot.id)
+  assert.doesNotMatch(await info(robot.id), /modification proposee/)
+
+  // deux propositions faites sur la meme version : la seconde est perimee une fois la premiere validee
+  const job2 = t.c.hub.enqueue(t.userId, 'ai.chat', { chatId: t.chat.id }, { requires: [] })
+  const job3 = t.c.hub.enqueue(t.userId, 'ai.chat', { chatId: t.chat.id }, { requires: [] })
+  const wid = (t.c.db.prepare('SELECT worker_id FROM jobs WHERE id = ?').get(t.job) as { worker_id: number }).worker_id
+  markJobRunning(t.c.db, job2, wid)
+  markJobRunning(t.c.db, job3, wid)
+  const a = ((await (await t.wpost('/api/worker/models', { ...body, jobId: job2, glb: glb(anim('Wave'), 'a').toString('base64'), script: 'A' })).json()) as { id: string }).id
+  const b = ((await (await t.wpost('/api/worker/models', { ...body, jobId: job3, glb: glb(anim('Wave'), 'b').toString('base64'), script: 'B' })).json()) as { id: string }).id
+  assert.notEqual(a, b, 'une proposition par tache')
+  assert.equal((await t.form(`/models/${a}/add`, {})).status, 200)
+  const stale = await t.form(`/models/${b}/add`, {})
+  assert.equal(stale.status, 409)
+  assert.match(((await stale.json()) as { error: string }).error, /a change depuis/)
+  assert.equal(getModel(t.c.db, t.userId, robot.id)!.script, 'A')
+  // refuser = supprimer la proposition ; le modele ne bouge pas
+  assert.equal((await t.form(`/models/${b}/delete`, {})).status, 200)
+  assert.equal(getModel(t.c.db, t.userId, b), undefined)
+  assert.equal(getModel(t.c.db, t.userId, robot.id)!.script, 'A')
+  // squelette different : refuse des la proposition
+  assert.equal((await t.wpost('/api/worker/models', { ...body, rig: { bones: [{ name: 'Root', parent: null }] } })).status, 409)
+  // supprimer le modele supprime aussi ses propositions en attente
+  const c2 = ((await (await t.wpost('/api/worker/models', { ...body, jobId: job2, script: 'C' })).json()) as { id: string }).id
+  assert.equal(deleteModel(t.c.db, t.userId, robot.id), true)
+  assert.equal(getModel(t.c.db, t.userId, c2), undefined)
+})
+
+test('source .blend : gardee avec le modele, verifiee, telechargeable par le Worker d une tache en cours', async () => {
+  const t = await setup()
+  const body = { jobId: t.job, n: 0, title: 'Rig R15', glb: glb({}, 'r15').toString('base64'), thumb: null, fbx: fbx('r15').toString('base64'), rig: RIG, script: '', blender: '5.3.1', blend: BLEND().toString('base64') }
+  const r = await t.wpost('/api/worker/models', body)
+  assert.equal(r.status, 200)
+  const { id } = (await r.json()) as { id: string }
+  assert.equal(getModel(t.c.db, t.userId, id)!.blend_size, BLEND().length)
+  const dl = await t.wget(`/api/worker/models/${id}/file?jobId=${t.job}&kind=blend`)
+  assert.equal(dl.status, 200)
+  assert.deepEqual(Buffer.from(await dl.arrayBuffer()), BLEND())
+  assert.equal((await t.wget(`/api/worker/models/${id}/file?jobId=999&kind=blend`)).status, 403)
+  assert.equal((await t.wpost('/api/worker/models', { ...body, blend: Buffer.from('pas un fichier blend, du tout, vraiment pas').toString('base64') })).status, 400)
+  assert.equal((await t.wpost('/api/worker/models', { ...body, blend: '@@' })).status, 400)
+  // un modele sans .blend : 404 explicite
+  const plain = t.robot()
+  assert.equal((await t.wget(`/api/worker/models/${plain.id}/file?jobId=${t.job}&kind=blend`)).status, 404)
+  // supprime avec le modele
+  assert.equal(existsSync(join(config.dataDir, 'models', `${id}.blend`)), true)
+  deleteModel(t.c.db, t.userId, id)
+  assert.equal(existsSync(join(config.dataDir, 'models', `${id}.blend`)), false)
 })

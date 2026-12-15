@@ -50,7 +50,7 @@ export async function publishPlaceFile(client: Pick<Client, 'publishPlace' | 'ge
   return { status: 'publishing' }
 }
 
-const isBusy = (r: PlacePublishResult) => r.status === 'failed' && /server is busy/i.test(r.error)
+export const isBusy = (r: PlacePublishResult) => r.status === 'failed' && /server is busy/i.test(r.error)
 
 /**
  * Comme publishPlaceFile, mais pour une place dont on vient de FERMER Studio : Roblox met un moment a voir que la session Team Create est terminee

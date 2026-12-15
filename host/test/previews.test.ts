@@ -255,6 +255,46 @@ test('le chat affiche l\'apercu interactif dans un cadre isole, et la raison qua
   } finally { await t.close() }
 })
 
+test('pages rpm-page : affichees dans un cadre isole, servies sans origine ni reseau, proprietaire seulement', async () => {
+  const t = await setup()
+  try {
+    const chat = createChat(t.c.db, t.project.id, 'Palette')
+    const page = '<!doctype html><html><head><title>Palette &quot;chaude&quot; & co</title><style>div{background:#f80}</style></head><body><div>#FF8800</div></body></html>'
+    const text = ['Voici la palette :', '```rpm-page', page, '```', 'Exemple (pas une page) :', '```markdown', '```rpm-page', '<p>x</p>', '```', '```rpm-page', 'x'.repeat(41 * 1024), '```'].join('\n')
+    const w = createWorker(t.c.db, t.userId, 'PC2', null)
+    assert.ok(w.ok)
+    t.running.push(startWorker({ hostUrl: t.url, token: w.token, handlers: { 'ai.chat': aiWith(() => text, []) }, getCapabilities: () => ['git', 'claude'].map((id) => ({ id, label: id, version: null })) }))
+    await waitFor(() => t.c.hub.status(w.id) !== 'offline', 'worker en ligne')
+    await t.c.call('POST', `${t.base}/${chat.id}/messages`, { csrf: t.csrf, prompt: 'Propose une palette' })
+    await waitFor(() => listMessages(t.c.db, chat.id)[1].job_status === 'succeeded', 'reponse')
+    const mid = listMessages(t.c.db, chat.id)[1].id
+    const html = (await t.c.call('GET', `${t.base}/${chat.id}`)).text
+    const iframes = [...html.matchAll(/<iframe [^>]*>/g)].map((m) => m[0])
+    assert.equal(iframes.length, 1, 'une page affichee ; l exemple imbrique est du code, la page trop grosse est refusee')
+    assert.match(iframes[0], /sandbox="allow-scripts" /)
+    assert.doesNotMatch(iframes[0], /allow-same-origin/)
+    assert.match(iframes[0], new RegExp(`src="${t.base}/${chat.id}/messages/${mid}/pages/0"`))
+    assert.match(html, /<strong>Palette &quot;chaude&quot; &amp; co<\/strong>/, 'le titre vient de <title>, echappe')
+    assert.match(html, /non affichee : plus de 40 Ko/)
+    assert.ok(!html.includes('<div>#FF8800</div>'), 'le HTML de la page n est jamais dans la page du chat')
+
+    const r = await t.c.call('GET', `${t.base}/${chat.id}/messages/${mid}/pages/0`)
+    assert.equal(r.res.status, 200)
+    assert.match(r.text, /<div>#FF8800<\/div><script>\(function\(\)\{.*postMessage\(\{rpmPage:1,h:h\},'\*'\).*<\/script><\/body>/s, 'la hauteur est signalee au chat')
+    const csp = r.res.headers.get('content-security-policy')!
+    assert.match(csp, /sandbox allow-scripts$/)
+    assert.match(csp, /connect-src 'none'/)
+    assert.match(csp, /img-src data: blob:;/)
+    assert.equal(r.res.headers.get('x-frame-options'), null, 'le chat peut l afficher')
+    assert.equal((await t.c.call('GET', `${t.base}/${chat.id}/messages/${mid}/pages/1`)).res.status, 404, 'page trop grosse')
+    assert.equal((await t.c.call('GET', `${t.base}/${chat.id}/messages/${mid}/pages/2`)).res.status, 404)
+    assert.equal((await t.c.call('GET', `${t.base}/${chat.id}/messages/${listMessages(t.c.db, chat.id)[0].id}/pages/0`)).res.status, 404, 'message de l utilisateur')
+    const other = createChat(t.c.db, t.project.id, 'Autre')
+    assert.equal((await t.c.call('GET', `${t.base}/${other.id}/messages/${mid}/pages/0`)).res.status, 404, 'message d un autre chat')
+    assert.equal((await fetch(`${t.url}${t.base}/${chat.id}/messages/${mid}/pages/0`, { redirect: 'manual' })).status !== 200, true, 'sans session : rien')
+  } finally { await t.close() }
+})
+
 test('supprimer un chat supprime ses apercus (lignes et fichiers)', async () => {
   const t = await setup()
   try {

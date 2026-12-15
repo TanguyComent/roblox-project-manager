@@ -8,7 +8,8 @@
 //   @@commit                     git add / git commit dans le dossier de la branche
 //   @@show <story> [root]        ajoute un bloc rpm-ui a la reponse
 //   @@tool <nom> <json>          appelle n'importe quel outil du Worker avec ces arguments
-// Mots-cles : CRASH, SLOW, GARBAGE, ERROR (comme avant), MODIFIE (contenu du fichier d'essai).
+// Mots-cles : CRASH, SLOW, GARBAGE, ERROR (comme avant), MODIFIE (contenu du fichier d'essai), CTX=<n> (taille du contexte de l'agent principal ;
+// un sous-agent, plus gros, est ignore). Un prompt « [Relais automatique] » recoit un compte rendu de relais.
 import { execFileSync } from 'node:child_process'
 import { appendFileSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { dirname, isAbsolute, join } from 'node:path'
@@ -39,6 +40,11 @@ emit({ type: 'assistant', message: { content: [{ type: 'thinking', thinking: 'Je
 emit({ type: 'assistant', message: { content: [{ type: 'tool_use', id: 't1', name: 'Read', input: { file_path: process.cwd() + '/a.txt' } }] } })
 emit({ type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: 't1', content: 'un' }] } })
 emit({ type: 'assistant', message: { content: [{ type: 'text', text: 'Je vais ajouter un fichier.' }] } })
+const ctxSize = /CTX=(\d+)/.exec(user)
+if (ctxSize) {
+  emit({ type: 'assistant', parent_tool_use_id: null, message: { content: [{ type: 'text', text: 'Etape.' }], usage: { input_tokens: 10, cache_read_input_tokens: Number(ctxSize[1]) - 30, cache_creation_input_tokens: 20 } } })
+  emit({ type: 'assistant', parent_tool_use_id: 'agent1', message: { content: [{ type: 'text', text: 'Sous-agent.' }], usage: { input_tokens: 5, cache_read_input_tokens: 999_999 } } })
+}
 for (const [kw, subtype, msg] of [['MAXTURNS', 'error_max_turns', 'Reached maximum number of turns'], ['MAXBUDGET', 'error_max_budget_usd', 'Reached maximum budget']]) {
   if (user.includes(kw)) { flush(); console.log(JSON.stringify({ type: 'result', subtype, is_error: true, session_id: flag('--resume') ?? '11111111-2222-3333-4444-555555555555', total_cost_usd: 0.3, duration_ms: 10, num_turns: 3, errors: [msg] })); process.exit(user.includes('EXIT1') ? 1 : 0) }
 }
@@ -84,6 +90,7 @@ entry.dirs = dirs
 // Retour automatique : une story qui marche.
 let text = 'Fait : un fichier ajoute.'
 if (prompt.includes('[Retour automatique]')) text = 'Corrige.' + show('src/ok.story.tsx', 'sandbox')
+else if (prompt.includes('[Relais automatique]')) text = 'Compte rendu : combat du boss fait, reste les animations.'
 else text += blocks.join('')
 if (user.includes('MODIFIE')) text += ' (v2)'
 flush()
