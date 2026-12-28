@@ -44,12 +44,12 @@ function killTree(pid: number | undefined) {
  * Execute le script dans Blender (un processus par modele, dossier de travail dedie) et lit son rapport. Ne leve jamais pour une erreur du script : elle est dans `error`.
  * Le script est ecrit tel quel dans le dossier ; c'est runner.py qui l'analyse avant de l'executer.
  */
-export function buildModel(o: { blender: string; script: string; dir: string; signal: AbortSignal; timeoutMs?: number; maxTriangles?: number; runner?: string; name?: string; /** GLB de depart, importe par le runner avant le script */ base?: string | null }): Promise<BuildResult> {
+export function buildModel(o: { blender: string; script: string; dir: string; signal: AbortSignal; timeoutMs?: number; maxTriangles?: number; runner?: string; name?: string; /** GLB de depart, importe par le runner avant le script */ base?: string | null; /** exports seuls, sans rendu */ convertOnly?: boolean }): Promise<BuildResult> {
   mkdirSync(o.dir, { recursive: true })
   const scriptFile = join(o.dir, 'script.py')
   const argsFile = join(o.dir, 'args.json')
   writeFileSync(scriptFile, o.script, 'utf8')
-  writeFileSync(argsFile, JSON.stringify({ script: scriptFile, out: o.dir, maxTriangles: o.maxTriangles ?? 200_000, name: o.name ?? 'model', ...(o.base ? { base: o.base } : {}) }))
+  writeFileSync(argsFile, JSON.stringify({ script: scriptFile, out: o.dir, maxTriangles: o.maxTriangles ?? 200_000, name: o.name ?? 'model', ...(o.base ? { base: o.base } : {}), ...(o.convertOnly ? { convertOnly: true } : {}) }))
   const empty = (error: string): BuildResult => ({ ok: false, error, stats: null, files: {}, blender: null, dir: o.dir })
   return new Promise((resolve) => {
     if (o.signal.aborted) return resolve(empty('Annule.'))

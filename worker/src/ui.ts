@@ -101,7 +101,7 @@ ${!configured ? `<section class="card"><h2>Jumeler ce Worker</h2>
 <section class="card">
   <div class="row"><h2 style="margin:0">Outils detectes</h2>${button('/rescan', s.scanning ? 'Detection…' : 'Re-detecter')}</div>
   <p class="muted small">Ce a quoi cette machine a acces ; le Host en est informe.</p>
-  <p>${s.capabilities.length ? s.capabilities.map((c) => `<span class="pill ok">${esc(c.label)}${c.version ? ` ${esc(c.version)}` : ''}</span>`).join(' ') : '<span class="muted">Aucun outil reconnu (Claude Code, Codex, Gemini, Blender, Git, Roblox Studio).</span>'}</p>
+  <p>${s.capabilities.length ? s.capabilities.map((c) => `<span class="pill ok">${esc(c.label)}${c.version ? ` ${esc(c.version)}` : ''}</span>`).join(' ') : '<span class="muted">Aucun outil reconnu (Claude Code, Codex, Gemini, Blender, Sculta, Git, Roblox Studio).</span>'}</p>
 </section>
 <section class="card">
   <h2>Demarrage automatique</h2>

@@ -83,7 +83,7 @@ const fakeSink = (log: string[] = [], fail: (m: ModelUpload) => boolean = () => 
   const uploads: ModelUpload[] = []
   const anims: { id: string; a: AnimationUpload }[] = []
   const sink: ModelSink = {
-    async upload(m) { if (fail(m)) throw new Error('refuse par le Host (413)'); uploads.push(m); log.push('upload ' + m.title); return m.modelId ?? ID1.slice(0, 31) + uploads.length },
+    async upload(m) { if (fail(m)) throw new Error('refuse par le Host (413)'); uploads.push(m); log.push('upload ' + m.title); return { id: m.modelId ?? ID1.slice(0, 31) + uploads.length } },
     async attach(id, n) { log.push('attach ' + id + ' ' + n) },
     async addAnimation(id, a) { anims.push({ id, a }); return 'added' },
   }
@@ -142,7 +142,11 @@ test('envoi au Host : maillage FBX, squelette, script, puis UNE requete par anim
   writeFileSync(modelPaths(atelier, 'robot').glb, Buffer.concat([GLB, Buffer.from('v2')]))
   await sync.sync('robot', 0)
   assert.equal(f.uploads[1].modelId, ID1)
+  assert.deepEqual([f.uploads[0].rebuilt, f.uploads[1].rebuilt], [undefined, true])
   assert.equal(f.anims.length, 4)
+  // reponse suivante, meme fichier : remontre, pas reconstruit
+  await new ModelSync(atelier, f.sink, () => {}).sync('robot', 0)
+  assert.equal(f.uploads[2].rebuilt, undefined)
 })
 
 test('envoi au Host : un modele de la bibliotheque (model_get) est mis a jour, pas duplique ; FBX trop gros refuse', async () => {
@@ -167,14 +171,14 @@ test('client d envoi : adresses, jeton, erreur du Host', async () => {
   const seen: string[] = []
   const f = (async (u: URL, init: RequestInit) => { seen.push(init.method + ' ' + u.pathname + u.search + ' ' + new Headers(init.headers).get('authorization') + ' ' + (init.body ? JSON.parse(String(init.body)).jobId : '-')); return Response.json({ id: 'abc', status: 'replaced' }) }) as unknown as typeof fetch
   const sink = hostModelSink('http://h:3000', 'rpmw_t', 7, f)
-  const m: ModelUpload = { n: 0, title: 'x', description: '', tags: [], stats: null, blender: null, glb: 'AA==', thumb: null, fbx: null, rig: null, script: '', modelId: null }
-  assert.equal(await sink.upload(m), 'abc')
+  const m: ModelUpload = { n: 0, title: 'x', description: '', tags: [], stats: null, software: 'blender', blender: null, glb: 'AA==', thumb: null, fbx: null, rig: null, script: '', modelId: null }
+  assert.deepEqual(await sink.upload(m), { id: 'abc', proposal: false, unchanged: false })
   await sink.attach('abc', 2)
   assert.equal(await sink.addAnimation('abc', { name: 'Wave', duration: 1, fps: 24, fbx: 'AA==' }), 'replaced')
   const api = hostModelsApi('http://h:3000', 'rpmw_t', f)
   await api.search({ query: 'robot', id: 'x' })
   await api.publish({ modelId: 'abc', mesh: true, animations: ['Wave'] })
-  assert.deepEqual(seen, ['POST /api/worker/models Bearer rpmw_t 7', 'POST /api/worker/models/attach Bearer rpmw_t 7', 'POST /api/worker/models/animations Bearer rpmw_t 7', 'GET /api/worker/model-search?q=robot&id=x Bearer rpmw_t -', 'POST /api/worker/model-publish Bearer rpmw_t undefined'])
+  assert.deepEqual(seen, ['POST /api/worker/models Bearer rpmw_t 7', 'POST /api/worker/models/attach Bearer rpmw_t 7', 'POST /api/worker/models/animations Bearer rpmw_t 7', 'GET /api/worker/model-search?q=robot&id=x&jobId=0 Bearer rpmw_t -', 'POST /api/worker/model-publish Bearer rpmw_t undefined'])
   await assert.rejects(hostModelSink('http://h', 't', 1, (async () => Response.json({ error: 'Modele trop gros' }, { status: 413 })) as unknown as typeof fetch).upload(m), /Modele trop gros/)
 })
 
@@ -195,7 +199,7 @@ test('model_search / model_get : etat sur Roblox, script, squelette ; model_get 
   assert.deepEqual(seen[0], { query: 'robot' })
   const got = textOf(await get.run({ id: ID }, new AbortController().signal))
   assert.match(got, /model_build avec name = « m-cdcdcdcd »/)
-  assert.match(got, /Script Blender du modele :\n[^\n]*python\nrig\(\)/)
+  assert.match(got, /Script Blender du modele [^\n]*:\n[^\n]*python\nrig\(\)/)
   assert.equal(sync.idOf('m-cdcdcdcd'), ID)
   assert.equal((await get.run({ id: 'x' }, new AbortController().signal)).isError, true)
   const none = textOf(await modelPublishTools({ ctx: { signal: new AbortController().signal, event: () => {} } })[0].run({}, new AbortController().signal))
@@ -266,6 +270,7 @@ test('model_build : un mouvement invisible est signale a l IA', async () => {
 
 test('model_build : un .blend de depart (joint ou de la bibliotheque) est ouvert, garde avec le modele et envoye au Host ; une version sans .blend l oublie', async () => {
   const t = setup()
+  mkdirSync(join(t.atelier, '_models'), { recursive: true })
   const BLEND = Buffer.concat([Buffer.from('BLENDER-v405'), Buffer.alloc(30, 3)])
   mkdirSync(join(t.atelier, '_library'), { recursive: true })
   writeFileSync(join(t.atelier, '_library', 'm-abcdef12.blend'), BLEND)
@@ -274,7 +279,10 @@ test('model_build : un .blend de depart (joint ou de la bibliotheque) est ouvert
     ctx: { signal: new AbortController().signal, event: () => {} }, atelier: t.atelier, blender: async () => 'blender',
     build: async (o) => { bases.push(o.base); writeFileSync(join(o.dir, 'model.glb'), GLB); return { ok: true, error: null, stats: STATS, files: { glb: 'model.glb' }, blender: '5.3.1', dir: o.dir } },
   })
-  const r = await tool.run({ name: 'm-abcdef12', base: '_library/m-abcdef12.blend', script: "a = animation('Wave')" }, new AbortController().signal)
+  const args = { name: 'm-abcdef12', base: '_library/m-abcdef12.blend', script: "a = animation('Wave')" }
+  assert.match(textOf(await tool.run(args, new AbortController().signal)), /pas encore recupere.*model_get/, 'nom reserve a un modele de la bibliotheque : model_get d abord')
+  writeFileSync(join(t.atelier, '_models', 'm-abcdef12.host'), 'abcdef12'.repeat(4)) // ce que fait model_get
+  const r = await tool.run(args, new AbortController().signal)
   assert.ok(!r.isError, textOf(r))
   assert.equal(bases[0], join(t.atelier, '_library', 'm-abcdef12.blend'), 'le runner recoit le .blend tel quel')
   const p = modelPaths(t.atelier, 'm-abcdef12')

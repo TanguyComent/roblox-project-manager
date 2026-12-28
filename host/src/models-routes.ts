@@ -3,7 +3,8 @@ import { createHash } from 'node:crypto'
 import type { Context, Hono } from 'hono'
 import type { Env } from './app.ts'
 import type { Db } from './db.ts'
-import { ModelError, type ModelRow, addAnimation, addModel, addToLibrary, addUpload, bonesOf, deleteModel, editModel, getAnimationRow, getModel, isModelId, listAnimationRows, listModels, pendingProposals, proposeChange, readAnimation, readBlend, readFbx, readModel, readThumb, showModel, updateModel } from './models.ts'
+import { isSoftware3d, setDefaultSoftware } from './model-settings.ts'
+import { ModelError, type ModelRow, addAnimation, addModel, addToLibrary, addUpload, bonesOf, deleteModel, currentModel, editModel, getAnimationRow, getModel, isModelId, listAnimationRows, listModels, listVersions, mergeAsVersion, pendingProposals, proposalOfChat, proposeChange, readAnimation, readBlend, readFbx, readModel, readThumb, resolveModel, restoreVersion, sameContent, showModel, updateModel } from './models.ts'
 import { modelEmbedHtml, modelInfoHtml, modelsPage, matchesModel } from './models-views.ts'
 import { autoPublishOf, publishTargets, resolveTarget, targetForProject } from './library-publish.ts'
 import { publishModelParts, syncModelPublishing, type PartResult } from './models-publish.ts'
@@ -59,7 +60,7 @@ export function modelsRoutes(app: Hono<Env>, ctx: Ctx) {
   const owned = (c: Context): Response | { a: Auth; m: ModelRow } => {
     const a = requireFull(c)
     if (a instanceof Response) return a
-    const m = getModel(db, a.user.id, c.req.param('id') ?? '')
+    const m = resolveModel(db, a.user.id, c.req.param('id') ?? '') // une page ouverte peut connaitre l'identifiant d'une modification validee depuis
     return m ? { a, m } : c.text('Introuvable', 404)
   }
 
@@ -136,6 +137,9 @@ export function modelsRoutes(app: Hono<Env>, ctx: Ctx) {
       targets: publishTargets(db, o.a.user.id), rows: listAnimationRows(db, m.id), textures: listTextures(db, m.id), baseTextures: glb ? baseColorImage(glb).count : 0,
       target: m.proposal_of ? (target ? { id: target.id, title: target.title } : null) : undefined,
       pending: m.in_library ? pendingProposals(db, o.a.user.id, m.id).map((r) => ({ id: r.id, created_at: r.created_at })) : undefined,
+      versions: m.version_of ? undefined : listVersions(db, m.id),
+      current: m.version_of ? getModel(db, o.a.user.id, m.version_of) : undefined,
+      others: m.version_of || m.proposal_of ? undefined : listModels(db, o.a.user.id).filter((x) => x.id !== m.id).map((x) => ({ id: x.id, title: x.title })),
     }) })
   })
 
@@ -162,6 +166,16 @@ export function modelsRoutes(app: Hono<Env>, ctx: Ctx) {
     return { a, f } as const
   }
 
+  // Page Compte : logiciel 3D que les agents utilisent quand l'utilisateur n'en precise pas.
+  app.post('/account/models3d', async (c) => {
+    const p = await post(c)
+    if ('res' in p) return p.res
+    const software = p.f.s('software')
+    if (!isSoftware3d(software)) return c.text('Logiciel inconnu', 400)
+    setDefaultSoftware(db, p.a.user.id, software)
+    return c.redirect('/account?d=saved#models3d', 303)
+  })
+
   app.post('/models/:id{[0-9a-f]{32}}/edit', async (c) => {
     const p = await post(c)
     if ('res' in p) return p.res
@@ -184,6 +198,21 @@ export function modelsRoutes(app: Hono<Env>, ctx: Ctx) {
     // une modification validee : la fenetre affiche ensuite le modele de la bibliotheque (id)
     return wantsJson(c) ? c.json({ ok: true, id: m.id }) : c.redirect('/models', 303)
   })
+
+  // Historique : revenir a une ancienne version (id : celui de la version), ou regrouper un doublon comme nouvelle version d'un autre modele (champ target).
+  const versioning = (path: string, act: (userId: number, id: string, f: { s: (k: string) => string }) => ModelRow) => app.post(`/models/:id{[0-9a-f]{32}}/${path}`, async (c) => {
+    const p = await post(c)
+    if ('res' in p) return p.res
+    try {
+      const m = act(p.a.user.id, c.req.param('id') ?? '', p.f)
+      return wantsJson(c) ? c.json({ ok: true, id: m.id }) : c.redirect('/models', 303)
+    } catch (e) {
+      if (e instanceof ModelError) return c.json({ error: e.message }, e.status)
+      throw e
+    }
+  })
+  versioning('restore', (userId, id) => restoreVersion(db, userId, id))
+  versioning('merge', (userId, id, f) => mergeAsVersion(db, userId, id, f.s('target')))
 
   // Import manuel sur Roblox : le maillage (champ mesh) ou UNE animation (champ anim), sur le compte ou le groupe choisi.
   app.post('/models/:id{[0-9a-f]{32}}/publish', async (c) => {
@@ -257,18 +286,27 @@ export function modelsRoutes(app: Hono<Env>, ctx: Ctx) {
     if (modelId !== null && !isModelId(modelId)) return c.json({ error: 'Identifiant de modele invalide.' }, 400)
     const blend = b.blend === null || b.blend === undefined ? null : b64(b.blend)
     if (b.blend && !blend) return c.json({ error: 'Fichier .blend invalide.' }, 400)
-    const common = { glb, thumb, fbx, blend, rig: b.rig, script: b.script, blender: b.blender, stats: b.stats && typeof b.stats === 'object' ? (b.stats as Record<string, unknown>) : null }
+    const common = { glb, thumb, fbx, blend, rig: b.rig, script: b.script, software: b.software, blender: b.blender, note: b.note, meshyTask: b.meshyTask, stats: b.stats && typeof b.stats === 'object' ? (b.stats as Record<string, unknown>) : null }
     try {
       // un modele de la BIBLIOTHEQUE n'est jamais modifie directement par une IA : sa nouvelle version est une modification proposee, que l'utilisateur valide
-      const target = modelId ? getModel(db, worker.user_id, modelId) : undefined
+      const target = modelId ? currentModel(db, worker.user_id, modelId) : undefined
+      // identifiant garde dans l'atelier d'un chat (`saved`) dont le modele a ete supprime depuis : c'est un nouveau modele
+      if (modelId && !target && b.saved !== true) return c.json({ error: 'Modele introuvable.' }, 404)
+      // remontre sans changement (le modele de la bibliotheque, ou l'une de ses versions) : rien a proposer ni a versionner
+      // (reconstruit a l'identique d'une ancienne version : un retour en arriere demande, donc une nouvelle version)
+      const same = target && [target, ...(b.rebuilt === true ? [] : listVersions(db, target.id))].find((v) => sameContent(v, glb, b.script))
+      if (same && (same.version_of || target.in_library === 1)) {
+        if (n !== null) showModel(db, jobId, n, same.id)
+        return c.json({ id: target.id, version: same.version, unchanged: true })
+      }
       const m = target && target.in_library === 1 && !target.proposal_of
         ? proposeChange(db, worker.user_id, target.id, { ...common, title: b.title, source: 'ai', jobId, n })
-        : modelId
-          ? updateModel(db, worker.user_id, modelId, { ...common, title: b.title, source: 'ai' })
+        : target
+          ? updateModel(db, worker.user_id, target.id, { ...common, title: b.title, source: 'ai' })
           : addModel(db, worker.user_id, { ...common, title: b.title, description: b.description, tags: b.tags, source: 'ai', jobId, n })
       if (n !== null) showModel(db, jobId, n, m.id)
       linkModelToTask(db, worker.user_id, m.id, b.meshyTask) // modele issu de Meshy (maillage ou texture) : validation puis texture possibles
-      return c.json({ id: m.id })
+      return c.json({ id: m.id, version: m.version, proposal: !!m.proposal_of })
     } catch (e) { return failure(c, e) }
   })
 
@@ -278,8 +316,9 @@ export function modelsRoutes(app: Hono<Env>, ctx: Ctx) {
     if ('res' in w) return w.res
     const n = rank(w.b.n)
     const id = typeof w.b.modelId === 'string' ? w.b.modelId : ''
-    if (n === null || !isModelId(id) || !getModel(db, w.worker.user_id, id)) return c.json({ error: 'Modele introuvable.' }, 404)
-    showModel(db, w.jobId, n, id)
+    const m = n === null ? undefined : resolveModel(db, w.worker.user_id, id)
+    if (n === null || !m) return c.json({ error: 'Modele introuvable.' }, 404)
+    showModel(db, w.jobId, n, m.id)
     return c.json({ ok: true })
   })
 
@@ -302,8 +341,9 @@ export function modelsRoutes(app: Hono<Env>, ctx: Ctx) {
     if (!worker) return c.json({ error: 'Jeton invalide.' }, 403)
     const jobId = Number(c.req.query('jobId'))
     if (!Number.isInteger(jobId) || !db.prepare("SELECT 1 FROM jobs WHERE id = ? AND worker_id = ? AND user_id = ? AND status = 'running'").get(jobId, worker.id, worker.user_id)) return c.json({ error: 'Aucune tache en cours de ce Worker.' }, 403)
-    const m = getModel(db, worker.user_id, c.req.param('id'))
+    const m = resolveModel(db, worker.user_id, c.req.param('id'))
     const blend = c.req.query('kind') === 'blend'
+    if (m && c.req.query('kind') === 'thumb') { const png = readThumb(m.id); return png ? c.body(new Uint8Array(png), 200, { 'Content-Type': 'image/png', 'Cache-Control': 'no-store' }) : c.json({ error: "Ce modele n'a pas de vignette." }, 404) }
     const data = m ? (blend ? readBlend(m.id) : readModel(m.id)) : null
     if (!data) return c.json({ error: blend ? "Ce modele n'a pas de fichier .blend." : 'Modele introuvable.' }, 404)
     return c.body(new Uint8Array(data), 200, { 'Content-Type': blend ? 'application/octet-stream' : 'model/gltf-binary', 'Cache-Control': 'no-store' })
@@ -317,7 +357,7 @@ export function modelsRoutes(app: Hono<Env>, ctx: Ctx) {
     const data = b64(w.b.data)
     if (!isModelId(id) || !data) return c.json({ error: 'Texture invalide.' }, 400)
     try {
-      const r = addTexture(db, w.worker.user_id, id, { name: w.b.name, data })
+      const r = addTexture(db, w.worker.user_id, currentModel(db, w.worker.user_id, id)?.id ?? id, { name: w.b.name, data })
       return c.json({ id: r.row.id, name: r.row.name, replaced: r.replaced, warning: r.warning, width: r.row.width, height: r.row.height })
     } catch (e) { return failure(c, e) }
   })
@@ -328,8 +368,8 @@ export function modelsRoutes(app: Hono<Env>, ctx: Ctx) {
     mesh: assetJson(m.roblox_status, m.roblox_asset_id, m.roblox_error),
     animations: listAnimationRows(db, m.id).map((a) => ({ name: a.name, duration: a.duration, ...assetJson(a.roblox_status, a.roblox_asset_id, a.roblox_error) })),
     textures: listTextures(db, m.id).map((t) => ({ name: t.name, width: t.width, height: t.height, ...assetJson(t.roblox_status, t.roblox_asset_id, t.roblox_error) })),
-    blend: m.blend_size > 0, proposal_of: m.proposal_of,
-    ...(withScript ? { script: m.script } : {}),
+    blend: m.blend_size > 0, proposal_of: m.proposal_of, version: m.version, version_of: m.version_of, note: m.note,
+    ...(withScript ? { script: m.script, software: m.software } : {}),
   })
 
   // Recherche parmi les modeles de l'utilisateur du Worker (bibliotheque et brouillons), pour un Worker qui execute un chat.
@@ -339,11 +379,18 @@ export function modelsRoutes(app: Hono<Env>, ctx: Ctx) {
     if (!db.prepare("SELECT 1 FROM jobs WHERE worker_id = ? AND status = 'running' AND kind = 'ai.chat'").get(worker.id)) return c.json({ error: 'Aucune conversation en cours sur ce Worker.' }, 403)
     const id = c.req.query('id')
     if (id) {
-      const m = isModelId(id) ? getModel(db, worker.user_id, id) : undefined
-      return c.json({ models: m ? [modelJson(m, true)] : [] })
+      const m = isModelId(id) ? resolveModel(db, worker.user_id, id) : undefined
+      if (!m) return c.json({ models: [] })
+      // l'historique, et la modification de ce modele que CE chat a deja proposee (la suivante doit partir d'elle, pas du modele de la bibliotheque)
+      const jobId = Number(c.req.query('jobId'))
+      return c.json({ models: [{
+        ...modelJson(m, true),
+        versions: listVersions(db, m.id).map((v) => ({ id: v.id, version: v.version, note: v.note, software: v.software, triangles: v.triangles, date: new Date(v.created_at).toISOString().slice(0, 10), mesh: assetJson(v.roblox_status, v.roblox_asset_id, v.roblox_error) })),
+        pending: m.in_library === 1 && Number.isInteger(jobId) ? proposalOfChat(db, worker.user_id, m.id, jobId) : null,
+      }] })
     }
     const q = (c.req.query('q') ?? '').slice(0, 200)
-    const rows = db.prepare('SELECT id FROM models WHERE user_id = ? ORDER BY created_at DESC LIMIT 300').all(worker.user_id) as unknown as { id: string }[]
+    const rows = db.prepare('SELECT id FROM models WHERE user_id = ? AND version_of IS NULL ORDER BY COALESCE(updated_at, created_at) DESC LIMIT 300').all(worker.user_id) as unknown as { id: string }[]
     const out: ModelRow[] = []
     for (const r of rows) { const m = getModel(db, worker.user_id, r.id)!; if (!q || matchesModel(m, q)) out.push(m); if (out.length >= 20) break }
     return c.json({ models: out.map((m) => modelJson(m, false)) })
@@ -356,8 +403,8 @@ export function modelsRoutes(app: Hono<Env>, ctx: Ctx) {
     if (!worker) return c.json({ error: 'Jeton invalide.' }, 403)
     let b: { modelId?: unknown; mesh?: unknown; animations?: unknown; textures?: unknown }
     try { b = (await c.req.json()) as typeof b } catch { return c.json({ error: 'Corps JSON invalide.' }, 400) }
-    const modelId = typeof b.modelId === 'string' ? b.modelId : ''
-    if (!isModelId(modelId) || !getModel(db, worker.user_id, modelId)) return c.json({ error: 'Modele introuvable.' }, 404)
+    const modelId = currentModel(db, worker.user_id, typeof b.modelId === 'string' ? b.modelId : '')?.id
+    if (!modelId) return c.json({ error: 'Modele introuvable.' }, 404)
     const animations = Array.isArray(b.animations) ? b.animations.filter((x): x is string => typeof x === 'string').map((x) => x.slice(0, 40)).slice(0, 12) : []
     const textures = Array.isArray(b.textures) ? b.textures.filter((x): x is string => typeof x === 'string').map((x) => x.slice(0, 40)).slice(0, 20) : []
     const want = { mesh: b.mesh === true, animations, textures }

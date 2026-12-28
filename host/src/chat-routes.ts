@@ -23,11 +23,12 @@ import { buildableSlots, buildPayload } from './place-build.ts'
 import { uiTemplateOf } from './github-connection.ts'
 import type { GithubFactory } from './github.ts'
 import type { Db } from './db.ts'
+import { defaultSoftwareOf } from './model-settings.ts'
 import { deleteGeneratedOfChat, generatedForJobs } from './generated.ts'
-import { deleteDraftsOfJobs, getModel, listModels, modelsForJobs, readModel } from './models.ts'
 import { deleteSoundsOfChat, soundsForJobs } from './sounds.ts'
 import { listLibrarySounds, matchesSound } from './sound-library.ts'
 import { soundLength } from './sound-views.ts'
+import { deleteDraftsOfJobs, getModel, listModels, modelsForJobs, readModel, resolveModel } from './models.ts'
 import { getImage, listImages, readImage } from './library.ts'
 import { matchesModel } from './models-views.ts'
 import { byRecent } from './library-views.ts'
@@ -283,8 +284,8 @@ export function chatRoutes(app: Hono<Env>, ctx: Ctx) {
   const refOf = (userId: number, x: { ref_kind: string | null; ref_id: string | null }) => {
     if (x.ref_kind === 'library' && x.ref_id) return { ref: { kind: 'library', id: x.ref_id } }
     if (x.ref_kind === 'model' && x.ref_id) {
-      const m = getModel(db, userId, x.ref_id)
-      return { ref: { kind: 'model', id: x.ref_id, title: m?.title ?? '' } }
+      const m = resolveModel(db, userId, x.ref_id)
+      return { ref: { kind: 'model', id: m?.id ?? x.ref_id, title: m?.title ?? '' } }
     }
     return {}
   }
@@ -311,7 +312,7 @@ export function chatRoutes(app: Hono<Env>, ctx: Ctx) {
     const all = chatAttachments(db, current.id).filter((x) => !ids.has(x.id)).concat(files)
     return hub.enqueue(a.user.id, 'ai.chat', {
       chatId: current.id, prompt, sessionId, nameChat: wantsAiTitle(db, current.id), contextHash: ctxState.context_hash, contextAge: ctxState.context_age, provider: current.provider, model: current.model, effort: current.effort, push: true,
-      mode: current.agent_mode, checkMode, contextTokens: switched ? null : current.context_tokens,
+      mode: current.agent_mode, checkMode, contextTokens: switched ? null : current.context_tokens, software3d: defaultSoftwareOf(db, a.user.id),
       relayNote: sessionId ? null : switched ? handoverNote(db, current, prompt) || null : current.relay_note,
       project: project.github_repo ? { slug: project.slug, url: `https://github.com/${project.github_repo}.git`, branch: current.branch, base: current.base_branch, open: current.branch_open } : null,
       attachments: all.map((x) => ({ id: x.id, name: x.name, kind: x.kind, mime: x.mime, size: x.size, sha256: x.sha256, current: ids.has(x.id), ...refOf(a.user.id, x) })),

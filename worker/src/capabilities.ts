@@ -1,9 +1,10 @@
-// Detection de ce a quoi ce Worker a acces (Claude Code, Codex, Blender, git, Roblox Studio...), communiquee au Host.
+// Detection de ce a quoi ce Worker a acces (Claude Code, Codex, Blender, Sculta, git, Roblox Studio...), communiquee au Host.
 // On ne verifie que la PRESENCE de l'outil (et sa version) : pas de connexion/compte, pas de chemin ni de nom d'utilisateur envoyes.
 import { exec } from 'node:child_process'
 import { existsSync, readdirSync } from 'node:fs'
 import { join } from 'node:path'
 import { WORKER_DIR } from './config.ts'
+import { scultaFiles } from './sculta.ts'
 import type { Capability } from './protocol.ts'
 
 export type Runner = (command: string) => Promise<string | null>
@@ -58,6 +59,7 @@ export const TOOLS: Tool[] = [
       return ['/usr/bin/blender', '/snap/bin/blender', '/var/lib/flatpak/exports/bin/org.blender.Blender']
     },
   },
+  { id: 'sculta', label: 'Sculta', commands: ['sculta --version'], files: (d) => scultaFiles(d.env, d.platform), version: true },
   // Apercus d'interface : l'emulateur d'UI du depot est installe (npm ci dans ui-emulator) et un navigateur sans fenetre permet de le controler.
   { id: 'ui-preview', label: 'Apercus UI', files: () => [join(WORKER_DIR, '..', 'ui-emulator', 'node_modules', 'vite', 'package.json')] },
   {

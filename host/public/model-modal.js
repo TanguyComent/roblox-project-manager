@@ -63,8 +63,8 @@
     if (!r.ok || !dialog || !dialog.open) return
     const j = await r.json()
     const doc = new DOMParser().parseFromString(j.html, 'text/html')
-    const fresh = doc.querySelector('.rbx-box')
-    const old = dialog.querySelector('.rbx-box')
+    const fresh = doc.querySelector('.rbx-import')
+    const old = dialog.querySelector('.rbx-import')
     if (fresh && old) { old.replaceWith(document.importNode(fresh, true)); syncAnimButton() }
     const freshTex = doc.querySelector('.tex-box')
     const oldTex = dialog.querySelector('.tex-box')
@@ -86,7 +86,7 @@
   async function onSubmit(e) {
     const f = e.target
     if (!(f instanceof HTMLFormElement)) return
-    const kind = f.classList.contains('modal-edit') ? 'edit' : f.classList.contains('modal-delete') ? 'delete' : f.classList.contains('modal-add') ? 'add' : f.classList.contains('modal-rbx') ? 'rbx' : f.classList.contains('modal-meshy') ? 'meshy' : null
+    const kind = f.classList.contains('modal-edit') ? 'edit' : f.classList.contains('modal-delete') ? 'delete' : f.classList.contains('modal-add') ? 'add' : f.classList.contains('modal-rbx') ? 'rbx' : f.classList.contains('modal-meshy') ? 'meshy' : f.classList.contains('modal-restore') ? 'restore' : f.classList.contains('modal-merge') ? 'merge' : null
     if (!kind) return
     e.preventDefault()
     const id = /\/models\/([0-9a-f]{32})\//.exec(f.getAttribute('action') || '')?.[1]
@@ -119,6 +119,19 @@
         return
       }
       const block = id ? inlineBlock(id) : null
+      if (kind === 'restore' || kind === 'merge') {
+        // le bloc du chat montre desormais le modele lui-meme : sa visionneuse est rechargee
+        for (const b of kind === 'merge' && block ? [block] : document.querySelectorAll('.model-block[data-mid="' + j.id + '"]')) {
+          b.setAttribute('data-mid', j.id)
+          b.querySelectorAll('[data-model-expand]').forEach((x) => x.setAttribute('data-model-expand', j.id))
+          const st = b.querySelector('.model-state')
+          if (st && kind === 'merge') { st.textContent = '✓ Dans ta bibliotheque'; st.classList.remove('draft'); st.classList.add('ok') }
+          const fr = b.querySelector('iframe')
+          if (fr) fr.src = '/models/' + j.id + '/embed'
+        }
+        await showInfo(j.id)
+        return
+      }
       if (kind === 'delete') {
         if (block) block.innerHTML = '<p class="muted small">Modele supprime.</p>'
         dialog.close()
@@ -156,6 +169,7 @@
   function open(id) {
     if (typeof HTMLDialogElement === 'undefined') return false
     const d = ensureDialog()
+    stopPolling()
     currentAnim = null
     d.querySelector('.modal-content').textContent = 'Chargement…'
     if (!d.open) d.showModal()

@@ -55,7 +55,7 @@ export function hostModelSink(hostUrl: string, token: string, jobId: number, fet
     async upload(m) {
       const body = await hostJson(new URL('/api/worker/models', hostUrl), token, { method: 'POST', body: { jobId, ...m }, timeoutMs: 300_000 }, fetchImpl)
       if (typeof body.id !== 'string') throw new Error('reponse du Host invalide')
-      return body.id
+      return { id: body.id, ...(typeof body.version === 'number' ? { version: body.version } : {}), proposal: body.proposal === true, unchanged: body.unchanged === true }
     },
     async attach(modelId, n) { await hostJson(new URL('/api/worker/models/attach', hostUrl), token, { method: 'POST', body: { jobId, modelId, n }, timeoutMs: 60_000 }, fetchImpl) },
     async addAnimation(modelId, a) {
@@ -71,14 +71,14 @@ export function hostModelsApi(hostUrl: string, token: string, fetchImpl: typeof 
     search: (q) => {
       const url = new URL('/api/worker/model-search', hostUrl)
       if (q.query) url.searchParams.set('q', q.query)
-      if (q.id) url.searchParams.set('id', q.id)
+      if (q.id) { url.searchParams.set('id', q.id); url.searchParams.set('jobId', String(jobId)) }
       return hostJson(url, token, { method: 'GET', timeoutMs: 30_000 }, fetchImpl)
     },
     publish: (req) => hostJson(new URL('/api/worker/model-publish', hostUrl), token, { method: 'POST', body: req, timeoutMs: 180_000 }, fetchImpl),
     async file(id, kind = 'glb') {
       const url = new URL(`/api/worker/models/${id}/file`, hostUrl)
       url.searchParams.set('jobId', String(jobId))
-      if (kind === 'blend') url.searchParams.set('kind', 'blend')
+      if (kind !== 'glb') url.searchParams.set('kind', kind)
       const res = await fetchImpl(url, { headers: { Authorization: `Bearer ${token}` }, signal: AbortSignal.timeout(120_000) })
       if (!res.ok) { const b = (await res.json().catch(() => ({}))) as { error?: unknown }; throw new Error(typeof b.error === 'string' ? b.error : `refuse par le Host (${res.status})`) }
       return Buffer.from(await res.arrayBuffer())

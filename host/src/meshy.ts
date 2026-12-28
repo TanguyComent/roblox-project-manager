@@ -15,7 +15,7 @@ import type { Db } from './db.ts'
 import { getGenerated, readGenerated } from './generated.ts'
 import { readBytes } from './attachments.ts'
 import { getImage, readImage } from './library.ts'
-import { getModel } from './models.ts'
+import { currentModel, getModel } from './models.ts'
 
 export const MESHY_API = 'https://api.meshy.ai'
 /** Taille maximale d'un GLB recu de Meshy. */
@@ -192,7 +192,7 @@ export async function startMesh(db: Db, client: MeshyClient, userId: number, o: 
 /** Texture d'un modele que l'utilisateur a valide (le GLB tel qu'il l'a vu), avec l'image d'origine comme reference de style. */
 export async function startTexture(db: Db, client: MeshyClient, userId: number, o: { chatId: number; jobId: number; modelId: string; prompt?: unknown }): Promise<MeshyTaskRow> {
   const key = meshyKey(db, userId)
-  const m = getModel(db, userId, o.modelId)
+  const m = currentModel(db, userId, o.modelId)
   if (!m) throw new MeshyError('Modele introuvable.', 'bad_input', 404)
   const source = m.meshy_task ? getMeshyTask(db, userId, m.meshy_task) : undefined
   if (!source) throw new MeshyError("Ce modele ne vient pas de Meshy : la texture Meshy ne s'applique qu'a un maillage genere avec meshy_generate.", 'bad_input', 409)
@@ -220,7 +220,7 @@ export async function startTexture(db: Db, client: MeshyClient, userId: number, 
  */
 export async function startRemesh(db: Db, client: MeshyClient, userId: number, o: { chatId: number; jobId: number; modelId: string; polycount?: unknown }): Promise<MeshyTaskRow> {
   const key = meshyKey(db, userId)
-  const m = getModel(db, userId, o.modelId)
+  const m = currentModel(db, userId, o.modelId)
   if (!m) throw new MeshyError('Modele introuvable.', 'bad_input', 404)
   const source = m.meshy_task ? getMeshyTask(db, userId, m.meshy_task) : undefined
   if (!source) throw new MeshyError("Ce modele ne vient pas de Meshy : pour le simplifier, utilise model_build (modificateur Decimate), sans credits.", 'bad_input', 409)

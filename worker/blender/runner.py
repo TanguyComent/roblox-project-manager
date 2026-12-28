@@ -1,6 +1,6 @@
 # Execute par Blender (en arriere-plan) pour construire UN modele 3D a partir d'un script ecrit par l'IA, puis l'exporter (GLB pour la visionneuse, FBX pour Roblox) et en faire des rendus.
 #   blender -b --factory-startup -noaudio --python runner.py -- args.json
-# args.json : { "script": "<chemin du script de l'IA>", "out": "<dossier de sortie>", "maxTriangles": 200000, "name": "<identifiant du modele>", "base": "<GLB de depart, optionnel>" }
+# args.json : { "script": "<chemin du script de l'IA>", "out": "<dossier de sortie>", "maxTriangles": 200000, "name": "<identifiant du modele>", "base": "<GLB de depart, optionnel>", "convertOnly": true (exports GLB et FBX seuls, sans rendu) }
 # Sortie : <out>/report.json, <out>/model.glb, <out>/model.fbx (maillage, avec son squelette s'il y en a un, SANS animation), <out>/animfbx_<i>.fbx (UN fichier par animation :
 #          meme maillage et meme squelette, une seule action), <out>/view_iso.png, view_face.png, view_cote.png, anim_<i>.png (planches)
 #
@@ -860,6 +860,11 @@ try:
         scene.frame_start = 1
         scene.frame_end = max(a.f1 for a in ANIMATIONS)
         scene.render.fps = ANIMATIONS[0].fps
+
+    if ARGS.get('convertOnly'):
+        REPORT['ok'] = True
+        REPORT['seconds'] = round(time.time() - t0, 2)
+        finish(0)
 
     # trois rendus : cadrage automatique, lumiere simple
     center = [(mn[i] + mx[i]) / 2 for i in range(3)]

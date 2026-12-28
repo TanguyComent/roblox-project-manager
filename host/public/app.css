@@ -541,6 +541,14 @@ body.embed-model #viewer canvas { display: block; touch-action: none; }
 .model-state.draft { color: #e6c06a; }
 .proposal-box .row-actions { display: flex; gap: .5rem; flex-wrap: wrap; align-items: center; }
 .proposal-box .row-actions form { margin: 0; }
+.version-badge { position: absolute; right: 6px; bottom: 6px; padding: 1px 7px; border-radius: 999px; background: rgba(0, 0, 0, .65); color: #fff; font-size: 11px; pointer-events: none; }
+.version-list { list-style: none; margin: 0; padding: 0; display: grid; gap: 8px; max-height: 320px; overflow-y: auto; }
+.version-list li { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.version-list img, .version-list .no-thumb { width: 48px; height: 48px; flex: none; object-fit: contain; border-radius: 6px; background: var(--surface); display: grid; place-items: center; font-size: 11px; }
+.version-list li.current img { outline: 2px solid var(--accent); }
+.version-text { flex: 1 1 160px; min-width: 0; overflow-wrap: anywhere; }
+.version-actions { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; }
+.version-actions form { margin: 0; }
 .modal-add { display: grid; gap: 6px; margin: 10px 0; padding: 10px 12px; background: var(--surface3); border-radius: 10px; }
 .modal-add p { margin: 0; }
 #lib-modal.big { width: min(1240px, calc(100vw - 24px)); }

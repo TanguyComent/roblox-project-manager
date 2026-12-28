@@ -162,10 +162,11 @@ test('Worker : creation avec FBX, squelette et script, animations une par une, m
   const wid = (t.c.db.prepare('SELECT worker_id FROM jobs WHERE id = ?').get(t.job) as { worker_id: number }).worker_id
   markJobRunning(t.c.db, job2, wid)
   const up = await t.wpost('/api/worker/models', { ...body, jobId: job2, n: 1, modelId: id, glb: glb(anim('Wave', 'Idle'), 'w2').toString('base64'), script: 'rig()  # v2' })
-  assert.deepEqual(await up.json(), { id })
+  assert.deepEqual(await up.json(), { id, version: 2, proposal: false })
   assert.equal(getModel(t.c.db, t.userId, id)!.script, 'rig()  # v2')
   assert.equal(modelsForJobs(t.c.db, [job2]).get(job2)?.[0]?.id, id, 'le bloc de la nouvelle reponse montre le modele mis a jour')
-  assert.equal(modelsForJobs(t.c.db, [t.job]).get(t.job)?.[0]?.id, id, 'et l\'ancienne reponse le montre toujours')
+  const before = modelsForJobs(t.c.db, [t.job]).get(t.job)?.[0]
+  assert.deepEqual([before?.version_of, before?.version], [id, 1], 'l\'ancienne reponse montre toujours la version d\'alors')
   // attach : montrer un modele deja envoye
   const at = await t.wpost('/api/worker/models/attach', { jobId: t.job, modelId: id, n: 3 })
   assert.equal(at.status, 200)
@@ -173,7 +174,8 @@ test('Worker : creation avec FBX, squelette et script, animations une par une, m
   // refus : jeton, tache, squelette change, fichiers invalides
   assert.equal((await t.c.app.request(`${ORIGIN}/api/worker/models`, { method: 'POST', headers: { authorization: 'Bearer faux', 'content-type': 'application/json' }, body: '{}' })).status, 403)
   assert.equal((await t.wpost('/api/worker/models', { ...body, jobId: 99999 })).status, 403)
-  const bad = await t.wpost('/api/worker/models', { ...body, modelId: id, rig: { bones: [{ name: 'Root', parent: null }] } })
+  t.c.db.prepare("UPDATE model_animations SET roblox_status = 'published' WHERE model_id = ?").run(id)
+  const bad = await t.wpost('/api/worker/models', { ...body, modelId: id, glb: glb(anim('Wave'), 'w3').toString('base64'), rig: { bones: [{ name: 'Root', parent: null }] } })
   assert.equal(bad.status, 409)
   assert.equal((await t.wpost('/api/worker/models', { ...body, fbx: 'pas du base64 !' })).status, 400)
   assert.equal((await t.wpost('/api/worker/models', { ...body, fbx: Buffer.from('non').toString('base64') })).status, 400, 'FBX invalide')
@@ -264,7 +266,7 @@ test('routes : import manuel (compte au choix), fenetre du modele avec ses bouto
   assert.match(info, /3 os \(Root, Torso, ArmR\)/)
   assert.doesNotMatch(rbxBoxHtml(m, 'c', { targets: [], rows: [] }), /<form/, 'sans compte Roblox lie : pas de formulaire')
   assert.match(rbxBoxHtml(m, 'c', { targets: [], rows: [] }), /lie d'abord un compte Roblox/)
-  assert.match(modelInfoHtml(m, 'c'), /class="rbx-box"/)
+  assert.match(modelInfoHtml(m, 'c'), /class="rbx-box rbx-import"/)
   // import manuel : le maillage
   const mesh = await t.form(`/models/${m.id}/publish`, { target: `project:${t.project.id}`, mesh: '1' })
   const mj = (await mesh.json()) as { results: { kind: string; status: string; reference: string }[] }
@@ -327,7 +329,7 @@ test('modification proposee : une IA ne change un modele de la bibliotheque qu\'
   assert.deepEqual([same.sha256, same.script, same.blend_size], [before.sha256, 'rig()', BLEND('v1').length], 'le modele de la bibliotheque ne change pas')
   assert.equal(modelsForJobs(t.c.db, [t.job]).get(t.job)?.[0]?.id, id, 'le chat montre la proposition')
   // meme tache : la meme proposition est mise a jour
-  assert.deepEqual(await (await t.wpost('/api/worker/models', { ...body, script: 'rig()  # danse v2' })).json(), { id })
+  assert.deepEqual(await (await t.wpost('/api/worker/models', { ...body, script: 'rig()  # danse v2' })).json(), { id, version: 2, proposal: true })
   assert.equal(getModel(t.c.db, t.userId, id)!.script, 'rig()  # danse v2')
   // animations : jamais directement sur le modele de la bibliotheque ; sur la proposition, oui
   assert.equal((await t.wpost('/api/worker/models/animations', { jobId: t.job, modelId: robot.id, name: 'Dance', duration: 2, fps: 24, fbx: fbx('d').toString('base64') })).status, 409)
@@ -357,15 +359,15 @@ test('modification proposee : une IA ne change un modele de la bibliotheque qu\'
   assert.equal(modelsForJobs(t.c.db, [t.job]).get(t.job)?.[0]?.id, robot.id)
   assert.doesNotMatch(await info(robot.id), /modification proposee/)
 
-  // deux propositions faites sur la meme version : la seconde est perimee une fois la premiere validee
+  // deux propositions faites sur la meme version par deux chats : la seconde est perimee une fois la premiere validee
   const job2 = t.c.hub.enqueue(t.userId, 'ai.chat', { chatId: t.chat.id }, { requires: [] })
-  const job3 = t.c.hub.enqueue(t.userId, 'ai.chat', { chatId: t.chat.id }, { requires: [] })
+  const job3 = t.c.hub.enqueue(t.userId, 'ai.chat', { chatId: t.chat.id + 1000 }, { requires: [] })
   const wid = (t.c.db.prepare('SELECT worker_id FROM jobs WHERE id = ?').get(t.job) as { worker_id: number }).worker_id
   markJobRunning(t.c.db, job2, wid)
   markJobRunning(t.c.db, job3, wid)
   const a = ((await (await t.wpost('/api/worker/models', { ...body, jobId: job2, glb: glb(anim('Wave'), 'a').toString('base64'), script: 'A' })).json()) as { id: string }).id
   const b = ((await (await t.wpost('/api/worker/models', { ...body, jobId: job3, glb: glb(anim('Wave'), 'b').toString('base64'), script: 'B' })).json()) as { id: string }).id
-  assert.notEqual(a, b, 'une proposition par tache')
+  assert.notEqual(a, b, 'une proposition par chat')
   assert.equal((await t.form(`/models/${a}/add`, {})).status, 200)
   const stale = await t.form(`/models/${b}/add`, {})
   assert.equal(stale.status, 409)
@@ -375,8 +377,10 @@ test('modification proposee : une IA ne change un modele de la bibliotheque qu\'
   assert.equal((await t.form(`/models/${b}/delete`, {})).status, 200)
   assert.equal(getModel(t.c.db, t.userId, b), undefined)
   assert.equal(getModel(t.c.db, t.userId, robot.id)!.script, 'A')
-  // squelette different : refuse des la proposition
+  // squelette ampute alors qu'une animation est importee : refuse des la proposition ; un os ajoute est accepte
+  t.c.db.prepare("UPDATE model_animations SET roblox_status = 'published' WHERE model_id = ?").run(robot.id)
   assert.equal((await t.wpost('/api/worker/models', { ...body, rig: { bones: [{ name: 'Root', parent: null }] } })).status, 409)
+  assert.equal((await t.wpost('/api/worker/models', { ...body, rig: { bones: [...RIG.bones, { name: 'Epee', parent: RIG.bones[0].name }] } })).status, 200)
   // supprimer le modele supprime aussi ses propositions en attente
   const c2 = ((await (await t.wpost('/api/worker/models', { ...body, jobId: job2, script: 'C' })).json()) as { id: string }).id
   assert.equal(deleteModel(t.c.db, t.userId, robot.id), true)

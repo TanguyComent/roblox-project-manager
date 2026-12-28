@@ -1,16 +1,29 @@
 ---
 name: rpm-3d
-description: Creer un modele 3D (objet, arme, decor, personnage) avec Blender ou a partir d'une image avec Meshy, le rigger et l'animer, VERIFIER son rendu, puis le MONTRER a l'utilisateur dans le chat et l'ajouter a sa bibliotheque de modeles. A utiliser des que l'utilisateur demande un modele 3D, un mesh, un objet 3D, une arme, un prop, un decor en 3D, Meshy, un rig ou une animation.
+description: Creer un modele 3D (objet, arme, decor, personnage) avec Blender ou Sculta, ou a partir d'une image avec Meshy, le rigger et l'animer, VERIFIER son rendu, puis le MONTRER a l'utilisateur dans le chat et l'ajouter a sa bibliotheque de modeles. A utiliser des que l'utilisateur demande un modele 3D, un mesh, un objet 3D, une arme, un prop, un decor en 3D, Meshy, un rig ou une animation.
 ---
 
 # Creer et montrer un modele 3D
 
 L'utilisateur ne voit PAS ton script : il voit le modele que tu **montres**. Toi, tu **vois** ce que tu construis : l'outil `model_build` te renvoie trois rendus. Travaille en boucle : script → rendu → regard critique → correction → montrer.
 
-## 1. L'outil `model_build(name, script, title?, description?, tags?)`
+## 0. Quel logiciel : Blender ou Sculta ?
 
-- `script` : du Python Blender (`bpy`) qui construit le modele dans une **scene vide**. Ne cree ni camera, ni lumiere : le rendu s'en occupe.
-- `name` : identifiant court (minuscules, chiffres, tirets : `epee-acier`). Le meme `name` **remplace** la version precedente.
+`model_build` a un parametre `software` (`"blender"` ou `"sculta"`) :
+
+- L'utilisateur **nomme** un logiciel : utilise celui-la (`software="sculta"` ou `software="blender"`).
+- Il n'en nomme **pas** : utilise son **logiciel par defaut** (reglage « Default 3D software », rappele dans le contexte et la description de l'outil) et ne passe pas `software`.
+- **Squelette, animation, texture, fichier `.blend`, maillage Meshy** : toujours `software="blender"`, Sculta ne sait pas le faire.
+- **Modifier un modele existant** : garde le logiciel de son script (`model_get` l'indique).
+- Le logiciel n'est pas installe sur le Worker : l'outil le dit ; ne change jamais de logiciel sans le dire a l'utilisateur.
+
+Les sections 1 (langage), 2, 2 bis, 2 ter, 7 et 8 decrivent Blender ; la section 1 bis decrit Sculta. La boucle de travail et la section 3 valent pour les deux.
+
+## 1. L'outil `model_build(name, script, software?, title?, description?, tags?, base?)`
+
+- `script` : du Python Blender (`bpy`), ou du Sculta-Pipe avec Sculta (section 1 bis), qui construit le modele dans une **scene vide**. Ne cree ni camera, ni lumiere : le rendu s'en occupe.
+- `name` : identifiant court (minuscules, chiffres, tirets : `epee-acier`). Le meme `name` fait une **nouvelle version** du meme modele (section 1 ter).
+- `changes` : pour une modification, ce qui change en une phrase (affichee dans l'historique). `separate: true` : modele distinct ou fichier intermediaire.
 - Il te renvoie : nombre d'objets / triangles / sommets, dimensions, et **trois images** (3/4, face, cote). **Regarde-les vraiment** : proportions, symetrie, parties manquantes ou flottantes, echelle relative, couleurs.
 - 8 constructions par reponse au plus. Une erreur de script te renvoie la ligne et l'exception : corrige et recommence.
 
@@ -50,6 +63,39 @@ bpy.ops.mesh.primitive_cylinder_add(vertices=8, radius=0.04, depth=0.3, location
 manche = bpy.context.active_object
 manche.data.materials.append(bois)
 ```
+
+## 1 bis. Ecrire un script Sculta
+
+Une ligne = une piece nommee : `nom = primitive | operation | operation`. La liste des primitives et operations est dans la description de `model_build`. Meme repere que Blender : Z vers le haut, l'avant regarde vers -Y.
+
+```text
+_garde = box(0.5, 0.08, 0.08)                      # _ : piece auxiliaire, non exportee
+Lame = box(0.10, 0.03, 1.0, z0=0.04) | bevel(vertical, 0.01) | mat("acier", color=(0.62, 0.66, 0.72), metallic=0.6)
+Garde = _garde | bevel(all, 0.015) | mat("laiton", color=(0.7, 0.55, 0.2))
+Manche = cyl(0.04, 0.3, segs=8, at=(0, 0, -0.19)) | mat("bois", color=(0.35, 0.22, 0.12))
+Rivets = sphere(0.012, segs=8, rings=4, at=[(0, -0.04, -0.1 - i * 0.08) for i in range(3)])
+```
+
+- **Toutes les pieces nommees** sont exportees, en objets separes. Nomme-les clairement ; donne un `mat(...)` a chacune.
+- Chaque piece doit etre un **volume ferme** : une piece ouverte ou un `cut` qui enleve tout est une erreur, avec la ligne en cause.
+- Garde peu de triangles : `segs=8` a `16` sur les ronds, `decimate(ratio=0.5)` si besoin.
+- Pas d'import de fichier, sauf `base` (un `.glb` sans squelette) : `load("base.glb")` (une piece) ou `load_scene("base.glb")` (pieces separees).
+- **Animer un modele fait dans Sculta** : place le pivot de chaque piece mobile a son articulation (`| pivot((x, y, z))`, en dernier), construis-le, puis `model_build` avec `software="blender"`, le **meme `name`** et, si tu l'as deja montre, `base="_versions/<name>.glb"` (sinon construis d'abord la forme sous `<name>-base` avec `separate: true`, puis `base="_models/<name>-base.glb"`) : chaque piece est un objet du meme nom (`bpy.data.objects["ArmL"]`), a parenter et animer comme en section 2 bis. Pour un personnage a animer sans logiciel impose, fais-le directement dans Blender.
+
+## 1 ter. Modifier un modele existant : une nouvelle VERSION, jamais un nouveau modele
+
+L'utilisateur demande une retouche (« allonge le socle », « change la couleur », « ajoute une animation », « corrige le bras ») : il veut **le meme modele**, avec ce changement et **rien d'autre**. Un modele refait de memoire est different partout, et encombre sa bibliotheque d'un doublon.
+
+1. **Retrouve le script actuel**. Modele de ce chat : `_versions/<name>.py` ou `.sculta` (la derniere version montree). Modele d'un autre chat ou de la bibliotheque : `model_search`, puis `model_get(id)`.
+2. **Modifie ce script** : ne change que les lignes concernees. N'en ecris pas un nouveau.
+3. `model_build` avec le **meme `name`** (celui du chat, ou celui que donne `model_get`) et `changes`. Pas de `-v2`, `-anime`, `-color` : l'outil refuse un nom qui ferait un doublon.
+4. **Compare** : l'outil ajoute aux rendus l'image de la version actuelle. Tout ce qui n'etait pas demande doit etre identique.
+5. Montre-le avec un bloc `rpm-model`. L'historique est garde : l'utilisateur peut revoir et restaurer une ancienne version, et `model_get` avec l'id d'une ancienne version te rend son script et son fichier.
+
+- **Partir du maillage** plutot que du script (modele sans script, texture, rig) : `base="_versions/<name>.glb"`. Ce fichier ne bouge pas pendant tes essais, contrairement a `_models/<name>.glb`. `_versions/<name>.base.glb` est le maillage dont le script actuel est parti.
+- **Modele en deux temps** (forme dans Sculta, animations dans Blender) : son script finit par une section `# === ORIGINE` : le script de la forme, en commentaires. Pour changer la forme : reconstruis-la sous un nom intermediaire (`<name>-base`, `separate: true`, sans la montrer), puis relance le script principal avec `name="<name>"` et `base="_models/<name>-base.glb"`.
+- **`separate: true`** : seulement si l'utilisateur veut un modele de plus (« fais-en un autre, en or ») ou pour un fichier intermediaire.
+- Un maillage modifie et deja importe sur Roblox doit etre **reimporte** : il recoit une nouvelle reference, a remplacer dans le jeu. Les animations inchangees gardent la leur.
 
 ## 2 bis. Squelette et animations (un modele = un maillage + des animations)
 
@@ -111,8 +157,8 @@ Quand le modele te convient, termine ta reponse par un bloc `rpm-model` (apres t
 
 L'utilisateur a deja un modele (peut-etre deja importe sur Roblox) et en veut **une animation de plus** :
 
-1. `model_search` (mots-cles) trouve le modele ; `model_get(id)` te rend **son script Blender**, ses os et l'etat de ses animations.
-2. `model_build` avec **ce script complete** de la nouvelle `animation(...)`, en reprenant le **`name`** indique par `model_get`. Ne change ni les pieces ni leurs noms (le squelette doit rester identique). Les animations deja importees sur Roblox sont conservees telles quelles.
+1. `model_search` (mots-cles) trouve le modele ; `model_get(id)` te rend **son script** (et le logiciel, Blender ou Sculta, a repasser dans `software`), ses os et l'etat de ses animations.
+2. `model_build` avec **ce script complete** de la nouvelle `animation(...)`, en reprenant le **`name`** indique par `model_get`. Garde les pieces existantes, leurs noms et leurs parents ; ajouter une piece est permis. Les animations deja importees sur Roblox sont conservees telles quelles.
 3. Verifie la planche de la nouvelle animation, puis montre le modele avec un bloc `rpm-model` (meme `file`).
 4. Si l'utilisateur veut aussi l'importer : `model_publish` avec `mesh: false` et `animations: ["Nouvelle"]` — le maillage n'est pas reimporte.
 
@@ -148,7 +194,7 @@ Un maillage organique ne se decoupe pas en pieces : tu crees **une armature** do
 2. **Armature** : `bpy.data.armatures.new`, objet lie a la scene, mode EDIT, `edit_bones.new(...)` avec `head`, `tail`, `parent` (et `use_connect` le long d'un membre). Noms clairs ; pour un humanoide, de preference ceux du R15 de Roblox : `LowerTorso` (bassin, racine), `UpperTorso`, `Head`, `LeftUpperArm`, `LeftLowerArm`, `LeftHand`, `RightUpperArm`..., `LeftUpperLeg`, `LeftLowerLeg`, `LeftFoot`, `RightUpperLeg`... Le genou et le coude legerement plies vers l'avant/l'arriere aident le calcul.
 3. **Poids** : maillage puis armature selectionnes, armature active, `bpy.ops.object.parent_set(type='ARMATURE_AUTO')`. Le rapport signale les sommets sans poids : corrige les os (trop loin du maillage) ou donne des poids a la main (`vertex_groups[...].add(...)`).
 4. **Animations** : `a.key('LeftUpperArm', image, rotation=(x, y, z))` vise l'os **par son nom** ; la rotation est dans les **axes de l'os** (Y = le long de l'os, X = flexion le plus souvent). Verifie les planches : pas de bras qui traverse le corps, pas de deformation en « papier froisse ».
-5. Un modele rigge garde **le meme squelette** d'une version a l'autre (memes noms d'os) : les animations importees sur Roblox en dependent.
+5. Un modele rigge garde **ses os** d'une version a l'autre (memes noms, memes parents) : les animations importees sur Roblox en dependent. Tu peux **ajouter** une piece ; pour en **retirer** une, mets un vide (`empty_add`) du meme nom a sa place.
 
 ## 8. Retoucher une texture (variante de couleur, sans credits)
 
@@ -156,11 +202,11 @@ Un maillage organique ne se decoupe pas en pieces : tu crees **une armature** do
 
 **Variante d'un modele de la bibliotheque = une VARIANTE DE TEXTURE, pas un nouveau modele.** L'utilisateur ne veut pas de doublons (meme maillage, autre couleur) dans sa bibliotheque :
 1. `model_get(id)` : depose `_library/<slug>.glb` et sa texture `_library/<slug>.texture.png` (regarde-la avec Read).
-2. `model_build` avec `base = _library/<slug>.glb`, un **nouveau** `name` (ex. `<slug>-bleu` ; jamais `<slug>` lui-meme, qui remplacerait le modele) et le script numpy ci-dessus. Ne touche ni au maillage ni aux UV. Regarde les rendus.
+2. `model_build` avec `base = _library/<slug>.glb`, un **nouveau** `name` et `separate: true` (ex. `<slug>-bleu` ; jamais `<slug>` lui-meme, qui remplacerait le modele) et le script numpy ci-dessus. Ne touche ni au maillage ni aux UV. Regarde les rendus.
 3. `model_texture(id, name: "bleu", from: "_models/<slug>-bleu.glb")` : la texture est extraite et ajoutee au modele. Ne montre pas le modele intermediaire avec un bloc `rpm-model` (il entrerait dans la bibliotheque).
 4. Dis a l'utilisateur d'ouvrir le modele et de choisir la texture dans la visionneuse. Pour l'importer sur Roblox : `model_publish(id, textures: ["bleu"])` (asset Image, a mettre dans `TextureID` du MeshPart ou `ColorMap` d'une SurfaceAppearance).
 
-Un modele construit dans CE chat et pas encore dans la bibliotheque : tu peux encore en faire une copie a part (`name` different), mais propose plutot de l'ajouter a la bibliotheque puis d'utiliser les variantes.
+Un modele construit dans CE chat et pas encore dans la bibliotheque : tu peux encore en faire une copie a part (`name` different, `separate: true`), mais propose plutot de l'ajouter a la bibliotheque puis d'utiliser les variantes.
 
 ## 9. Ce que tu ne fais pas
 

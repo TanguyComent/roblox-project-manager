@@ -240,8 +240,8 @@ export function meshyTools(s: MeshyToolsState): ToolDef[] {
       }
       const textured = glbHasTexture(join(s.atelier, MESHY_DIR, rawName(name, 'remesh')))
       return resume(r, `Etape 3/3 : modele reduit${credits} : _models/${name}.glb (brut : ${MESHY_DIR}/${rawName(name, 'remesh')}). C'est le modele FINAL : montre-le avec un bloc rpm-model.`
-        + (textured ? '' : ` ATTENTION : la reduction Meshy n'a pas garde la texture (aucune image de couleur dans le fichier). Dis-le a l'utilisateur ; propose de reduire plutot dans Blender, sans credits (model_build avec base="${MESHY_DIR}/${rawName(name, 'texture')}" et un modificateur Decimate, qui garde les UV et la texture).`)
-        + ` Pour le rigger et l'animer : model_build avec base="_models/${name}.glb" (le skill rpm-3d detaille la methode) ; variantes de couleur : model_texture.\n`)
+        + (textured ? '' : ` ATTENTION : la reduction Meshy n'a pas garde la texture (aucune image de couleur dans le fichier). Dis-le a l'utilisateur ; propose de reduire plutot dans Blender, sans credits (model_build avec software="blender", base="${MESHY_DIR}/${rawName(name, 'texture')}" et un modificateur Decimate, qui garde les UV et la texture).`)
+        + ` Pour le rigger et l'animer : model_build avec software="blender" et base="_models/${name}.glb" (le skill rpm-3d detaille la methode) ; variantes de couleur : model_texture.\n`)
     } catch (e) {
       if (e instanceof JobCancelled || signal.aborted) return text('Annule.', true)
       return refused(e)

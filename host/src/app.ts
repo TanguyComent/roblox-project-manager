@@ -196,6 +196,7 @@ export function createApp(db: Db, opts: { githubFor?: GithubFactory; roblox?: Ro
       robloxKey: c.req.query('r'),
       meshyKey: c.req.query('m'),
       elevenKey: c.req.query('e'),
+      models3dKey: c.req.query('d'),
       aiKey: c.req.query('i'),
       aiAccountsKey: c.req.query('ia'),
     }))

@@ -24,7 +24,7 @@ const frame = (id: string, title: string, controls = false) => `<iframe class="m
 
 /** Vignette : l'image seule (ou une pastille « 3D » quand le modele n'a pas de rendu). Le reste est dans la fenetre. */
 const card = (m: ModelRow) => `<article class="lib-card" id="m${m.id}"><a class="lib-thumb" href="/models/${m.id}/file" title="${esc(m.title)}">${
-  m.has_thumb ? `<img src="/models/${m.id}/thumb" alt="${esc(m.title)}" loading="lazy" decoding="async">` : '<span class="no-thumb">3D</span>'}</a></article>`
+  m.has_thumb ? `<img src="/models/${m.id}/thumb" alt="${esc(m.title)}" loading="lazy" decoding="async">` : '<span class="no-thumb">3D</span>'}</a>${m.version > 1 ? `<span class="version-badge" title="Version ${m.version}">v${m.version}</span>` : ''}</article>`
 
 const pageLink = (q: string, p: number) => `/models${q || p > 1 ? '?' : ''}${[q ? `q=${encodeURIComponent(q)}` : '', p > 1 ? `p=${p}` : ''].filter(Boolean).join('&')}`
 
@@ -75,6 +75,12 @@ export interface RbxExtra {
   target?: { id: string; title: string } | null
   /** Modele de la bibliotheque : ses modifications en attente de validation */
   pending?: { id: string; created_at: number }[]
+  /** Anciennes versions, la plus recente d'abord */
+  versions?: ModelRow[]
+  /** Ancienne version : le modele actuel */
+  current?: ModelRow
+  /** Autres modeles de la bibliotheque (regrouper un doublon) */
+  others?: { id: string; title: string }[]
 }
 
 const ref = (id: string | null) => (id ? `rbxassetid://${id}` : '')
@@ -108,7 +114,7 @@ export function rbxBoxHtml(m: ModelRow, csrf: string, x: RbxExtra): string {
     </form>`
   const rowId = (name: string) => x.rows.find((r) => r.name === name)?.id
   const list = entries.length ? `<ul class="rbx-list small">${entries.map((e) => `<li><span>${esc(e.name)}</span> ${e.has ? stateLine(e.status, e.reference ? e.reference.replace('rbxassetid://', '') : null, e.error) : '<span class="muted">pas de fichier pour Roblox</span>'}${e.has ? ` <a href="/models/${m.id}/animations/${rowId(e.name)}/file" download>FBX</a>` : ''}</li>`).join('')}</ul>` : ''
-  return `<div class="rbx-box"><h3>Roblox</h3>${form}${list}${m.fbx_size > 0 ? `<p class="small"><a href="/models/${m.id}/fbx" download>Telecharger le maillage (.fbx)</a></p>` : ''}</div>`
+  return `<div class="rbx-box rbx-import"><h3>Roblox</h3>${form}${list}${m.fbx_size > 0 ? `<p class="small"><a href="/models/${m.id}/fbx" download>Telecharger le maillage (.fbx)</a></p>` : ''}</div>`
 }
 
 /**
@@ -168,8 +174,58 @@ function proposalBoxHtml(m: ModelRow, csrf: string, x: RbxExtra): string {
   </div>`
 }
 
+const versionDate = (m: ModelRow) => new Date(m.updated_at ?? m.created_at).toLocaleString('fr-FR', { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' })
+const restoreForm = (v: ModelRow, csrf: string, cls: string) => `<form method="post" action="/models/${v.id}/restore" class="modal-restore">${csrfField(csrf)}<button type="submit" class="${cls}" title="Elle redevient la version actuelle ; celle d'aujourd'hui reste dans l'historique">Restaurer</button></form>`
+
+/** Historique d'un modele : la version actuelle, puis les anciennes (voir, restaurer). */
+function versionsBoxHtml(m: ModelRow, csrf: string, versions: ModelRow[]): string {
+  if (!versions.length) return ''
+  const thumb = (v: ModelRow) => (v.has_thumb ? `<img src="/models/${v.id}/thumb" alt="" loading="lazy">` : '<span class="no-thumb">3D</span>')
+  const text = (v: ModelRow, label: string) => `<span class="version-text"><strong>Version ${v.version}</strong> <span class="muted small">${label}${esc(versionDate(v))}${v.triangles ? ` · ${fmtNum(v.triangles)} triangles` : ''}${v.roblox_status === 'published' ? ' · importee sur Roblox' : ''}</span>${v.note ? `<br><span class="small">${esc(v.note)}</span>` : ''}</span>`
+  return `<div class="rbx-box versions-box"><h3>Versions</h3><ul class="version-list">
+    <li class="current">${thumb(m)}${text(m, 'actuelle · ')}</li>
+    ${versions.map((v) => `<li>${thumb(v)}${text(v, '')}<span class="version-actions"><button type="button" class="ghost" data-model-expand="${v.id}">Voir</button>${restoreForm(v, csrf, 'ghost')}</span></li>`).join('\n    ')}
+  </ul></div>`
+}
+
+/** Regrouper un doublon : ce modele devient la nouvelle version d'un autre modele de la bibliotheque. Les titres les plus proches d'abord. */
+function mergeFormHtml(m: ModelRow, csrf: string, others: { id: string; title: string }[]): string {
+  if (!others.length) return ''
+  const words = new Set(norm(m.title).split(/[^a-z0-9]+/).filter((w) => w.length > 2))
+  const score = (t: string) => norm(t).split(/[^a-z0-9]+/).filter((w) => words.has(w)).length
+  const sorted = [...others].sort((a, b) => score(b.title) - score(a.title) || a.title.localeCompare(b.title, 'fr'))
+  return `<details class="modal-manage"><summary>C'est une nouvelle version d'un autre modele</summary>
+      <form method="post" action="/models/${m.id}/merge" class="modal-merge">${csrfField(csrf)}
+        <label>Modele de ta bibliotheque <select name="target">${sorted.map((x) => `<option value="${x.id}">${esc(x.title)}</option>`).join('')}</select></label>
+        <p class="muted small">« ${esc(m.title)} » devient la version actuelle de ce modele et n'apparait plus a part. L'ancienne version reste dans l'historique.</p>
+        <button type="submit" class="primary">Regrouper</button>
+      </form>
+    </details>`
+}
+
+/** Contenu de la fenetre d'une ancienne version : consulter, comparer, restaurer. */
+function oldVersionHtml(m: ModelRow, csrf: string, x: RbxExtra): string {
+  const anims = animationsOf(m)
+  const back = x.current ? `<button type="button" class="ghost" data-model-expand="${x.current.id}">Voir la version actuelle (${x.current.version})</button>` : ''
+  return `<div class="info model-info">
+  <div class="info-viewer">${frame(m.id, m.title, true)}<p class="muted small">Glisse pour tourner, molette pour zoomer.</p></div>
+  <div class="info-body">
+    <h2 id="lib-modal-title">${esc(x.current?.title ?? m.title)}</h2>
+    <p class="model-state draft small">Ancienne version ${m.version}, du ${esc(versionDate(m))}</p>
+    ${m.note ? `<p class="lib-desc">${esc(m.note)}</p>` : ''}
+    <div class="row-actions version-actions">${restoreForm(m, csrf, 'primary')}${back}</div>
+    <dl class="info-list">
+      ${m.triangles ? `<dt>Triangles</dt><dd>${fmtNum(m.triangles)}</dd>` : ''}${anims.length ? `<dt>Animations</dt><dd>${anims.map((a) => esc(a.name)).join(', ')}</dd>` : ''}${m.roblox_asset_id ? `<dt>Roblox</dt><dd>${stateLine(m.roblox_status, m.roblox_asset_id, m.roblox_error)}</dd>` : ''}<dt>Fichier</dt><dd>GLB · ${fmtSize(m.size)}</dd>
+    </dl>
+    <p><a class="button" href="/models/${m.id}/file?download=1" download>Telecharger le .glb</a></p>
+    <form method="post" action="/models/${m.id}/delete" class="modal-delete" data-confirm="Supprimer la version ${m.version} de l'historique ? Cette action est definitive.">${csrfField(csrf)}<button type="submit" class="danger">Supprimer cette version</button></form>
+  </div>
+</div>`
+}
+
 /** Contenu de la fenetre d'un modele : visionneuse 3D, informations, import sur Roblox, modification, suppression. */
 export function modelInfoHtml(m: ModelRow, csrf: string, x: RbxExtra = { targets: [], rows: [] }): string {
+  if (m.version_of) return oldVersionHtml(m, csrf, x)
   const row = (label: string, value: string) => (value ? `<dt>${label}</dt><dd>${value}</dd>` : '')
   const dims = m.dims ? m.dims.split(',').map((x) => Number(x).toLocaleString('fr-FR')).join(' × ') : ''
   const anims = animationsOf(m)
@@ -180,12 +236,14 @@ export function modelInfoHtml(m: ModelRow, csrf: string, x: RbxExtra = { targets
     <h2 id="lib-modal-title">${esc(m.title)}</h2>
     ${m.description ? `<p class="lib-desc">${esc(m.description)}</p>` : ''}
     ${m.proposal_of ? proposalBoxHtml(m, csrf, x) : draft ? `<form method="post" action="/models/${m.id}/add" class="modal-add">${csrfField(csrf)}<p class="muted small">Ce modele n'est pas encore dans ta bibliotheque.</p><button type="submit" class="primary">Ajouter a la bibliotheque</button></form>` : `<p class="model-state ok small">✓ Dans ta bibliotheque</p>${x.pending?.length ? `<p class="model-state draft small">${x.pending.length} modification${x.pending.length > 1 ? 's' : ''} proposee${x.pending.length > 1 ? 's' : ''} par une IA, en attente de ta validation (dans le chat ou elle${x.pending.length > 1 ? 's ont' : ' a'} ete faite${x.pending.length > 1 ? 's' : ''}).</p>` : ''}`}
+    ${m.proposal_of && m.note ? `<p class="lib-desc">Ce qui change : ${esc(m.note)}</p>` : ''}
     ${meshyBoxHtml(m, csrf)}
+    ${versionsBoxHtml(m, csrf, x.versions ?? [])}
     ${rbxBoxHtml(m, csrf, x)}
     ${texturesBoxHtml(m, csrf, x)}
     <dl class="info-list">
       ${row('Animations', anims.length ? `<div class="tags">${anims.map((a) => `<span class="tag">${esc(a.name)} · ${a.duration.toLocaleString('fr-FR')} s</span>`).join('')}</div>` : '')}${row('Mots-cles', m.tags ? `<div class="tags">${chips(m.tags)}</div>` : '')}${row('Triangles', m.triangles ? fmtNum(m.triangles) : '')}${row('Sommets', m.vertices ? fmtNum(m.vertices) : '')}${row('Objets', m.objects ? fmtNum(m.objects) : '')}${row('Materiaux', m.materials ? String(m.materials) : '')}
-      ${row('Dimensions', dims ? `${dims} <span class="muted small">(unites du modele)</span>` : '')}${row('Fichier', `GLB · ${fmtSize(m.size)}${m.fbx_size > 0 ? ` · FBX ${fmtSize(m.fbx_size)}` : ''}`)}${row('Squelette', bonesOf(m).length ? `${bonesOf(m).length} os (${bonesOf(m).slice(0, 12).map((b) => esc(b.name)).join(', ')}${bonesOf(m).length > 12 ? '…' : ''})` : '')}${row('Origine', m.source === 'ai' ? `${m.meshy_task ? 'genere avec Meshy, ' : ''}construit par une IA${m.blender ? ` (Blender ${esc(m.blender)})` : ''}` : 'ajoute par toi')}${row('Ajoute le', day(m.created_at))}
+      ${row('Dimensions', dims ? `${dims} <span class="muted small">(unites du modele)</span>` : '')}${row('Fichier', `GLB · ${fmtSize(m.size)}${m.fbx_size > 0 ? ` · FBX ${fmtSize(m.fbx_size)}` : ''}`)}${row('Squelette', bonesOf(m).length ? `${bonesOf(m).length} os (${bonesOf(m).slice(0, 12).map((b) => esc(b.name)).join(', ')}${bonesOf(m).length > 12 ? '…' : ''})` : '')}${row('Origine', m.source === 'ai' ? `${m.meshy_task ? 'genere avec Meshy, ' : ''}construit par une IA${m.blender ? ` (${m.software === 'sculta' ? 'Sculta' : 'Blender'} ${esc(m.blender)})` : ''}` : 'ajoute par toi')}${row('Ajoute le', day(m.created_at))}
     </dl>
     <p><a class="button" href="/models/${m.id}/file?download=1" download>Telecharger le .glb</a></p>
     <details class="modal-manage"><summary>Modifier les informations</summary>
@@ -196,7 +254,8 @@ export function modelInfoHtml(m: ModelRow, csrf: string, x: RbxExtra = { targets
         <button type="submit" class="primary">Enregistrer</button>
       </form>
     </details>
-    <form method="post" action="/models/${m.id}/delete" class="modal-delete">${csrfField(csrf)}<button type="submit" class="danger">Supprimer ce modele</button></form>
+    ${mergeFormHtml(m, csrf, x.others ?? [])}
+    <form method="post" action="/models/${m.id}/delete" class="modal-delete"${x.versions?.length && !m.proposal_of ? ` data-confirm="Supprimer ce modele et ses ${x.versions.length + 1} versions ? Cette action est definitive."` : ''}>${csrfField(csrf)}<button type="submit" class="danger">Supprimer ce modele</button></form>
   </div>
 </div>`
 }
@@ -207,8 +266,9 @@ export function modelBlockHtml(n: number, rows: ModelRow[] | undefined): string 
   if (!m) return '<div class="model-block unavailable"><p class="muted small">Modele indisponible pour ce bloc (il n\'a pas pu etre enregistre, ou il a ete supprime).</p></div>'
   const stats = [m.triangles ? `${fmtNum(m.triangles)} triangles` : '', m.dims ? m.dims.split(',').map((x) => Number(x).toLocaleString('fr-FR')).join(' × ') : ''].filter(Boolean)
   const anims = animationsOf(m)
+  const old = !!m.version_of
   return `<div class="model-block" data-mid="${m.id}">
-    <div class="ui-preview-head"><strong>${esc(m.title)}</strong>${stats.length ? `<span class="muted small">${esc(stats.join(' · '))}</span>` : ''}${anims.length ? `<span class="chip accent" title="${esc(anims.map((x) => x.name).join(', '))}">${anims.length} animation${anims.length > 1 ? 's' : ''}</span>` : ''}<span class="model-state small ${m.in_library ? 'ok' : 'draft'}" title="${m.proposal_of ? 'Ouvre le modele en grand pour valider ou refuser la modification' : ''}">${m.in_library ? '✓ Dans ta bibliotheque' : m.proposal_of ? 'Modification a valider' : 'Pas encore dans ta bibliotheque'}</span>${m.meshy_task && !m.rig && (m.meshy_kind === 'mesh' || m.meshy_kind === 'texture') ? `<span class="chip ${m.meshy_approved ? 'ok' : 'accent'} meshy-state" title="Ouvre le modele en grand pour le valider">${m.meshy_kind === 'mesh' ? (m.meshy_approved ? '✓ Maillage valide' : 'Meshy 1/3 : maillage a valider') : (m.meshy_approved ? '✓ Texture validee' : 'Meshy 2/3 : texture a valider')}</span>` : ''}</div>
+    <div class="ui-preview-head"><strong>${esc(m.title)}</strong>${(m.version > 1 || old) && !m.proposal_of ? `<span class="chip"${m.note ? ` title="${esc(m.note)}"` : ''}>v${m.version}</span>` : ''}${stats.length ? `<span class="muted small">${esc(stats.join(' · '))}</span>` : ''}${anims.length ? `<span class="chip accent" title="${esc(anims.map((x) => x.name).join(', '))}">${anims.length} animation${anims.length > 1 ? 's' : ''}</span>` : ''}<span class="model-state small ${m.in_library ? 'ok' : 'draft'}" title="${old ? 'Ouvre le modele en grand pour voir la version actuelle ou restaurer celle-ci' : m.proposal_of ? 'Ouvre le modele en grand pour valider ou refuser la modification' : ''}">${old ? 'Ancienne version' : m.in_library ? '✓ Dans ta bibliotheque' : m.proposal_of ? 'Modification a valider' : 'Pas encore dans ta bibliotheque'}</span>${m.meshy_task && !m.rig && !old && (m.meshy_kind === 'mesh' || m.meshy_kind === 'texture') ? `<span class="chip ${m.meshy_approved ? 'ok' : 'accent'} meshy-state" title="Ouvre le modele en grand pour le valider">${m.meshy_kind === 'mesh' ? (m.meshy_approved ? '✓ Maillage valide' : 'Meshy 1/3 : maillage a valider') : (m.meshy_approved ? '✓ Texture validee' : 'Meshy 2/3 : texture a valider')}</span>` : ''}</div>
     <div class="frame-wrap">${frame(m.id, m.title)}<button type="button" class="expand-btn" data-model-expand="${m.id}" title="Ouvrir en grand : animations, ajout a la bibliotheque">⤢ Agrandir</button></div>
   </div>`
 }

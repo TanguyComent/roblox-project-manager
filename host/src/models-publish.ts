@@ -23,12 +23,14 @@ const rowOf = (db: Db, table: Table, id: string) => db.prepare(`SELECT id, roblo
 
 const result = (kind: PartResult['kind'], name: string, id: string, status: PartStatus, reference: string | null = null, error: string | null = null): PartResult => ({ kind, name, id, status, reference, error })
 
-function fail(db: Db, table: Table, kind: PartResult['kind'], name: string, id: string, error: string): PartResult {
-  db.prepare(`UPDATE ${table} SET roblox_status = 'failed', roblox_error = ?, roblox_op = NULL WHERE id = ?`).run(error.slice(0, 300), id)
+// `op` : l'operation suivie. Si le modele a change de version pendant l'examen de Roblox, son import repart de zero : la reponse tardive ne concerne plus ce contenu (l'ancienne
+// version garde l'operation et finit son suivi quand on l'ouvre).
+function fail(db: Db, table: Table, kind: PartResult['kind'], name: string, id: string, error: string, op?: string | null): PartResult {
+  db.prepare(`UPDATE ${table} SET roblox_status = 'failed', roblox_error = ?, roblox_op = NULL WHERE id = ?${op ? ' AND roblox_op = ?' : ''}`).run(error.slice(0, 300), id, ...(op ? [op] : []))
   return result(kind, name, id, 'failed', null, error)
 }
-function done(db: Db, table: Table, kind: PartResult['kind'], name: string, id: string, assetId: string): PartResult {
-  db.prepare(`UPDATE ${table} SET roblox_status = 'published', roblox_asset_id = ?, roblox_error = NULL, roblox_op = NULL, published_at = COALESCE(published_at, ?) WHERE id = ?`).run(assetId, Date.now(), id)
+function done(db: Db, table: Table, kind: PartResult['kind'], name: string, id: string, assetId: string, op: string): PartResult {
+  db.prepare(`UPDATE ${table} SET roblox_status = 'published', roblox_asset_id = ?, roblox_error = NULL, roblox_op = NULL, published_at = COALESCE(published_at, ?) WHERE id = ? AND roblox_op = ?`).run(assetId, Date.now(), id, op)
   return result(kind, name, id, 'published', referenceOfAsset(assetId))
 }
 
@@ -45,12 +47,12 @@ async function pollOne(db: Db, client: Client, userId: number, table: Table, kin
   try {
     const { key } = keyOf(db, userId, row.roblox_account_id)
     const op = await client.getAssetOperation(key, row.roblox_op)
-    if (op.error) return fail(db, table, kind, name, row.id, `Refuse par Roblox : ${op.error}`)
+    if (op.error) return fail(db, table, kind, name, row.id, `Refuse par Roblox : ${op.error}`, row.roblox_op)
     if (!op.done) return result(kind, name, row.id, 'publishing')
-    if (op.moderation === 'rejected') return fail(db, table, kind, name, row.id, `${what} refuse par la moderation de Roblox.`)
+    if (op.moderation === 'rejected') return fail(db, table, kind, name, row.id, `${what} refuse par la moderation de Roblox.`, row.roblox_op)
     if (op.moderation === 'reviewing' || !op.assetId) return result(kind, name, row.id, 'publishing')
-    return done(db, table, kind, name, row.id, op.assetId)
-  } catch (e) { return e instanceof RobloxError && e.status >= 500 ? result(kind, name, row.id, 'publishing') : fail(db, table, kind, name, row.id, e instanceof Error ? e.message : 'erreur Roblox') }
+    return done(db, table, kind, name, row.id, op.assetId, row.roblox_op)
+  } catch (e) { return e instanceof RobloxError && e.status >= 500 ? result(kind, name, row.id, 'publishing') : fail(db, table, kind, name, row.id, e instanceof Error ? e.message : 'erreur Roblox', row.roblox_op) }
 }
 
 /** Le fichier importe pour une animation : sa KeyframeSequence (R15 : poses de structure de poids 0) si elle existe, sinon son FBX. */
@@ -92,6 +94,7 @@ export async function publishModelParts(db: Db, client: Client, userId: number, 
   const m = getModel(db, userId, modelId)
   if (!m) return [result('mesh', '', modelId, 'failed', null, 'Modele introuvable.')]
   if (m.proposal_of) return [result('mesh', '', modelId, 'failed', null, "Modification en attente de validation : l'utilisateur doit la valider dans le chat avant tout import sur Roblox.")]
+  if (m.version_of) return [result('mesh', '', modelId, 'failed', null, "Ceci est une ancienne version : restaure-la d'abord pour l'importer.")]
   const { items: todo, missing } = items(db, m, listAnimationRows(db, modelId), want, listTextures(db, modelId))
   return [...missing, ...await publishItems(db, client, userId, todo, target, by, opts)]
 }
@@ -120,7 +123,7 @@ export async function publishItems(db: Db, client: Client, userId: number, todo:
     if (Number(res.changes) !== 1) { results.push(result(it.kind, it.name, it.id, 'publishing')); continue }
     try {
       const { operationId } = await client.createAsset(creds.key, { type: it.assetType, name: it.assetName, description: it.description, creator: target.creator, data: it.data, contentType: it.contentType, fileName: it.fileName })
-      db.prepare(`UPDATE ${it.table} SET roblox_op = ? WHERE id = ?`).run(operationId, it.id)
+      db.prepare(`UPDATE ${it.table} SET roblox_op = ? WHERE id = ? AND roblox_status = 'publishing'`).run(operationId, it.id)
       const first = await pollOne(db, client, userId, it.table, it.kind, it.name, rowOf(db, it.table, it.id)!)
       results.push(first)
       if (first.status === 'publishing') pending.push(it)

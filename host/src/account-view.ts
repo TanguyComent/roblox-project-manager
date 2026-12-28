@@ -11,6 +11,7 @@ import { EXPIRY_WARNING_MS, canPublish, listAccounts, listAuthorizedGroups, mana
 import { RobloxError, type RobloxClient } from './roblox.ts'
 import { elevenKeyInfo } from './elevenlabs.ts'
 import { meshyKeyInfo } from './meshy.ts'
+import { defaultSoftwareOf } from './model-settings.ts'
 import { accountPage } from './views.ts'
 
 type Auth = NonNullable<Context<Env>['var']['auth']>
@@ -37,7 +38,7 @@ const withTimeout = <T>(p: Promise<T>, ms: number): Promise<T> =>
 // Rend la page Compte (utilisee par la page elle-meme et par les formulaires qui re-affichent une erreur).
 export async function renderAccount(
   db: Db, hub: WorkerHub, roblox: RobloxClient, a: Auth,
-  extra: { notice?: string; githubError?: string; githubNotice?: string; githubKey?: string; robloxError?: string; robloxKey?: string; meshyError?: string; meshyKey?: string; elevenError?: string; elevenKey?: string; aiKey?: string; aiAccountsError?: string; aiAccountsKey?: string } = {},
+  extra: { notice?: string; githubError?: string; githubNotice?: string; githubKey?: string; robloxError?: string; robloxKey?: string; meshyError?: string; meshyKey?: string; elevenError?: string; elevenKey?: string; models3dKey?: string; aiKey?: string; aiAccountsError?: string; aiAccountsKey?: string } = {},
 ) {
   const c = getConnection(db, a.user.id)
   const now = Date.now()
@@ -71,6 +72,7 @@ export async function renderAccount(
     eleven: { key: elevenKeyInfo(db, a.user.id) ?? null, error: extra.elevenError, notice: ELEVEN_NOTICES[extra.elevenKey ?? ''] },
     ai: { catalog: aiCatalog(db, a.user.id), choice: aiDefaultOf(db, a.user.id), notice: extra.aiKey === 'saved' ? 'Reglage enregistre.' : undefined },
     aiAccounts: { body: accountsCardBody(db, hub, a), error: extra.aiAccountsError, notice: AI_ACCOUNTS_NOTICES[extra.aiAccountsKey ?? ''], insecure: !config.secureCookies },
+    models3d: { software: defaultSoftwareOf(db, a.user.id), notice: extra.models3dKey === 'saved' ? 'Reglage enregistre.' : undefined },
     github: {
       connection: c ? { login: c.login, template: c.template_repo ?? '', branch: c.template_branch ?? '', uiTemplate: c.ui_template_repo ?? '', uiBranch: c.ui_template_branch ?? '', owner: c.default_owner ?? '' } : null,
       error: extra.githubError, notice: extra.githubNotice ?? GITHUB_NOTICES[extra.githubKey ?? ''],

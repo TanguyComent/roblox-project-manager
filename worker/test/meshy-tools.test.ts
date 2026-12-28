@@ -99,7 +99,7 @@ test('meshy_generate : refus clairs, erreurs du Host transmises sans panique, re
 
 test('meshy_texture : seulement un maillage Meshy deja montre ; vise le modele du Host ; remplace le modele et garde la cible de mise a jour', async () => {
   const uploads: ModelUpload[] = []
-  const sync = new ModelSync(tmp(), { upload: async (m) => { uploads.push(m); return ID(7) }, attach: async () => {}, addAnimation: async () => 'added' }, () => {})
+  const sync = new ModelSync(tmp(), { upload: async (m) => { uploads.push(m); return { id: ID(7) } }, attach: async () => {}, addAnimation: async () => 'added' }, () => {})
   const t = setup({ sync })
   assert.match(textOf(await t.tex({ name: 'inconnu' })), /Aucun modele Meshy/)
   await t.gen({ image_id: ID(9), name: 'chevalier' })
@@ -126,7 +126,7 @@ test('meshy_texture : seulement un maillage Meshy deja montre ; vise le modele d
 test('meshy_reduce : apres la texture seulement ; polycount borne a 20000 ; modele final avec FBX ; alerte si la texture est perdue', async () => {
   const uploads: ModelUpload[] = []
   const atelier = tmp()
-  const sync = new ModelSync(atelier, { upload: async (m) => { uploads.push(m); return ID(7) }, attach: async () => {}, addAnimation: async () => 'added' }, () => {})
+  const sync = new ModelSync(atelier, { upload: async (m) => { uploads.push(m); return { id: ID(7) } }, attach: async () => {}, addAnimation: async () => 'added' }, () => {})
   const t = setup({ sync, atelier })
   await t.gen({ image_id: ID(9), name: 'chevalier' })
   writeFileSync(join(t.atelier, '_models', 'chevalier.host'), ID(5))
@@ -154,7 +154,7 @@ test('meshy_reduce : apres la texture seulement ; polycount borne a 20000 ; mode
 test('envoi au Host : la tache Meshy accompagne le modele et son identifiant est garde ; model_build sur une etape intermediaire sort des etapes Meshy', async () => {
   const atelier = tmp()
   const uploads: ModelUpload[] = []
-  const sync = new ModelSync(atelier, { upload: async (m) => { uploads.push(m); return ID(7) }, attach: async () => {}, addAnimation: async () => 'added' }, () => {})
+  const sync = new ModelSync(atelier, { upload: async (m) => { uploads.push(m); return { id: ID(7) } }, attach: async () => {}, addAnimation: async () => 'added' }, () => {})
   mkdirSync(join(atelier, '_meshy'), { recursive: true })
   writeFileSync(join(atelier, '_meshy', 'orc.glb'), GLB)
   const { api } = fakeApi()

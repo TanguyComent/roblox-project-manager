@@ -5,6 +5,7 @@ import { aiAccountsCard, type AiAccountsCardData } from './ai-account-views.ts'
 import { aiSelects } from './ai-selects.ts'
 import type { AiChoice, ProviderInfo } from './chats.ts'
 import { config } from './config.ts'
+import { SOFTWARES_3D, type Software3d } from './model-settings.ts'
 
 // Version de la feuille de style (date de modification) : l'adresse change des qu'elle change, donc pas de cache perime.
 const fileVersion = (name: string) => { try { return Math.floor(statSync(join(import.meta.dirname, '..', 'public', name)).mtimeMs) } catch { return 0 } }
@@ -381,7 +382,26 @@ function aiCard(d: AiCardData, csrf: string) {
 </section>`
 }
 
-export function accountPage(o: Viewer & { recoveryLeft: number; notice?: string; github: GithubCardData; roblox: RobloxCardData; meshy: MeshyCardData; eleven: MeshyCardData; ai: AiCardData; aiAccounts: AiAccountsCardData }) {
+export interface Models3dCardData { software: Software3d; notice?: string }
+
+function models3dCard(m: Models3dCardData, csrf: string) {
+  return `
+<section class="card" id="models3d">
+  <h2>Modeles 3D</h2>
+  ${alert(m.notice, 'ok')}
+  <p class="muted">Le logiciel que les IA utilisent pour construire un modele 3D quand tu n'en precises pas. Si tu en nommes un dans ta demande, c'est lui qui est utilise.
+  Les squelettes, les animations et les textures passent toujours par Blender : Sculta ne sait pas les faire. Le logiciel choisi doit etre installe sur ton Worker (page Workers).</p>
+  <form method="post" action="/account/models3d" autocomplete="off">
+    ${csrfField(csrf)}
+    <label>Default 3D software
+      <select name="software">${Object.entries(SOFTWARES_3D).map(([id, label]) => `<option value="${id}"${id === m.software ? ' selected' : ''}>${label}</option>`).join('')}</select>
+    </label>
+    <div class="actions"><button class="primary" type="submit">Enregistrer</button></div>
+  </form>
+</section>`
+}
+
+export function accountPage(o: Viewer & { recoveryLeft: number; notice?: string; github: GithubCardData; roblox: RobloxCardData; meshy: MeshyCardData; eleven: MeshyCardData; ai: AiCardData; aiAccounts: AiAccountsCardData; models3d: Models3dCardData }) {
   return appPage('Compte', o, 'account', `
 <section class="card">
   <h1>Compte</h1>
@@ -392,6 +412,7 @@ ${aiCard(o.ai, o.csrf)}
 ${aiAccountsCard(o.aiAccounts, o.csrf ?? '')}
 ${robloxCard(o.roblox, o.csrf)}
 ${githubCard(o.github, o.csrf)}
+${models3dCard(o.models3d, o.csrf)}
 ${meshyCard(o.meshy, o.csrf)}
 ${elevenCard(o.eleven, o.csrf)}
 <section class="card">

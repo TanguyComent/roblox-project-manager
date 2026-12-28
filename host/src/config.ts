@@ -43,7 +43,9 @@ export const config = {
     /** Un fichier FBX envoye a Roblox (maillage ou animation) : Roblox refuse plus de 20 Mo. */
     maxFbx: Number(env.MODELS_MAX_FBX_MB ?? 20) * 1048576,
     maxModels: Number(env.MODELS_MAX_COUNT ?? 500),
-    userQuota: Number(env.MODELS_QUOTA_MB ?? 1024) * 1048576,
+    userQuota: Number(env.MODELS_QUOTA_MB ?? 4096) * 1048576, // versions comprises
+    /** Anciennes versions gardees par modele : au-dela, les plus anciennes sont supprimees. */
+    maxVersions: Number(env.MODELS_MAX_VERSIONS ?? 15),
   },
   // RoGit (versionnage de la 3D des places, voir rogit.ts) : l'executable et le dossier de ses depots (un par emplacement de chaque projet).
   rogit: {
