@@ -95,7 +95,7 @@ function start() {
         if (withControls) buildControls(gltf.animations)
       }
       setupChecker(model, Math.max(size.x, size.y, size.z, 0.001) / 16)
-      if (withControls) buildTextures(model)
+      if (withControls) { buildTextures(model); buildRig(model, Math.max(size.x, size.y, size.z, 0.001)) }
     },
     undefined,
     () => say("Ce modele n'a pas pu etre charge (fichier illisible ?)."),
@@ -253,6 +253,64 @@ function start() {
     select.value = '0'
     start('0') // la premiere animation joue des l'ouverture
   }
+
+  // --- squelette (version agrandie) : case « Show rig », decochee au depart ---
+  // Une bille par articulation, un os en pointe du parent vers l'enfant, dessines PAR-DESSUS le maillage ; ils suivent l'animation.
+  function buildRig(model, size) {
+    const bones = []
+    model.traverse((o) => { if (o.isBone) bones.push(o) })
+    const label = document.createElement('label')
+    const box = document.createElement('input')
+    box.type = 'checkbox'
+    box.checked = false
+    label.append(box, document.createTextNode(' Show rig'))
+    const el = bar()
+    el.insertBefore(label, el.querySelector('.mv-time'))
+    if (!bones.length) { box.disabled = true; label.title = "Ce modele n'a pas de rig"; label.style.opacity = '.5'; return }
+
+    const links = bones.filter((b) => b.parent && b.parent.isBone)
+    const overlay = (geometry, color, count, order) => {
+      const mesh = new THREE.InstancedMesh(geometry, new THREE.MeshLambertMaterial({ color, emissive: color, emissiveIntensity: 0.35, flatShading: true, transparent: true, opacity: 0.9, depthTest: false, depthWrite: false }), count)
+      mesh.frustumCulled = false // les instances bougent avec l'animation
+      mesh.renderOrder = order
+      return mesh
+    }
+    // os : octaedre de hauteur 1 le long de +Y, le plus large a 15 % du cote du parent
+    const shape = new THREE.OctahedronGeometry(1, 0)
+    const pos = shape.attributes.position
+    for (let i = 0; i < pos.count; i++) { const y = pos.getY(i); pos.setY(i, y > 0.5 ? 1 : y < -0.5 ? 0 : 0.15) }
+    const links3d = overlay(shape, 0x4da3ff, links.length, 1000)
+    const joints3d = overlay(new THREE.SphereGeometry(size * 0.011, 12, 8), 0xffb020, bones.length, 1001)
+    const rig = new THREE.Group()
+    rig.visible = false
+    rig.add(links3d, joints3d)
+    scene.add(rig)
+
+    const up = new THREE.Vector3(0, 1, 0)
+    const a = new THREE.Vector3()
+    const b = new THREE.Vector3()
+    const dir = new THREE.Vector3()
+    const scale = new THREE.Vector3()
+    const q = new THREE.Quaternion()
+    const m = new THREE.Matrix4()
+    rigUpdate = () => {
+      if (!rig.visible) return
+      model.updateMatrixWorld()
+      bones.forEach((bone, i) => joints3d.setMatrixAt(i, m.makeTranslation(a.setFromMatrixPosition(bone.matrixWorld))))
+      links.forEach((bone, i) => {
+        a.setFromMatrixPosition(bone.parent.matrixWorld)
+        dir.subVectors(b.setFromMatrixPosition(bone.matrixWorld), a)
+        const length = dir.length()
+        const width = Math.min(length * 0.12, size * 0.02)
+        if (length > 1e-6) q.setFromUnitVectors(up, dir.divideScalar(length)); else q.identity()
+        links3d.setMatrixAt(i, m.compose(a, q, scale.set(width, length, width)))
+      })
+      joints3d.instanceMatrix.needsUpdate = true
+      links3d.instanceMatrix.needsUpdate = true
+    }
+    box.addEventListener('change', () => { rig.visible = box.checked; invalidate() })
+  }
+  let rigUpdate = null
   let timeUpdate = null
   let isPlaying = () => false
 
@@ -264,6 +322,7 @@ function start() {
     controls.update() // amorti et rotation automatique : emet « change » tant que la camera bouge
     if (!dirty && !playing) return
     dirty = false
+    if (rigUpdate) rigUpdate()
     renderer.render(scene, camera)
   }
   // rien du tout quand la visionneuse n'est pas visible (cadre sorti de l'ecran, onglet cache)
