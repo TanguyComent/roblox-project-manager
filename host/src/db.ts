@@ -588,6 +588,220 @@ export const MIGRATIONS = [
    ALTER TABLE chats ADD COLUMN context_tokens INTEGER;
    ALTER TABLE chats ADD COLUMN relay_note TEXT;
    ALTER TABLE chats ADD COLUMN relay_count INTEGER NOT NULL DEFAULT 0;`,
+  // 41 : contexte v2 d'un projet : tableaux blancs (voir boards.ts). Un sous-tableau est un element (child_id) du tableau qui le contient ; column_id : element range dans
+  //      une colonne (pos : son rang) ; from_id / to_id : extremites d'une fleche ; deleted_at : supprime, encore recuperable. AUTOINCREMENT : identifiants jamais reutilises.
+  `CREATE TABLE boards (
+     id INTEGER PRIMARY KEY AUTOINCREMENT,
+     project_id INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+     title TEXT NOT NULL,
+     root INTEGER NOT NULL DEFAULT 0,
+     created_at INTEGER NOT NULL
+   );
+   CREATE INDEX boards_project ON boards(project_id);
+   CREATE UNIQUE INDEX boards_root ON boards(project_id) WHERE root = 1;
+   CREATE TABLE board_items (
+     id INTEGER PRIMARY KEY AUTOINCREMENT,
+     board_id INTEGER NOT NULL REFERENCES boards(id) ON DELETE CASCADE,
+     kind TEXT NOT NULL CHECK (kind IN ('note', 'board', 'column', 'image', 'link', 'arrow')),
+     x INTEGER NOT NULL, y INTEGER NOT NULL, w INTEGER NOT NULL, z INTEGER NOT NULL DEFAULT 0,
+     column_id INTEGER REFERENCES board_items(id) ON DELETE SET NULL,
+     pos INTEGER NOT NULL DEFAULT 0,
+     text TEXT NOT NULL DEFAULT '',     -- note : Markdown ; colonne et lien : titre ; image : legende ; fleche : libelle (titre d'un sous-tableau : boards.title)
+     color TEXT NOT NULL DEFAULT '',
+     url TEXT NOT NULL DEFAULT '',
+     source TEXT,                       -- image : 'upload' (board_files), 'library' ou 'model'
+     ref TEXT,
+     child_id INTEGER UNIQUE REFERENCES boards(id) ON DELETE CASCADE,
+     from_id INTEGER REFERENCES board_items(id) ON DELETE CASCADE,
+     to_id INTEGER REFERENCES board_items(id) ON DELETE CASCADE,
+     created_at INTEGER NOT NULL,
+     updated_at INTEGER NOT NULL,
+     deleted_at INTEGER
+   );
+   CREATE INDEX board_items_board ON board_items(board_id);
+   CREATE INDEX board_items_column ON board_items(column_id);
+   CREATE INDEX board_items_from ON board_items(from_id);
+   CREATE INDEX board_items_to ON board_items(to_id);
+   CREATE TABLE board_files (
+     id TEXT PRIMARY KEY,
+     project_id INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+     mime TEXT NOT NULL,
+     size INTEGER NOT NULL,
+     created_at INTEGER NOT NULL
+   );`,
+  // 42 : icone d'un sous-board, choisie par l'utilisateur (un emoji ; vide : l'icone par defaut).
+  `ALTER TABLE boards ADD COLUMN icon TEXT NOT NULL DEFAULT '';`,
+  // 43 : reference vers un board range ailleurs (kind 'ref', target_id) et dessins (kind 'drawing', traits dans board_drawings). La liste des sortes est un CHECK : la table est recopiee. Ses cles etrangeres vers elle-meme visent
+  //      la NOUVELLE table (RENAME les suit) : supprimer l'ancienne n'efface donc rien par cascade.
+  `CREATE TABLE board_items_new (
+     id INTEGER PRIMARY KEY AUTOINCREMENT,
+     board_id INTEGER NOT NULL REFERENCES boards(id) ON DELETE CASCADE,
+     kind TEXT NOT NULL CHECK (kind IN ('note', 'board', 'ref', 'column', 'image', 'drawing', 'link', 'arrow')),
+     x INTEGER NOT NULL, y INTEGER NOT NULL, w INTEGER NOT NULL, z INTEGER NOT NULL DEFAULT 0,
+     column_id INTEGER REFERENCES board_items_new(id) ON DELETE SET NULL,
+     pos INTEGER NOT NULL DEFAULT 0,
+     text TEXT NOT NULL DEFAULT '',
+     color TEXT NOT NULL DEFAULT '',
+     url TEXT NOT NULL DEFAULT '',
+     source TEXT,
+     ref TEXT,
+     child_id INTEGER UNIQUE REFERENCES boards(id) ON DELETE CASCADE,
+     target_id INTEGER REFERENCES boards(id) ON DELETE CASCADE,
+     from_id INTEGER REFERENCES board_items_new(id) ON DELETE CASCADE,
+     to_id INTEGER REFERENCES board_items_new(id) ON DELETE CASCADE,
+     created_at INTEGER NOT NULL,
+     updated_at INTEGER NOT NULL,
+     deleted_at INTEGER
+   );
+   PRAGMA defer_foreign_keys = ON;
+   INSERT INTO board_items_new (id, board_id, kind, x, y, w, z, column_id, pos, text, color, url, source, ref, child_id, from_id, to_id, created_at, updated_at, deleted_at) SELECT id, board_id, kind, x, y, w, z, column_id, pos, text, color, url, source, ref, child_id, from_id, to_id, created_at, updated_at, deleted_at FROM board_items;
+   UPDATE sqlite_sequence SET seq = (SELECT seq FROM sqlite_sequence WHERE name = 'board_items') WHERE name = 'board_items_new';
+   DROP TABLE board_items;
+   ALTER TABLE board_items_new RENAME TO board_items;
+   CREATE INDEX board_items_board ON board_items(board_id);
+   CREATE INDEX board_items_column ON board_items(column_id);
+   CREATE INDEX board_items_from ON board_items(from_id);
+   CREATE INDEX board_items_to ON board_items(to_id);
+   CREATE INDEX board_items_target ON board_items(target_id);
+   CREATE TABLE board_drawings (
+     item_id INTEGER PRIMARY KEY REFERENCES board_items(id) ON DELETE CASCADE,
+     rev INTEGER NOT NULL,
+     ratio REAL NOT NULL,
+     data TEXT NOT NULL
+   );`,
+  // 44 : points d'inflexion d'une fleche (JSON [[u, v], ...] dans le repere de la fleche : u le long de l'axe entre les centres de ses deux elements, v perpendiculaire, en
+  //      fraction de la distance entre ces centres ; la courbe suit donc les elements quand ils bougent). Vide : fleche droite.
+  `ALTER TABLE board_items ADD COLUMN points TEXT NOT NULL DEFAULT '';`,
+  // 45 : branche de depart d'un chat (null : la branche principale). « balancing » : le chat regle les conflits du tableur (voir balancing-sync.ts).
+  `ALTER TABLE chats ADD COLUMN base_branch TEXT;`,
+  // 46 : logiciel 3D (Blender ou Sculta) : celui qui a construit un modele (langage de son script ; la colonne `blender` garde la version de ce logiciel), et celui que les
+  //      agents utilisent par defaut (reglage du compte, voir model-settings.ts).
+  `ALTER TABLE models ADD COLUMN software TEXT NOT NULL DEFAULT 'blender';
+   CREATE TABLE model_settings (
+     user_id INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+     default_software TEXT NOT NULL DEFAULT 'blender' CHECK (default_software IN ('blender', 'sculta'))
+   );`,
+  // 47 : IA d'un chat (Claude Code ou Codex), et celle a qui appartient la conversation session_id : une conversation ne se reprend pas dans l'autre CLI.
+  `ALTER TABLE chats ADD COLUMN provider TEXT NOT NULL DEFAULT 'claude' CHECK (provider IN ('claude', 'codex'));
+   ALTER TABLE chats ADD COLUMN session_provider TEXT NOT NULL DEFAULT 'claude' CHECK (session_provider IN ('claude', 'codex'));`,
+  // 48 : reglage « Default model » du compte : IA, modele et effort d'un nouveau chat (null : la valeur par defaut de cette IA). Voir aiDefaultOf dans chats.ts.
+  `CREATE TABLE ai_settings (
+     user_id INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+     provider TEXT NOT NULL CHECK (provider IN ('claude', 'codex')),
+     model TEXT,
+     effort TEXT
+   );`,
+  // 49 : comptes IA (voir ai-accounts.ts) : comptes enregistres, compte actif de chaque IA (aucune ligne : celui de la machine du Worker), derniers pourcentages
+  //      d'utilisation connus (scope « a:<compte> » ou « w:<Worker> »), et compte a qui appartient la conversation d'un chat (une session Codex ne se reprend pas ailleurs).
+  `CREATE TABLE ai_accounts (
+     id INTEGER PRIMARY KEY AUTOINCREMENT,
+     user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+     provider TEXT NOT NULL CHECK (provider IN ('claude', 'codex')),
+     kind TEXT NOT NULL CHECK (kind IN ('oauth_token', 'api_key', 'chatgpt')),
+     label TEXT NOT NULL,
+     acc_key TEXT NOT NULL UNIQUE,
+     secret_enc TEXT,
+     secret_hint TEXT,
+     email TEXT,
+     plan TEXT,
+     expires_at INTEGER,
+     cost_usd REAL NOT NULL DEFAULT 0,
+     created_at INTEGER NOT NULL,
+     UNIQUE (user_id, provider, label)
+   );
+   CREATE TABLE ai_active (
+     user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+     provider TEXT NOT NULL CHECK (provider IN ('claude', 'codex')),
+     account_id INTEGER NOT NULL REFERENCES ai_accounts(id) ON DELETE CASCADE,
+     PRIMARY KEY (user_id, provider)
+   );
+   CREATE TABLE ai_usage (
+     user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+     provider TEXT NOT NULL CHECK (provider IN ('claude', 'codex')),
+     scope TEXT NOT NULL,
+     usage_json TEXT NOT NULL,
+     PRIMARY KEY (user_id, provider, scope)
+   );
+   ALTER TABLE chats ADD COLUMN session_account INTEGER;`,
+  // 50 : compte IA propre a un chat, par IA. Aucune ligne : le chat suit le compte par defaut (ai_active) ; account_id null : le compte du PC.
+  `CREATE TABLE chat_ai_accounts (
+     chat_id INTEGER NOT NULL REFERENCES chats(id) ON DELETE CASCADE,
+     provider TEXT NOT NULL CHECK (provider IN ('claude', 'codex')),
+     account_id INTEGER REFERENCES ai_accounts(id) ON DELETE CASCADE,
+     PRIMARY KEY (chat_id, provider)
+   );
+   CREATE INDEX chat_ai_accounts_account ON chat_ai_accounts(account_id);`,
+  // 51 : ElevenLabs : une cle d'API par compte (chiffree), et les sons : ceux crees par les IA des chats, et la bibliotheque de l'utilisateur (`in_library` : fichiers deposes, sons du chat gardes ou publies). Voir sounds.ts et sound-library.ts.
+  `CREATE TABLE elevenlabs_keys (
+     user_id INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+     key_enc TEXT NOT NULL,
+     key_hint TEXT NOT NULL,
+     updated_at INTEGER NOT NULL
+   );
+   CREATE TABLE sounds (
+     id TEXT PRIMARY KEY,
+     user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+     project_id INTEGER REFERENCES projects(id) ON DELETE SET NULL,
+     chat_id INTEGER REFERENCES chats(id) ON DELETE SET NULL,
+     job_id INTEGER,
+     source TEXT NOT NULL CHECK (source IN ('generated', 'upload')),
+     in_library INTEGER NOT NULL DEFAULT 0,
+     status TEXT NOT NULL DEFAULT 'sorted' CHECK (status IN ('pending', 'sorting', 'sorted')),
+     sort_job_id INTEGER,
+     kind TEXT NOT NULL CHECK (kind IN ('effect', 'music')),
+     title TEXT NOT NULL,
+     prompt TEXT NOT NULL DEFAULT '',
+     description TEXT NOT NULL DEFAULT '',
+     category TEXT NOT NULL DEFAULT '',
+     subject TEXT NOT NULL DEFAULT '',
+     tags TEXT NOT NULL DEFAULT '',
+     file_name TEXT NOT NULL DEFAULT '',
+     origin TEXT NOT NULL DEFAULT '',
+     hint TEXT NOT NULL DEFAULT '',
+     mime TEXT NOT NULL DEFAULT 'audio/mpeg',
+     duration_ms INTEGER NOT NULL,
+     sample_rate INTEGER NOT NULL DEFAULT 44100,
+     looped INTEGER NOT NULL DEFAULT 0,
+     size INTEGER NOT NULL,
+     sha256 TEXT NOT NULL DEFAULT '',
+     credits INTEGER,
+     created_at INTEGER NOT NULL,
+     roblox_status TEXT NOT NULL DEFAULT 'unpublished',
+     roblox_asset_id TEXT,
+     roblox_op TEXT,
+     roblox_error TEXT,
+     roblox_owner TEXT,
+     roblox_account_id INTEGER,
+     published_by TEXT,
+     published_at INTEGER
+   );
+   CREATE INDEX sounds_job ON sounds(job_id);
+   CREATE INDEX sounds_chat ON sounds(chat_id);
+   CREATE INDEX sounds_project ON sounds(project_id, created_at DESC);
+   CREATE INDEX sounds_user ON sounds(user_id, in_library, created_at DESC);`,
+
+  // 52 : modeles annonces par les CLI d'IA de chaque Worker ({ claude: [...], codex: [...] }), pour les menus « Modele » et « Effort ». Voir aiCatalog dans chats.ts.
+  `ALTER TABLE workers ADD COLUMN models_json TEXT NOT NULL DEFAULT '{}';`,
+
+  // 53 : place de test gardee par son chat parce que le commit RoGit de sa liberation a echoue : sa 3D n'existe que sur la place. « Merger dans main »
+  // ne relit pas la place (RoGit fait foi) : il ne doit donc ni fusionner la 3D sans elle, ni rendre la place.
+  `ALTER TABLE place_leases ADD COLUMN uncommitted INTEGER NOT NULL DEFAULT 0;`,
+
+  // 54 : versions d'un modele 3D (voir model-versions.ts). `version` : numero de la version actuelle ; une ancienne version est une ligne a part, figee (version_of = le
+  // modele), avec ses fichiers et son etat sur Roblox. note : ce qui a change. fbx_sha et motion (empreinte du mouvement) : reconnaitre un fichier inchange.
+  // model_aliases : identifiant disparu (modification validee ou refusee, doublon regroupe) -> le modele qui le remplace.
+  `ALTER TABLE models ADD COLUMN version INTEGER NOT NULL DEFAULT 1;
+   ALTER TABLE models ADD COLUMN version_of TEXT REFERENCES models(id) ON DELETE CASCADE;
+   ALTER TABLE models ADD COLUMN note TEXT NOT NULL DEFAULT '';
+   ALTER TABLE models ADD COLUMN updated_at INTEGER;
+   ALTER TABLE models ADD COLUMN fbx_sha TEXT NOT NULL DEFAULT '';
+   ALTER TABLE model_animations ADD COLUMN motion TEXT NOT NULL DEFAULT '';
+   CREATE INDEX models_versions ON models(version_of, version);
+   CREATE TABLE model_aliases (
+     id TEXT PRIMARY KEY,
+     model_id TEXT NOT NULL REFERENCES models(id) ON DELETE CASCADE
+   );
+   CREATE INDEX model_aliases_model ON model_aliases(model_id);`,
 ]
 
 export function openDb(file?: string): Db {
