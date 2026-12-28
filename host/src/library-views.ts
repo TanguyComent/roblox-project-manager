@@ -50,19 +50,51 @@ export function matches(img: LibraryImage, q: string): boolean {
   return words.every((w) => hay.includes(w))
 }
 
-const pageLink = (o: { view: View; group: Group; q: string }, p: number) => `/library?view=${o.view}&group=${o.group}${o.q ? `&q=${encodeURIComponent(o.q)}` : ''}${p > 1 ? `&p=${p}` : ''}`
+const pageLink = (base: string, o: { view: View; group: string; q: string }, p: number) => `${base}?view=${o.view}&group=${o.group}${o.q ? `&q=${encodeURIComponent(o.q)}` : ''}${p > 1 ? `&p=${p}` : ''}`
 
-function pager(o: { view: View; group: Group; q: string }, page: number, pages: number, total: number): string {
-  if (pages <= 1) return `<p class="muted small lib-count">${total} image(s)</p>`
+function pager(link: (p: number) => string, noun: string, page: number, pages: number, total: number): string {
+  if (pages <= 1) return `<p class="muted small lib-count">${total} ${noun}(s)</p>`
   const nums = new Set([1, pages, page - 2, page - 1, page, page + 1, page + 2].filter((n) => n >= 1 && n <= pages))
   const items: string[] = []
   let last = 0
   for (const n of [...nums].sort((a, b) => a - b)) {
     if (n - last > 1) items.push('<span class="gap">…</span>')
-    items.push(n === page ? `<span class="cur" aria-current="page">${n}</span>` : `<a href="${pageLink(o, n)}">${n}</a>`)
+    items.push(n === page ? `<span class="cur" aria-current="page">${n}</span>` : `<a href="${link(n)}">${n}</a>`)
     last = n
   }
-  return `<nav class="lib-pages" aria-label="Pages"><span class="muted small">${total} image(s) · ${PAGE_SIZE} par page</span>${page > 1 ? `<a href="${pageLink(o, page - 1)}">‹ Precedente</a>` : ''}${items.join('')}${page < pages ? `<a href="${pageLink(o, page + 1)}">Suivante ›</a>` : ''}</nav>`
+  return `<nav class="lib-pages" aria-label="Pages"><span class="muted small">${total} ${noun}(s) · ${PAGE_SIZE} par page</span>${page > 1 ? `<a href="${link(page - 1)}">‹ Precedente</a>` : ''}${items.join('')}${page < pages ? `<a href="${link(page + 1)}">Suivante ›</a>` : ''}</nav>`
+}
+
+export interface GroupedGrid<T> {
+  /** elements deja tries (par groupe s'il y en a) */ items: T[]; /** nom du groupe d'un element ; null : pas de sections */ key: ((i: T) => string) | null; card: (i: T) => string
+  /** adresse de la bibliotheque (/library, /sounds) */ base: string; noun: string; csrf: string; view: View; group: string; q: string; page?: number; gridClass?: string; /** false : groupes fixes, sans renommage */ rename?: boolean
+}
+
+/** Une page d'elements, en sections (nom, nombre, renommage) ou a plat. Commun aux bibliotheques d'images et de sons. */
+export function groupedGridHtml<T>(o: GroupedGrid<T>): string {
+  const pages = Math.max(1, Math.ceil(o.items.length / PAGE_SIZE))
+  const page = Math.min(Math.max(1, Math.floor(o.page ?? 1) || 1), pages)
+  const slice = o.items.slice((page - 1) * PAGE_SIZE, page * PAGE_SIZE)
+  const grid = (list: T[]) => `<div class="${o.gridClass ?? 'lib-grid'}">${list.map(o.card).join('')}</div>`
+  const parts: string[] = []
+  if (!o.key) parts.push(grid(slice))
+  else {
+    const totals = new Map<string, number>()
+    for (const i of o.items) totals.set(o.key(i), (totals.get(o.key(i)) ?? 0) + 1)
+    const runs: { name: string; list: T[] }[] = []
+    for (const i of slice) {
+      const last = runs.at(-1)
+      if (last && last.name === o.key(i)) last.list.push(i); else runs.push({ name: o.key(i), list: [i] })
+    }
+    for (const { name: n, list } of runs) {
+      const rename = n === '(non defini)' || o.rename === false ? '' : `<details class="lib-rename"><summary>Renommer / fusionner</summary>
+      <form method="post" action="${o.base}/rename">${csrfField(o.csrf)}<input type="hidden" name="facet" value="${o.group}"><input type="hidden" name="from" value="${esc(n)}">
+        <input type="text" name="to" maxlength="40" value="${esc(n)}" aria-label="Nouveau nom" required><button type="submit">Renommer</button></form>
+      <p class="muted small">Un nom deja existant fusionne les deux groupes.</p></details>`
+      parts.push(`<section><h2><span class="folder">${esc(n)}</span> <span class="count">${totals.get(n) ?? list.length}</span>${rename}</h2>${grid(list)}</section>`)
+    }
+  }
+  return `${parts.join('\n')}\n${pager((p) => pageLink(o.base, o, p), o.noun, page, pages, o.items.length)}`
 }
 
 /** Contenu de la grille (renvoye tel quel par /library/live). Une page (48 images) a la fois : le navigateur ne charge que celles-la, jamais toute la bibliotheque. */
@@ -82,29 +114,7 @@ export function libraryGridHtml(images: LibraryImage[], csrf: string, opts: Grid
   const flat = view === 'pending' || group === 'recent'
   const key = (i: LibraryImage) => (group === 'recent' ? '' : i[group]) || '(non defini)'
   const ordered = group === 'recent' ? [...shown].sort(byRecent) : view === 'sorted' ? [...shown].sort((a, b) => key(a).localeCompare(key(b)) || a.title.localeCompare(b.title)) : shown
-  const pages = Math.max(1, Math.ceil(ordered.length / PAGE_SIZE))
-  const page = Math.min(Math.max(1, Math.floor(opts.page ?? 1) || 1), pages)
-  const slice = ordered.slice((page - 1) * PAGE_SIZE, page * PAGE_SIZE)
-  const parts: string[] = []
-  if (flat) {
-    parts.push(`<div class="lib-grid">${slice.map((i) => card(i)).join('')}</div>`)
-  } else {
-    const totals = new Map<string, number>()
-    for (const i of ordered) totals.set(key(i), (totals.get(key(i)) ?? 0) + 1)
-    const runs: { name: string; list: LibraryImage[] }[] = []
-    for (const i of slice) {
-      const last = runs.at(-1)
-      if (last && last.name === key(i)) last.list.push(i); else runs.push({ name: key(i), list: [i] })
-    }
-    for (const { name: n, list } of runs) {
-      const rename = n === '(non defini)' ? '' : `<details class="lib-rename"><summary>Renommer / fusionner</summary>
-      <form method="post" action="/library/rename">${csrfField(csrf)}<input type="hidden" name="facet" value="${group}"><input type="hidden" name="from" value="${esc(n)}">
-        <input type="text" name="to" maxlength="40" value="${esc(n)}" aria-label="Nouveau nom" required><button type="submit">Renommer</button></form>
-      <p class="muted small">Un nom deja existant fusionne les deux groupes.</p></details>`
-      parts.push(`<section><h2><span class="folder">${esc(n)}</span> <span class="count">${totals.get(n) ?? list.length}</span>${rename}</h2><div class="lib-grid">${list.map((i) => card(i)).join('')}</div></section>`)
-    }
-  }
-  return `${parts.join('\n')}\n${pager({ view, group, q }, page, pages, ordered.length)}`
+  return groupedGridHtml({ items: ordered, key: flat ? null : key, card, base: '/library', noun: 'image', csrf, view, group, q, page: opts.page })
 }
 
 export interface LibraryPageData { images: LibraryImage[]; counts: { pending: number; sorting: number; sorted: number }; error?: string; noWorker: boolean; group: Group; autoPublish: boolean; targets: TargetOption[]; page?: number; q?: string; view: View }

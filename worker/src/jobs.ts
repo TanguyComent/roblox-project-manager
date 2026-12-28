@@ -27,6 +27,8 @@ export interface JobContext {
   imageApi?: import('./image-tools.ts').ImageApi
   /** Meshy (le Host tient la cle) : maillage a partir d'une image validee, texture d'un maillage valide (outils meshy_generate, meshy_texture). */
   meshyApi?: import('./meshy-tools.ts').MeshyApi
+  /** Sons : bibliotheque de l'utilisateur et ElevenLabs (le Host tient la cle) : outils sound_generate, sound_search, sound_publish. */
+  soundApi?: import('./sound-tools.ts').SoundApi
   /** Places de test du projet (outil test_place) : location, etat 3D, liberation. */
   placesApi?: import('./place-tools.ts').PlacesApi
   /** Premier message d'un chat : enregistre le nom choisi par l'IA ; le Host renvoie le titre et la branche du chat (a utiliser pour ce tour). */

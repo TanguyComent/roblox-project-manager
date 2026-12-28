@@ -30,6 +30,13 @@ export const config = {
     maxZip: Number(env.LIBRARY_MAX_ZIP_MB ?? 300) * 1048576,
     maxZipEntries: Number(env.LIBRARY_MAX_ZIP_ENTRIES ?? 20000),
   },
+  // Bibliotheque de sons (voir sound-library.ts). Roblox refuse un fichier audio de plus de 20 Mo.
+  sounds: {
+    maxFile: Number(env.SOUNDS_MAX_FILE_MB ?? 20) * 1048576,
+    maxSounds: Number(env.SOUNDS_MAX_COUNT ?? 5000),
+    userQuota: Number(env.SOUNDS_QUOTA_MB ?? 3072) * 1048576,
+    maxZip: Number(env.SOUNDS_MAX_ZIP_MB ?? 1024) * 1048576,
+  },
   // Bibliotheque de modeles 3D (voir models.ts).
   models: {
     maxFile: Number(env.MODELS_MAX_FILE_MB ?? 150) * 1048576, // un maillage Meshy non reduit (etapes maillage et texture) peut peser des dizaines de Mo

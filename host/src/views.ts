@@ -146,12 +146,13 @@ const NAV_ICONS = {
   workers: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="7" rx="2"/><rect x="3" y="13" width="18" height="7" rx="2"/><path d="M7 7.5h.01M7 16.5h.01"/></svg>',
   library: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><circle cx="9" cy="10" r="1.8"/><path d="m21 16-5-5-8 8"/></svg>',
   models: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3 4 7.5v9L12 21l8-4.5v-9z"/><path d="M4 7.5 12 12l8-4.5M12 12v9"/></svg>',
+  sounds: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 18V6l10-2v12"/><circle cx="6.5" cy="18" r="2.5"/><circle cx="16.5" cy="16" r="2.5"/></svg>',
   account: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="8" r="3.6"/><path d="M5 20c.8-3.6 3.6-5.4 7-5.4s6.2 1.8 7 5.4"/></svg>',
 }
 
 // Page d'une session complete : coque d'application (barre laterale : Projets, Workers, Compte, deconnexion) + contenu.
 // `full` : le contenu occupe toute la hauteur de l'ecran, sans marges (interface de chat).
-export function appPage(title: string, v: Viewer, active: 'projects' | 'workers' | 'library' | 'models' | 'account', body: string,
+export function appPage(title: string, v: Viewer, active: 'projects' | 'workers' | 'library' | 'sounds' | 'models' | 'account', body: string,
   opts: { refreshSeconds?: number; refreshUrl?: string; full?: boolean; scripts?: string[] } = {}) {
   const link = (href: string, label: string, key: keyof typeof NAV_ICONS) =>
     `<a href="${href}"${active === key ? ' class="active" aria-current="page"' : ''}>${NAV_ICONS[key]}<span>${label}</span></a>`
@@ -159,7 +160,7 @@ export function appPage(title: string, v: Viewer, active: 'projects' | 'workers'
 <div class="app">
   <aside class="rail">
     <a class="rail-brand" href="/">${LOGO}<span>${esc(config.appName)}</span></a>
-    <nav class="rail-nav">${link('/projects', 'Projets', 'projects')}${link('/workers', 'Workers', 'workers')}${link('/library', 'Bibliotheque', 'library')}${link('/models', 'Modeles 3D', 'models')}${link('/account', 'Compte', 'account')}</nav>
+    <nav class="rail-nav">${link('/projects', 'Projets', 'projects')}${link('/workers', 'Workers', 'workers')}${link('/library', 'Images', 'library')}${link('/sounds', 'Sons', 'sounds')}${link('/models', 'Modeles 3D', 'models')}${link('/account', 'Compte', 'account')}</nav>
     <div class="rail-foot">
       <span class="who" title="${esc(v.email)}">${esc(v.email)}</span>
       <form method="post" action="/logout">${csrfField(v.csrf)}<button class="ghost" type="submit">Se deconnecter</button></form>
@@ -341,6 +342,27 @@ function meshyCard(m: MeshyCardData, csrf: string) {
 </section>`
 }
 
+function elevenCard(m: MeshyCardData, csrf: string) {
+  const form = `
+  <form method="post" action="/account/elevenlabs" autocomplete="off">
+    ${csrfField(csrf)}
+    <label>${m.key ? 'Remplacer la cle' : "Cle d'API ElevenLabs"}
+      <input type="password" name="apiKey" autocomplete="off" spellcheck="false" placeholder="sk_…" required>
+    </label>
+    <div class="actions"><button class="${m.key ? '' : 'primary'}" type="submit">${m.key ? 'Mettre a jour la cle' : 'Enregistrer la cle'}</button></div>
+  </form>`
+  return `
+<section class="card" id="elevenlabs">
+  <h2>ElevenLabs (sons)</h2>
+  ${alert(m.notice, 'ok')}${alert(m.error)}
+  <p class="muted">Les IA des chats creent des effets sonores et des musiques avec <a href="https://elevenlabs.io" target="_blank" rel="noopener noreferrer">ElevenLabs</a>, sans te demander d'accord : chaque son consomme des credits de ton compte.
+  Tu les ecoutes dans le chat. La cle se cree dans les reglages de ton compte ElevenLabs (« API Keys ») ; si tu la limites, autorise « Sound Effects » et « Music Generation ». Un abonnement gratuit suffit pour essayer ; l'usage commercial demande un abonnement payant. La cle est chiffree et ne quitte jamais le serveur.</p>
+  ${m.key ? `<p class="muted">Cle enregistree : <code>…${esc(m.key.hint)}</code> <span class="pill ok">Configuree</span></p>
+  <details class="edit"><summary>Changer de cle</summary>${form}</details>
+  <form method="post" action="/account/elevenlabs/delete" class="inline">${csrfField(csrf)}<button class="ghost danger" type="submit">Retirer la cle</button></form>` : form}
+</section>`
+}
+
 export interface AiCardData { catalog: ProviderInfo[]; choice: AiChoice; notice?: string }
 
 function aiCard(d: AiCardData, csrf: string) {
@@ -359,7 +381,7 @@ function aiCard(d: AiCardData, csrf: string) {
 </section>`
 }
 
-export function accountPage(o: Viewer & { recoveryLeft: number; notice?: string; github: GithubCardData; roblox: RobloxCardData; meshy: MeshyCardData; ai: AiCardData; aiAccounts: AiAccountsCardData }) {
+export function accountPage(o: Viewer & { recoveryLeft: number; notice?: string; github: GithubCardData; roblox: RobloxCardData; meshy: MeshyCardData; eleven: MeshyCardData; ai: AiCardData; aiAccounts: AiAccountsCardData }) {
   return appPage('Compte', o, 'account', `
 <section class="card">
   <h1>Compte</h1>
@@ -371,6 +393,7 @@ ${aiAccountsCard(o.aiAccounts, o.csrf ?? '')}
 ${robloxCard(o.roblox, o.csrf)}
 ${githubCard(o.github, o.csrf)}
 ${meshyCard(o.meshy, o.csrf)}
+${elevenCard(o.eleven, o.csrf)}
 <section class="card">
   <h2>Securite</h2>
   <dl class="facts">

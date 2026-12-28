@@ -32,8 +32,8 @@ export class RobloxError extends Error {
 
 /** Etat d'une operation d'envoi d'asset : tant que `done` est faux, Roblox travaille ; ensuite `assetId` et le resultat de la moderation (asynchrone). */
 export interface AssetOperation { done: boolean; assetId: string | null; moderation: 'approved' | 'rejected' | 'reviewing' | 'unknown'; error: string | null }
-/** Un fichier envoye comme asset : image (PNG, JPEG), modele (FBX, GLB) ou animation (FBX). */
-export interface AssetUpload { type: 'Image' | 'Model' | 'Animation'; name: string; description: string; creator: { userId: string } | { groupId: string }; data: Buffer; contentType: string; fileName: string }
+/** Un fichier envoye comme asset : image (PNG, JPEG), modele (FBX, GLB), animation (FBX) ou son (MP3). */
+export interface AssetUpload { type: 'Image' | 'Model' | 'Animation' | 'Audio'; name: string; description: string; creator: { userId: string } | { groupId: string }; data: Buffer; contentType: string; fileName: string }
 /** Etat d'une operation de publication de place : `version` est le numero de la nouvelle version, `published` dit si Roblox l'a bien publiee (et pas seulement enregistree). */
 export interface PlaceOperation { done: boolean; version: string | null; published: boolean; error: string | null }
 export interface ImageUpload { name: string; description: string; creator: { userId: string } | { groupId: string }; data: Buffer; contentType: 'image/png' | 'image/jpeg' }

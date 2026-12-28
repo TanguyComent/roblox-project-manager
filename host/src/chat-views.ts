@@ -7,6 +7,8 @@ import { AGENT_MODES, DEFAULT_TITLE, modeLabel, type AgentMode, MAX_FOLDER_NAME,
 import { renderMarkdown } from './markdown.ts'
 import { generatedGalleryHtml } from './generated-views.ts'
 import type { GeneratedRow } from './generated.ts'
+import { soundsHtml } from './sound-views.ts'
+import type { SoundRow } from './sounds.ts'
 import type { PlaceTest } from './place-leases.ts'
 import type { DevelopPatch } from './develop-patches.ts'
 import { modelBlockHtml } from './models-views.ts'
@@ -228,7 +230,7 @@ function modeChoiceHtml(m: ChatMessage, chatUrl: string, csrf: string | undefine
   return `<div class="mode-choice">${form(c.suggested, `Passer en ${modeLabel(c.suggested)} et lancer`, 'primary', c.suggested === 'orchestrateur' ? lock : undefined)}${form(c.chosen, `Garder ${modeLabel(c.chosen)} et lancer`, 'ghost')}</div>`
 }
 
-function assistantHtml(m: ChatMessage, events: JobEvent[], previews: PreviewRow[] | undefined, models: ModelRow[] | undefined, generated: GeneratedRow[] | undefined, test?: PlaceTest, patches?: DevelopPatch[], chatUrl = '', csrf?: string, last = false) {
+function assistantHtml(m: ChatMessage, events: JobEvent[], previews: PreviewRow[] | undefined, models: ModelRow[] | undefined, generated: GeneratedRow[] | undefined, sounds: SoundRow[] | undefined, test?: PlaceTest, patches?: DevelopPatch[], chatUrl = '', csrf?: string, last = false) {
   const activity = activityHtml(m, events)
   let body = ''
   if (m.status === 'pending') {
@@ -254,7 +256,7 @@ function assistantHtml(m: ChatMessage, events: JobEvent[], previews: PreviewRow[
   } else {
     body = alert(m.status === 'cancelled' ? 'Reponse annulee.' : m.content)
   }
-  return `<div class="msg assistant" id="m${m.id}"><div class="avatar" aria-hidden="true">C</div><div class="content-col">${activity}${generatedGalleryHtml(generated)}${body}${placeTestHtml(test)}${(patches ?? []).map((p) => developPatchHtml(p, chatUrl, csrf)).join('')}</div></div>`
+  return `<div class="msg assistant" id="m${m.id}"><div class="avatar" aria-hidden="true">C</div><div class="content-col">${activity}${generatedGalleryHtml(generated)}${soundsHtml(sounds)}${body}${placeTestHtml(test)}${(patches ?? []).map((p) => developPatchHtml(p, chatUrl, csrf)).join('')}</div></div>`
 }
 
 const fmtSize = (n: number) => (n < 1024 ? `${n} o` : n < 1048576 ? `${Math.round(n / 1024)} Ko` : `${(n / 1048576).toFixed(1)} Mo`)
@@ -277,7 +279,7 @@ function stagedHtml(files: Attachment[], chatUrl: string) {
 }
 
 /** Fil de la conversation (renvoye tel quel par l'endpoint live). */
-export function threadHtml(o: { files: Map<number, Attachment[]>; chatUrl: string; messages: ChatMessage[]; events: Map<number, JobEvent[]>; previews: Map<number, PreviewRow[]>; models: Map<number, ModelRow[]>; generated?: Map<number, GeneratedRow[]>; placeTests?: Map<number, PlaceTest>; patches?: Map<number, DevelopPatch[]>; csrf?: string; noWorker: boolean; noWorkerAccount?: string | null; provider?: Provider; workerName: string | null }) {
+export function threadHtml(o: { files: Map<number, Attachment[]>; chatUrl: string; messages: ChatMessage[]; events: Map<number, JobEvent[]>; previews: Map<number, PreviewRow[]>; models: Map<number, ModelRow[]>; generated?: Map<number, GeneratedRow[]>; sounds?: Map<number, SoundRow[]>; placeTests?: Map<number, PlaceTest>; patches?: Map<number, DevelopPatch[]>; csrf?: string; noWorker: boolean; noWorkerAccount?: string | null; provider?: Provider; workerName: string | null }) {
   const parts: string[] = []
   if (o.noWorker) parts.push(alert(`Aucun Worker connecte${o.workerName ? ` (« ${o.workerName} »)` : ''} ne dispose de Git et de ${providerInfo(o.provider ?? 'claude').toolLabel}${o.noWorkerAccount ? ` avec le compte « ${o.noWorkerAccount} »` : ''} : la demande attend. Lance un Worker, ou verifie ses outils sur la page Workers${o.noWorkerAccount ? ' (Worker a jour, et compte Codex connecte sur la page Compte)' : ''}.`))
   if (!o.messages.length) {
@@ -287,7 +289,7 @@ export function threadHtml(o: { files: Map<number, Attachment[]>; chatUrl: strin
   for (const [i, m] of o.messages.entries()) {
     parts.push(m.role === 'user'
       ? `<div class="msg user" id="m${m.id}"><div class="bubble">${filesHtml(o.files.get(m.id), o.chatUrl)}${esc(m.content)}</div></div>`
-      : assistantHtml(m, m.job_id ? (o.events.get(m.job_id) ?? []) : [], m.job_id ? o.previews.get(m.job_id) : undefined, m.job_id ? o.models.get(m.job_id) : undefined, m.job_id ? o.generated?.get(m.job_id) : undefined, m.job_id ? o.placeTests?.get(m.job_id) : undefined, m.job_id ? o.patches?.get(m.job_id) : undefined, o.chatUrl, o.csrf, i === o.messages.length - 1))
+      : assistantHtml(m, m.job_id ? (o.events.get(m.job_id) ?? []) : [], m.job_id ? o.previews.get(m.job_id) : undefined, m.job_id ? o.models.get(m.job_id) : undefined, m.job_id ? o.generated?.get(m.job_id) : undefined, m.job_id ? o.sounds?.get(m.job_id) : undefined, m.job_id ? o.placeTests?.get(m.job_id) : undefined, m.job_id ? o.patches?.get(m.job_id) : undefined, o.chatUrl, o.csrf, i === o.messages.length - 1))
   }
   return `<div class="thread">${parts.join('\n')}</div>`
 }
@@ -295,7 +297,7 @@ export function threadHtml(o: { files: Map<number, Attachment[]>; chatUrl: strin
 export interface ChatPageData {
   /** IA et modeles proposes (aiCatalog). */
   catalog: ProviderInfo[]
-  project: Project; chats: Chat[]; folders: ChatFolder[]; chat: Chat | null; files: Map<number, Attachment[]>; staged: Attachment[]; messages: ChatMessage[]; events: Map<number, JobEvent[]>; previews: Map<number, PreviewRow[]>; models: Map<number, ModelRow[]>; generated: Map<number, GeneratedRow[]>; placeTests?: Map<number, PlaceTest>; patches?: Map<number, DevelopPatch[]>
+  project: Project; chats: Chat[]; folders: ChatFolder[]; chat: Chat | null; files: Map<number, Attachment[]>; staged: Attachment[]; messages: ChatMessage[]; events: Map<number, JobEvent[]>; previews: Map<number, PreviewRow[]>; models: Map<number, ModelRow[]>; generated: Map<number, GeneratedRow[]>; sounds: Map<number, SoundRow[]>; placeTests?: Map<number, PlaceTest>; patches?: Map<number, DevelopPatch[]>
   hasProjectRepo: boolean; noWorker: boolean; noWorkerAccount?: string | null; accountsHtml?: string; pending: boolean; error?: string
   /** Place de test louee par le chat affiche. */
   lease?: { label: string; placeId: number; state: 'working' | 'testing' } | null
@@ -379,7 +381,7 @@ export function chatPaneHtml(o: ChatPageData & { csrf: string }) {
           <div class="pane-ctl">${paneControls}</div>
         </div>
       </header>
-      <div class="messages">${threadHtml({ files: o.files, chatUrl: base, messages: o.messages, events: o.events, previews: o.previews, models: o.models, generated: o.generated, placeTests: o.placeTests, patches: o.patches, csrf: o.csrf, noWorker: o.noWorker, noWorkerAccount: o.noWorkerAccount, provider: c.provider, workerName: c.worker_name })}</div>
+      <div class="messages">${threadHtml({ files: o.files, chatUrl: base, messages: o.messages, events: o.events, previews: o.previews, models: o.models, generated: o.generated, sounds: o.sounds, placeTests: o.placeTests, patches: o.patches, csrf: o.csrf, noWorker: o.noWorker, noWorkerAccount: o.noWorkerAccount, provider: c.provider, workerName: c.worker_name })}</div>
       <div class="composer-wrap">
         <div class="composer-error">${alert(o.error)}</div>
         <form class="composer" method="post" action="${base}/messages" autocomplete="off" data-attach="${base}/attachments" data-csrf="${esc(o.csrf)}">
@@ -390,7 +392,7 @@ export function chatPaneHtml(o: ChatPageData & { csrf: string }) {
           <div class="composer-bar">
             <input type="file" class="file-input" multiple hidden>
             <button class="attach ghost" type="button" aria-label="Joindre des fichiers" title="Joindre des fichiers (ou glisser-deposer, ou coller une image)">${I.clip}</button>
-            <button class="libpick ghost" type="button" data-picker="${base}/library-picker" aria-label="Joindre depuis la bibliotheque" title="Joindre une image ou un modele 3D de ta bibliotheque">${I.library}</button>
+            <button class="libpick ghost" type="button" data-picker="${base}/library-picker" aria-label="Joindre depuis la bibliotheque" title="Ajouter une image, un modele 3D ou un son de ta bibliotheque">${I.library}</button>
             ${ai.provider}
             ${ai.model}
             ${ai.effort}
@@ -416,5 +418,5 @@ export function chatPage(o: Viewer & ChatPageData) {
     <div class="chat-list-body" id="chat-list">${list}</div>
   </aside>
   <div class="chat-panes" id="chat-panes" data-count="1">${chatPaneHtml(o)}</div>
-</div>`, { full: true, scripts: ['chat.js', 'model-modal.js', 'image-modal.js'] })
+</div>`, { full: true, scripts: ['chat.js', 'model-modal.js', 'image-modal.js', 'sounds.js'] })
 }

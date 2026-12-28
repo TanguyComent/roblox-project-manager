@@ -1,5 +1,6 @@
 // Envoi d'un paquet d'apercu au Host (POST /api/worker/previews, authentifie par le jeton du Worker). Le Host verifie tout (chemins, extensions, tailles).
 import { listFiles, readBase64, type PreviewMeta } from './preview.ts'
+import { parseSound } from './sound-tools.ts'
 
 export const MAX_FILES = 300
 export const MAX_BYTES = 12 * 1024 * 1024
@@ -132,6 +133,26 @@ export function hostMeshyApi(hostUrl: string, token: string, jobId: number, fetc
       if (!res.ok) { const b = (await res.json().catch(() => ({}))) as { error?: unknown }; throw new Error(typeof b.error === 'string' ? b.error : `refuse par le Host (${res.status})`) }
       return Buffer.from(await res.arrayBuffer())
     },
+  }
+}
+
+/** Sons (ElevenLabs et bibliotheque), par le Host (qui tient la cle) : les erreurs portent le message du Host, ecrit pour l'IA. */
+export function hostSoundApi(hostUrl: string, token: string, jobId: number, fetchImpl: typeof fetch = fetch): import('./sound-tools.ts').SoundApi {
+  const list = (b: Record<string, unknown>) => (Array.isArray(b.sounds) ? b.sounds : []).flatMap((x) => parseSound(x) ?? [])
+  return {
+    async generate(o) {
+      const s = parseSound(await hostJson(new URL('/api/worker/sounds', hostUrl), token, { method: 'POST', body: { jobId, ...o }, timeoutMs: 290_000 }, fetchImpl))
+      if (!s) throw new Error('reponse du Host invalide')
+      return s
+    },
+    async search(o) {
+      const url = new URL('/api/worker/sounds', hostUrl)
+      url.searchParams.set('jobId', String(jobId))
+      for (const [k, v] of [['q', o.query], ['kind', o.kind], ['category', o.category]] as const) if (v) url.searchParams.set(k, v)
+      const b = await hostJson(url, token, { method: 'GET', timeoutMs: 30_000 }, fetchImpl)
+      return { sounds: list(b), categories: (Array.isArray(b.categories) ? b.categories : []).filter((x): x is string => typeof x === 'string').map((x) => x.slice(0, 40)).slice(0, 60) }
+    },
+    publish: async (ids) => list(await hostJson(new URL('/api/worker/sounds/publish', hostUrl), token, { method: 'POST', body: { jobId, ids }, timeoutMs: 290_000 }, fetchImpl)),
   }
 }
 

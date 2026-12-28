@@ -415,14 +415,15 @@ export function searchImages(db: Db, userId: number, o: SearchOptions): SearchHi
 
 // --- import d'un pack (archive ZIP) --------------------------------------------------------------------------------------------------------
 
+/** Vaut pour un pack d'images comme pour un pack de sons (voir sound-library.ts). */
 export interface ZipReport {
-  /** Images ajoutees (« en attente »). */
+  /** Fichiers ajoutes (« en attente »). */
   added: number
-  /** Images deja presentes dans la bibliotheque (meme contenu) : ignorees. */
+  /** Deja presents dans la bibliotheque (meme contenu) : ignores. */
   duplicates: number
-  /** Fichiers qui ne sont pas des images (textes, PSD, SVG, sons, dossiers...) : ignores, jamais conserves. */
+  /** Fichiers d'une autre nature (textes, PSD, SVG, dossiers...) : ignores, jamais conserves. */
   ignored: number
-  /** Images illisibles, corrompues, trop grosses ou d'un format refuse. */
+  /** Illisibles, corrompus, trop gros ou d'un format refuse. */
   rejected: number
   /** Raison d'un arret anticipe (bibliotheque pleine...), sinon null. */
   stopped: string | null
@@ -431,25 +432,31 @@ export interface ZipReport {
 const IMAGE_EXT = /\.(png|jpe?g|webp|gif)$/i
 const importing = new Set<number>()
 
+/** Importe les images d'une archive ZIP. */
+export const addZip = (db: Db, userId: number, zipPath: string, zipName: string): Promise<ZipReport> => importZip(userId, zipPath, zipName, {
+  ext: IMAGE_EXT, maxFile: config.library.maxFile,
+  known: (db.prepare('SELECT sha256 FROM library_images WHERE user_id = ?').all(userId) as unknown as { sha256: string }[]).map((r) => r.sha256),
+  add: (name, data, origin, hint) => { addImage(db, userId, name, data, 'upload', origin, hint) },
+})
+
 /**
- * Importe les images d'une archive ZIP : tout ce qui n'est pas une image est ignore (jamais ecrit sur le disque), chaque image est verifiee par ses octets comme n'importe
- * quel ajout, le doublon exact d'une image deja presente est ecarte. Le nom du pack (de l'archive) devient la provenance, le dossier interne un indice de classement.
+ * Importe les fichiers utiles (`ext`) d'une archive ZIP : le reste est ignore (jamais ecrit sur le disque), chaque fichier est verifie par ses octets comme n'importe
+ * quel ajout (`add`), le doublon exact d'un element deja present est ecarte. Le nom du pack (de l'archive) devient la provenance, le dossier interne un indice de classement.
  */
-export async function addZip(db: Db, userId: number, zipPath: string, zipName: string): Promise<ZipReport> {
+export async function importZip(userId: number, zipPath: string, zipName: string, o: { ext: RegExp; maxFile: number; known: string[]; add: (name: string, data: Buffer, origin: string, hint: string) => void }): Promise<ZipReport> {
   if (importing.has(userId)) throw new LibraryError('Un import est deja en cours : attends sa fin.', 409)
   importing.add(userId)
   try {
-    const l = config.library
     let entries
-    try { entries = await listZip(zipPath, { maxEntries: l.maxZipEntries, maxEntryBytes: l.maxFile }) } catch (e) {
+    try { entries = await listZip(zipPath, { maxEntries: config.library.maxZipEntries, maxEntryBytes: o.maxFile }) } catch (e) {
       if (e instanceof ZipError) throw new LibraryError(e.message)
       throw e
     }
     const origin = cleanOrigin(cleanName(zipName).replace(/\.zip$/i, ''))
-    const seen = new Set((db.prepare('SELECT sha256 FROM library_images WHERE user_id = ?').all(userId) as unknown as { sha256: string }[]).map((r) => r.sha256))
+    const seen = new Set(o.known)
     const r: ZipReport = { added: 0, duplicates: 0, ignored: 0, rejected: 0, stopped: null }
     for (const e of entries) {
-      if (e.skip === 'directory' || !IMAGE_EXT.test(e.name)) { r.ignored++; continue }
+      if (e.skip === 'directory' || !o.ext.test(e.name)) { r.ignored++; continue }
       if (e.skip) { r.rejected++; continue }
       let data: Buffer
       try { data = await readZipEntry(zipPath, e) } catch { r.rejected++; continue }
@@ -457,7 +464,7 @@ export async function addZip(db: Db, userId: number, zipPath: string, zipName: s
       if (seen.has(sha)) { r.duplicates++; continue }
       const slash = e.name.lastIndexOf('/')
       try {
-        addImage(db, userId, slash < 0 ? e.name : e.name.slice(slash + 1), data, 'upload', origin, slash < 0 ? '' : e.name.slice(0, slash))
+        o.add(slash < 0 ? e.name : e.name.slice(slash + 1), data, origin, slash < 0 ? '' : e.name.slice(0, slash))
         seen.add(sha)
         r.added++
       } catch (err) {

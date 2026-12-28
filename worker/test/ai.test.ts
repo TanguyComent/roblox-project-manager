@@ -581,6 +581,21 @@ test('images generees : outils et consignes seulement si Codex est installe ET l
   }
 })
 
+test('sons ElevenLabs : outils et consignes seulement si le Host sait les creer ; autorises pour l IA', async () => {
+  const bare = remote()
+  const names = ['sound_generate', 'sound_search', 'sound_publish']
+  const on = setup()
+  await on.h['ai.chat']({ ...ctx(payload(bare)), soundApi: { generate: async () => { throw new Error('non') }, search: async () => ({ sounds: [], categories: [] }), publish: async () => [] } })
+  const [c] = on.calls()
+  assert.deepEqual(c.toolNames!.filter((n) => n.startsWith('sound_')), names)
+  assert.match(c.prompt, /SONS : l.utilisateur a une bibliotheque/)
+  for (const n of names) assert.ok(c.settings!.permissions.allow.includes(`mcp__rpm__${n}`), n)
+  const off = setup()
+  await off.h['ai.chat'](ctx(payload(bare)))
+  assert.ok(!off.calls()[0].toolNames!.includes('sound_generate'))
+  assert.doesNotMatch(off.calls()[0].prompt, /SONS : l.utilisateur a une bibliotheque/)
+})
+
 test('nom du chat au premier message : choisi par l IA, garde par le Host, la branche renvoyee sert au tour ; un echec garde le titre provisoire', async () => {
   assert.equal(cleanTitle('Titre : « Palette du lobby ».\nautre ligne'), 'Palette du lobby')
   assert.equal(cleanTitle('**Systeme de combos**'), 'Systeme de combos')

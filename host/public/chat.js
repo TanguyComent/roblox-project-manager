@@ -375,6 +375,13 @@
         if (!r.ok || !j.id) { chip.remove(); showError(j.error || 'Ajout impossible.') } else { finishChip(chip, j); const s = chip.querySelector('.as'); if (s) s.textContent = kind === 'model' ? 'Modele 3D' : 'Bibliotheque'; card.classList.add('added') }
       } catch { chip.remove(); showError('Connexion impossible.') } finally { uploading--; card.classList.remove('busy') }
     }
+    /** Un son est cite dans le message, avec son identifiant : l'IA ne peut pas l'ecouter, mais sait le retrouver et le publier. */
+    const citeSound = (item) => {
+      const ta = composer && composer.querySelector('textarea')
+      if (!ta) return
+      ta.value += `${ta.value && !/\s$/.test(ta.value) ? ' ' : ''}[son « ${item.title} », id ${item.id}] `
+      ta.dispatchEvent(new Event('input', { bubbles: true }))
+    }
     const openPicker = () => {
       if (!pickBtn) return
       if (!picker) {
@@ -384,12 +391,13 @@
         const tabs = mk('div', 'libpick-tabs')
         const tImg = mk('button', 'on', 'Images'); tImg.type = 'button'; tImg.dataset.type = 'images'
         const tMod = mk('button', '', 'Modeles 3D'); tMod.type = 'button'; tMod.dataset.type = 'models'
-        tabs.append(tImg, tMod)
+        const tSnd = mk('button', '', 'Sons'); tSnd.type = 'button'; tSnd.dataset.type = 'sounds'
+        tabs.append(tImg, tMod, tSnd)
         const q = mk('input'); q.type = 'search'; q.placeholder = 'Rechercher…'; q.setAttribute('aria-label', 'Rechercher dans la bibliotheque')
         const close = mk('button', 'ghost', '×'); close.type = 'button'; close.setAttribute('aria-label', 'Fermer')
         head.append(tabs, q, close)
         const grid = mk('div', 'libpick-grid')
-        const note = mk('p', 'muted small libpick-note', 'Clique sur un element pour le joindre au message (plusieurs possibles).')
+        const note = mk('p', 'muted small libpick-note', 'Clique sur un element pour l\'ajouter au message (plusieurs possibles).')
         picker.append(head, note, grid)
         document.body.append(picker)
         let type = 'images'
@@ -404,18 +412,19 @@
             if (my !== seq) return
             grid.textContent = ''
             const items = Array.isArray(j.items) ? j.items : []
-            if (!items.length) { grid.append(mk('p', 'muted small', type === 'models' ? 'Aucun modele dans ta bibliotheque.' : 'Aucune image dans ta bibliotheque.')); return }
+            if (!items.length) { grid.append(mk('p', 'muted small', type === 'models' ? 'Aucun modele dans ta bibliotheque.' : type === 'sounds' ? 'Aucun son dans ta bibliotheque.' : 'Aucune image dans ta bibliotheque.')); return }
             for (const it of items) {
               const card = mk('button', 'libpick-item'); card.type = 'button'
               const th = mk('span', 'th')
-              if (it.thumb) { const img = mk('img'); img.src = it.thumb; img.alt = ''; img.loading = 'lazy'; th.append(img) } else th.textContent = '3D'
+              if (type === 'sounds') th.classList.add('note')
+              if (it.thumb) { const img = mk('img'); img.src = it.thumb; img.alt = ''; img.loading = 'lazy'; th.append(img) } else th.textContent = type === 'sounds' ? '♪' : '3D'
               card.append(th, mk('span', 'tt', it.title || ''), mk('span', 'sb', it.sub || ''))
-              card.addEventListener('click', () => { if (!card.classList.contains('busy')) addFromLibrary(type === 'models' ? 'model' : 'image', it, card) })
+              card.addEventListener('click', () => { if (type === 'sounds') { citeSound(it); card.classList.add('added') } else if (!card.classList.contains('busy')) addFromLibrary(type === 'models' ? 'model' : 'image', it, card) })
               grid.append(card)
             }
           } catch { if (my === seq) { grid.textContent = ''; grid.append(mk('p', 'muted small', 'Chargement impossible.')) } }
         }
-        for (const t of [tImg, tMod]) t.addEventListener('click', () => { type = t.dataset.type; tImg.classList.toggle('on', type === 'images'); tMod.classList.toggle('on', type === 'models'); load() })
+        for (const t of [tImg, tMod, tSnd]) t.addEventListener('click', () => { type = t.dataset.type; for (const x of [tImg, tMod, tSnd]) x.classList.toggle('on', x === t); load() })
         let deb = 0
         q.addEventListener('input', () => { window.clearTimeout(deb); deb = window.setTimeout(load, 200) })
         close.addEventListener('click', () => picker.close())

@@ -21,6 +21,9 @@ import type { GithubFactory } from './github.ts'
 import type { Db } from './db.ts'
 import { deleteGeneratedOfChat, generatedForJobs } from './generated.ts'
 import { deleteDraftsOfJobs, getModel, listModels, modelsForJobs, readModel } from './models.ts'
+import { deleteSoundsOfChat, soundsForJobs } from './sounds.ts'
+import { listLibrarySounds, matchesSound } from './sound-library.ts'
+import { soundLength } from './sound-views.ts'
 import { getImage, listImages, readImage } from './library.ts'
 import { matchesModel } from './models-views.ts'
 import { byRecent } from './library-views.ts'
@@ -95,6 +98,7 @@ export function chatRoutes(app: Hono<Env>, ctx: Ctx) {
     const previews = previewsForJobs(db, jobIds)
     const models = modelsForJobs(db, jobIds)
     const generated = generatedForJobs(db, jobIds)
+    const sounds = soundsForJobs(db, jobIds)
     const placeTests = placeTestsForJobs(db, jobIds)
     const patches = patchesForJobs(db, jobIds)
     const pendingMsg = messages.find((m) => m.status === 'pending')
@@ -106,7 +110,7 @@ export function chatRoutes(app: Hono<Env>, ctx: Ctx) {
     const noWorkerAccount = account && account.id !== null ? account.label : null
     const accountsHtml = chat ? chatAccountsHtml(db, a.user.id, chat) : ''
     const lease = chat ? leaseOfChat(db, chat.id) : undefined
-    return { chats, folders: listFolders(db, project.id), chat, lease: lease ? { label: lease.experience.label, placeId: lease.experience.place_id, state: lease.state } : null, messages, files, staged, events, models, generated, placeTests, patches, previews, pending, noWorker, noWorkerAccount, accountsHtml, catalog: aiCatalog(db, a.user.id), hasProjectRepo: !!project.github_repo }
+    return { chats, folders: listFolders(db, project.id), chat, lease: lease ? { label: lease.experience.label, placeId: lease.experience.place_id, state: lease.state } : null, messages, files, staged, events, models, generated, sounds, placeTests, patches, previews, pending, noWorker, noWorkerAccount, accountsHtml, catalog: aiCatalog(db, a.user.id), hasProjectRepo: !!project.github_repo }
   }
 
   const renderPage = (c: Context, a: Auth, project: Project, activeId: number | null, error?: string, status: Status = 200) => {
@@ -232,7 +236,7 @@ export function chatRoutes(app: Hono<Env>, ctx: Ctx) {
     const s = snapshot(g.a, g.project, g.chat!.id)
     c.header('Cache-Control', 'no-store')
     return c.json({
-      thread: threadHtml({ files: s.files, chatUrl: `/projects/${g.project.id}/chats/${g.chat!.id}`, messages: s.messages, events: s.events, previews: s.previews, models: s.models, generated: s.generated, placeTests: s.placeTests, patches: s.patches, csrf: g.a.session.csrf, noWorker: s.noWorker, noWorkerAccount: s.noWorkerAccount, provider: s.chat?.provider, workerName: s.chat?.worker_name ?? null }),
+      thread: threadHtml({ files: s.files, chatUrl: `/projects/${g.project.id}/chats/${g.chat!.id}`, messages: s.messages, events: s.events, previews: s.previews, models: s.models, generated: s.generated, sounds: s.sounds, placeTests: s.placeTests, patches: s.patches, csrf: g.a.session.csrf, noWorker: s.noWorker, noWorkerAccount: s.noWorkerAccount, provider: s.chat?.provider, workerName: s.chat?.worker_name ?? null }),
       pending: s.pending,
       accounts: s.accountsHtml,
       busy: s.chats.some((x) => x.state === 'running' || x.state === 'queued'),
@@ -383,6 +387,10 @@ export function chatRoutes(app: Hono<Env>, ctx: Ctx) {
     if (c.req.query('type') === 'models') {
       const items = listModels(db, g.a.user.id).filter((m) => !q || matchesModel(m, q)).slice(0, 60)
       return c.json({ items: items.map((m) => ({ id: m.id, title: m.title, thumb: m.has_thumb ? `/models/${m.id}/thumb` : null, sub: [m.triangles ? `${m.triangles} triangles` : '', m.rig ? 'rigge' : ''].filter(Boolean).join(' · ') })) })
+    }
+    if (c.req.query('type') === 'sounds') {
+      const items = listLibrarySounds(db, g.a.user.id).filter((s) => matchesSound(s, q)).slice(0, 60)
+      return c.json({ items: items.map((s) => ({ id: s.id, title: s.title, sub: [s.category, soundLength(s.duration_ms)].filter(Boolean).join(' · ') })) })
     }
     const words = q.split(/\s+/).filter(Boolean)
     const hay = (i: ReturnType<typeof listImages>[number]) => [i.title, i.file_name, i.folder, i.description, i.tags, i.scope, i.style, i.subject, i.colors].join(' ').toLowerCase().normalize('NFD').replace(/[̀-ͯ]/g, '')
@@ -541,6 +549,7 @@ export function chatRoutes(app: Hono<Env>, ctx: Ctx) {
     deletePreviewsOfJobs(db, allJobIds(db, g.chat!.id)) // paquets d'apercu : lignes et fichiers
     deleteDraftsOfJobs(db, allJobIds(db, g.chat!.id)) // modeles 3D jamais valides (ceux de la bibliotheque restent)
     deleteGeneratedOfChat(db, g.chat!.id) // images generees (celles ajoutees a la bibliotheque y restent)
+    deleteSoundsOfChat(db, g.chat!.id) // sons jamais publies sur Roblox (les autres restent au projet)
     deleteChatAttachments(db, g.chat!.id)
     deleteChat(db, g.project.id, g.chat!.id)
     if (wantsJson(c)) return c.json({ ok: true })

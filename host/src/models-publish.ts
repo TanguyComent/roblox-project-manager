@@ -10,11 +10,12 @@ import { listTextures, readTexture, type TextureRow } from './model-textures.ts'
 import { canUploadAssets, getAccount, usableKey } from './roblox-accounts.ts'
 import { RobloxError, type RobloxClient } from './roblox.ts'
 
-type Client = Pick<RobloxClient, 'createAsset' | 'getAssetOperation'>
-type Table = 'models' | 'model_animations' | 'model_textures'
+export type PublishClient = Pick<RobloxClient, 'createAsset' | 'getAssetOperation'>
+type Client = PublishClient
+type Table = 'models' | 'model_animations' | 'model_textures' | 'sounds'
 export type PartStatus = 'published' | 'publishing' | 'failed' | 'needs-confirmation'
-export interface PartResult { kind: 'mesh' | 'animation' | 'texture'; name: string; id: string; status: PartStatus; reference: string | null; error: string | null }
-interface Opts { sleep?: (ms: number) => Promise<void>; attempts?: number; delayMs?: number }
+export interface PartResult { kind: 'mesh' | 'animation' | 'texture' | 'sound'; name: string; id: string; status: PartStatus; reference: string | null; error: string | null }
+export interface PublishOpts { sleep?: (ms: number) => Promise<void>; attempts?: number; delayMs?: number }
 export interface WantedParts { mesh: boolean; /** noms des animations ; « * » : toutes */ animations: string[]; /** noms des variantes de texture (asset Image) */ textures?: string[] }
 
 interface Row { id: string; roblox_status: string; roblox_asset_id: string | null; roblox_op: string | null; roblox_account_id: number | null }
@@ -39,7 +40,7 @@ const keyOf = (db: Db, userId: number, accountId: number) => {
 
 /** Interroge l'operation d'un maillage ou d'une animation en cours de publication. */
 async function pollOne(db: Db, client: Client, userId: number, table: Table, kind: PartResult['kind'], name: string, row: Row): Promise<PartResult> {
-  const what = kind === 'mesh' ? 'Modele' : kind === 'texture' ? 'Texture' : 'Animation'
+  const what = kind === 'mesh' ? 'Modele' : kind === 'texture' ? 'Texture' : kind === 'sound' ? 'Son' : 'Animation'
   if (!row.roblox_op || !row.roblox_account_id) return fail(db, table, kind, name, row.id, 'Publication interrompue : relance-la.')
   try {
     const { key } = keyOf(db, userId, row.roblox_account_id)
@@ -58,7 +59,7 @@ function animationFile(id: string): Pick<Item, 'data' | 'contentType' | 'fileNam
   return rbxmx ? { data: rbxmx, contentType: 'model/x-rbxm', fileName: 'animation.rbxmx' } : { data: readAnimation(id), contentType: 'model/fbx', fileName: 'animation.fbx' }
 }
 
-interface Item { table: Table; kind: PartResult['kind']; name: string; id: string; assetType: 'Model' | 'Animation' | 'Image'; assetName: string; description: string; data: Buffer | null; contentType: string; fileName: string }
+export interface Item { table: Table; kind: PartResult['kind']; name: string; id: string; assetType: 'Model' | 'Animation' | 'Image' | 'Audio'; assetName: string; description: string; data: Buffer | null; contentType: string; fileName: string }
 
 const items = (db: Db, m: ModelRow, rows: AnimationRow[], want: WantedParts, textures: TextureRow[] = []): { items: Item[]; missing: PartResult[] } => {
   const out: Item[] = []
@@ -87,13 +88,18 @@ const items = (db: Db, m: ModelRow, rows: AnimationRow[], want: WantedParts, tex
  * Importe sur Roblox le maillage et/ou des animations d'un modele pour la cible donnee. Ce qui est deja publie n'est jamais renvoye. Les envois se font un par un ;
  * Roblox examine chaque fichier (moderation) : on interroge quelques fois, puis on rend la main (la fenetre du modele poursuit le suivi).
  */
-export async function publishModelParts(db: Db, client: Client, userId: number, modelId: string, want: WantedParts, target: PublishTarget, by: string, opts: Opts = {}): Promise<PartResult[]> {
-  const sleep = opts.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)))
+export async function publishModelParts(db: Db, client: Client, userId: number, modelId: string, want: WantedParts, target: PublishTarget, by: string, opts: PublishOpts = {}): Promise<PartResult[]> {
   const m = getModel(db, userId, modelId)
   if (!m) return [result('mesh', '', modelId, 'failed', null, 'Modele introuvable.')]
   if (m.proposal_of) return [result('mesh', '', modelId, 'failed', null, "Modification en attente de validation : l'utilisateur doit la valider dans le chat avant tout import sur Roblox.")]
   const { items: todo, missing } = items(db, m, listAnimationRows(db, modelId), want, listTextures(db, modelId))
-  const results: PartResult[] = [...missing]
+  return [...missing, ...await publishItems(db, client, userId, todo, target, by, opts)]
+}
+
+/** Envoie ces elements un par un (sauf ceux deja publies), puis suit leur moderation un moment. Sert aux modeles et aux sons (sounds.ts). */
+export async function publishItems(db: Db, client: Client, userId: number, todo: Item[], target: PublishTarget, by: string, opts: PublishOpts = {}): Promise<PartResult[]> {
+  const sleep = opts.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)))
+  const results: PartResult[] = []
   let creds: ReturnType<typeof keyOf> | null = null
   let credError = ''
   try {

@@ -14,6 +14,7 @@ import { listBenches, releaseTestingBench } from './place-leases.ts'
 import { checkGroupAccess, getAccount, listAccounts, listAuthorizedGroups, listKnownPlaces, manageableGroups, ownerKey, usableKey, type RobloxAccount } from './roblox-accounts.ts'
 import type { RobloxClient } from './roblox.ts'
 import { SlotError, addSlot, forgetSlot, getSlot, listSlots, placeSlots, setPlaceSlot, setSlotJob, syncSlots } from './slots.ts'
+import { deleteSoundsOfProject } from './sounds.ts'
 import { messagePage } from './views.ts'
 import type { WorkerHub } from './worker-hub.ts'
 
@@ -260,6 +261,7 @@ export function projectRoutes(app: Hono<Env>, ctx: Ctx) {
     if ('res' in g) return g.res
     const { a, f, project } = g
     if (f.s('confirm').trim() !== project!.name) return detail(c, a, project!, { error: 'Le nom saisi ne correspond pas : le projet n\'a pas ete supprime.' }, 400)
+    deleteSoundsOfProject(db, project!.id) // sauf ceux de la bibliotheque, qui appartiennent au compte
     deleteProject(db, a.user.id, project!.id)
     return c.redirect('/projects?n=deleted', 303)
   })
