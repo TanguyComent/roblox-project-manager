@@ -91,7 +91,7 @@ test('lecture de la reponse du Host et bloc de contexte', () => {
   assert.deepEqual(parseNotes({ notes: [{ id: 1 }] })[0].images, [])
   assert.deepEqual(parseNotes('pas un objet'), [])
   const ctx = vaultContext({ index: 'Mecaniques :\n- #7 Combat : combos — Enchainer des coups', count: 1 })
-  assert.match(ctx, /^CONTEXTE DU PROJET \(.*1 note\(s\)\)/)
+  assert.match(ctx, /^CONTEXTE DU PROJET, aussi appele « contexte v1 » \(.*1 note\(s\)\)/)
   assert.match(ctx, /- #7 Combat : combos — Enchainer des coups/)
   assert.match(ctx, /Lis la note \(vault_read\) SEULEMENT si elle change ta decision/)
   assert.match(ctx, /lis toujours le vrai fichier avant de le modifier/)

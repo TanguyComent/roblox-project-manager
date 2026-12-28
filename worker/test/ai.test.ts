@@ -516,7 +516,7 @@ test('contexte du projet : titres dans le bloc de contexte, outils vault_*, avan
   const chat = (hh: typeof h, pl: unknown, extra: Partial<JobContext> = {}, events: string[] = []) => hh['ai.chat']({ ...ctx(pl, events), vaultApi: api, ...extra }) as Promise<Record<string, any>>
   const r = await chat(h, payload(bare, { prompt }, { open: true }))
   const [c] = calls()
-  assert.match(c.prompt, /CONTEXTE DU PROJET \(la memoire partagee par tous les chats de ce projet ; 1 note\(s\)\) :\nMecaniques :\n- #7 Combat : combos — Enchainer des coups/)
+  assert.match(c.prompt, /CONTEXTE DU PROJET, aussi appele « contexte v1 » \(.*memoire partagee par tous les chats de ce projet ; 1 note\(s\)\) :\nMecaniques :\n- #7 Combat : combos — Enchainer des coups/)
   assert.match(c.prompt, /REGLES DU PROJET \(.*TOUJOURS.*\) :\n### Regles de code\nEnum \+ data pour tout contenu\.\n\nCONTEXTE DU PROJET/s, 'notes epinglees : texte entier dans le contexte')
   assert.match(c.prompt, /Lis la note \(vault_read\) SEULEMENT si elle change ta decision/)
   assert.match(c.prompt, /\[Avancement du projet\]\nEn cours : Esquive\nFait : Combat : combos/, 'premier message : l avancement')

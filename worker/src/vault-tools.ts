@@ -219,7 +219,7 @@ export function vaultTools(st: VaultToolsState): { tools: ToolDef[]; turn: Vault
 export function vaultContext(v: { index: string; count: number; pinned?: string } | null): string {
   if (!v) return ''
   const rules = v.pinned ? `REGLES DU PROJET (notes epinglees par l'utilisateur : a respecter TOUJOURS, pour tout ce que tu fais dans ce projet) :\n${v.pinned}\n\n` : ''
-  return `${rules}CONTEXTE DU PROJET (la memoire partagee par tous les chats de ce projet ; ${v.count} note(s)) :
+  return `${rules}CONTEXTE DU PROJET, aussi appele « contexte v1 » (onglet « Contexte » du site : les NOTES, memoire partagee par tous les chats de ce projet ; ${v.count} note(s)) :
 ${v.index || "(aucune note pour l'instant)"}
 - Quand on te parle d'une mecanique ou d'une fonctionnalite, regarde cette liste : l'utilisateur peut etre flou (« le systeme de combo »), le titre ou le resume te dit de quoi il s'agit. Lis la note (vault_read) SEULEMENT si elle change ta decision, vault_search si le titre ne suffit pas.
 - Une mention « [3 images] » dans la liste : la note a des images (map, style, personnages deja faits) ; vault_read te les montre, regarde-les avant de creer quelque chose qui doit leur ressembler.

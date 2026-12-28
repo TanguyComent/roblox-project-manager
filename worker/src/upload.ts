@@ -158,6 +158,37 @@ export function hostVaultApi(hostUrl: string, token: string, jobId: number, fetc
   }
 }
 
+/** Le contexte v2 (boards) : arborescence, lecture, recherche, images, pose, suppression et restauration d'elements. Le Host retrouve le projet par la tache (jobId). */
+export function hostBoardApi(hostUrl: string, token: string, jobId: number, fetchImpl: typeof fetch = fetch): import('./board-tools.ts').BoardApi {
+  const url = (path: string, params: Record<string, string> = {}) => {
+    const u = new URL(path, hostUrl)
+    u.searchParams.set('jobId', String(jobId))
+    for (const [k, v] of Object.entries(params)) if (v) u.searchParams.set(k, v)
+    return u
+  }
+  const fail = async (res: Response) => { const b = (await res.json().catch(() => ({}))) as { error?: unknown }; return new Error(typeof b.error === 'string' ? b.error : `refuse par le Host (${res.status})`) }
+  return {
+    list: () => hostJson(url('/api/worker/boards'), token, { method: 'GET', timeoutMs: 30_000 }, fetchImpl),
+    read: (board) => hostJson(url('/api/worker/board', { board: board === undefined ? '' : String(board) }), token, { method: 'GET', timeoutMs: 30_000 }, fetchImpl),
+    search: (q) => hostJson(url('/api/worker/board-search', { q }), token, { method: 'GET', timeoutMs: 30_000 }, fetchImpl),
+    create: (board, items) => hostJson(new URL('/api/worker/board-create', hostUrl), token, { method: 'POST', body: { jobId, ...(board === undefined ? {} : { board }), items }, timeoutMs: 60_000 }, fetchImpl),
+    delete: (board, ids) => hostJson(new URL('/api/worker/board-delete', hostUrl), token, { method: 'POST', body: { jobId, ...(board === undefined ? {} : { board }), ids }, timeoutMs: 30_000 }, fetchImpl),
+    restore: (board, ids) => hostJson(new URL('/api/worker/board-restore', hostUrl), token, { method: 'POST', body: { jobId, ...(board === undefined ? {} : { board }), ids }, timeoutMs: 30_000 }, fetchImpl),
+    async image(board, item) {
+      const res = await fetchImpl(url('/api/worker/board-image', { board: String(board), item: String(item) }), { headers: { Authorization: `Bearer ${token}` }, signal: AbortSignal.timeout(60_000) })
+      if (!res.ok) throw await fail(res)
+      return { data: Buffer.from(await res.arrayBuffer()), mime: res.headers.get('x-image-mime') ?? '' }
+    },
+    async upload(name, data) {
+      const res = await fetchImpl(url('/api/worker/board-upload', { name }), { method: 'POST', headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/octet-stream' }, body: new Uint8Array(data), signal: AbortSignal.timeout(120_000) })
+      if (!res.ok) throw await fail(res)
+      const b = (await res.json()) as { source?: unknown; ref?: unknown }
+      if (typeof b.source !== 'string' || typeof b.ref !== 'string') throw new Error('reponse du Host invalide')
+      return { source: b.source, ref: b.ref }
+    },
+  }
+}
+
 /** Places de test (outil test_place) : reservation (avec le Template.rbxl de la branche en corps binaire, ou rien), etat 3D, liberation. */
 export function hostPlacesApi(hostUrl: string, token: string, jobId: number, fetchImpl: typeof fetch = fetch): import('./place-tools.ts').PlacesApi {
   const withJob = (path: string) => { const u = new URL(path, hostUrl); u.searchParams.set('jobId', String(jobId)); return u }

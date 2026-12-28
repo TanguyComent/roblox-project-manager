@@ -27,6 +27,21 @@ interface Ctx {
 
 const int = (v: unknown) => (typeof v === 'string' && /^\d{1,12}$/.test(v) ? Number(v) : typeof v === 'number' && Number.isInteger(v) && v >= 0 ? v : null)
 
+/** Appel du Worker pour une tache de chat EN COURS de ce Worker (jeton du Worker) : l'utilisateur, le projet et le chat de la tache, ou la reponse de refus. */
+export function workerChatOf(db: Db, c: Context, rawJob: unknown): Response | { userId: number; projectId: number; chatId: number } {
+  const token = /^Bearer\s+(\S+)$/.exec(c.req.header('authorization') ?? '')?.[1]
+  const worker = token ? findWorkerByToken(db, token) : undefined
+  if (!worker) return c.json({ error: 'Jeton invalide.' }, 403)
+  const jobId = int(rawJob)
+  const job = jobId === null ? undefined : db.prepare("SELECT payload_json FROM jobs WHERE id = ? AND worker_id = ? AND user_id = ? AND status = 'running' AND kind = 'ai.chat'").get(jobId, worker.id, worker.user_id) as { payload_json: string } | undefined
+  if (!job) return c.json({ error: 'Aucune conversation en cours sur ce Worker.' }, 403)
+  let chatId: unknown
+  try { chatId = (JSON.parse(job.payload_json) as { chatId?: unknown }).chatId } catch { chatId = null }
+  const chat = typeof chatId === 'number' ? db.prepare('SELECT c.id, c.project_id FROM chats c JOIN projects p ON p.id = c.project_id WHERE c.id = ? AND p.owner_id = ?').get(chatId, worker.user_id) as { id: number; project_id: number } | undefined : undefined
+  if (!chat) return c.json({ error: 'Conversation introuvable.' }, 403)
+  return { userId: worker.user_id, projectId: chat.project_id, chatId: chat.id }
+}
+
 export function vaultRoutes(app: Hono<Env>, ctx: Ctx) {
   const { db, html, form, csrfOk, requireFull } = ctx
   const viewer = (a: Auth) => ({ email: a.user.email, csrf: a.session.csrf })
@@ -151,19 +166,7 @@ export function vaultRoutes(app: Hono<Env>, ctx: Ctx) {
 
   // --- appels du Worker (jeton du Worker ; une tache de chat EN COURS de ce Worker) ---------------------------------------------------------------
   // Le projet est celui du chat de la tache (jobId) : un Worker peut executer plusieurs taches a la fois, il dit laquelle.
-  const workerChat = (c: Context, rawJob: unknown): Response | { userId: number; projectId: number; chatId: number } => {
-    const token = /^Bearer\s+(\S+)$/.exec(c.req.header('authorization') ?? '')?.[1]
-    const worker = token ? findWorkerByToken(db, token) : undefined
-    if (!worker) return c.json({ error: 'Jeton invalide.' }, 403)
-    const jobId = int(rawJob)
-    const job = jobId === null ? undefined : db.prepare("SELECT payload_json FROM jobs WHERE id = ? AND worker_id = ? AND user_id = ? AND status = 'running' AND kind = 'ai.chat'").get(jobId, worker.id, worker.user_id) as { payload_json: string } | undefined
-    if (!job) return c.json({ error: 'Aucune conversation en cours sur ce Worker.' }, 403)
-    let chatId: unknown
-    try { chatId = (JSON.parse(job.payload_json) as { chatId?: unknown }).chatId } catch { chatId = null }
-    const chat = typeof chatId === 'number' ? db.prepare('SELECT c.id, c.project_id FROM chats c JOIN projects p ON p.id = c.project_id WHERE c.id = ? AND p.owner_id = ?').get(chatId, worker.user_id) as { id: number; project_id: number } | undefined : undefined
-    if (!chat) return c.json({ error: 'Conversation introuvable.' }, 403)
-    return { userId: worker.user_id, projectId: chat.project_id, chatId: chat.id }
-  }
+  const workerChat = (c: Context, rawJob: unknown) => workerChatOf(db, c, rawJob)
   const brief = (n: NoteRow) => ({ id: n.id, kind: n.kind, title: n.title, summary: n.summary, aliases: n.aliases, locked: n.locked === 1, stale: isStale(n) })
   const full = (n: NoteRow, images: { id: number; caption: string; title: string; source: string }[] = []) => ({ ...brief(n), body: n.body, key_files: keyFilesOf(n), updated_at: n.updated_at, images: images.map((i) => ({ id: i.id, caption: i.caption, title: i.title, source: i.source })) })
   const fail = (c: Context, e: unknown) => {

@@ -28,6 +28,7 @@ import { modelsRoutes } from './models-routes.ts'
 import { createMeshyClient, type MeshyClient } from './meshy.ts'
 import { meshyRoutes } from './meshy-routes.ts'
 import { vaultRoutes } from './vault-routes.ts'
+import { boardRoutes } from './board-routes.ts'
 import { leaseRoutes } from './lease-routes.ts'
 import { previewRoutes } from './preview-routes.ts'
 import { workerRoutes } from './worker-routes.ts'
@@ -87,8 +88,9 @@ export function createApp(db: Db, opts: { githubFor?: GithubFactory; roblox?: Ro
   const generatedBody = bodyLimit({ maxSize: Math.ceil(MAX_PER_CALL * MAX_GENERATED_BYTES * 1.4) + 1048576, onError: (c) => c.json({ error: 'Images trop grosses.' }, 413) }) // jusqu'a 4 images en base64
   const importBody = bodyLimit({ maxSize: 1_300_000, onError: (c) => c.json({ error: 'Document trop gros.' }, 413) }) // 400 000 caracteres, en UTF-8
   const placeBody = bodyLimit({ maxSize: 150 * 1024 * 1024, onError: (c) => c.json({ error: 'Template.rbxl trop gros (150 Mo maximum).' }, 413) }) // un fichier de place, en binaire
+  const drawingBody = bodyLimit({ maxSize: 8 * 1024 * 1024, onError: (c) => c.json({ error: 'Dessin trop charge : continue dans un nouveau dessin.' }, 413) })
   const uploadBody = bodyLimit({ maxSize: config.attach.maxFile + 64 * 1024, onError: (c) => c.json({ error: `Fichier trop gros (${Math.round(config.attach.maxFile / 1048576)} Mo maximum).` }, 413) })
-  app.use('*', (c, next) => (/^\/projects\/\d+\/chats\/\d+\/messages$/.test(c.req.path) ? chatBody(c, next) : /^\/projects\/\d+\/chats\/\d+\/attachments$/.test(c.req.path) ? uploadBody(c, next) : c.req.path === '/models/upload' ? modelBody(c, next) : c.req.path === '/api/worker/models' ? workerModelBody(c, next) : c.req.path === '/api/worker/models/animations' ? workerAnimBody(c, next) : c.req.path === '/api/worker/generated-images' && c.req.method === 'POST' ? generatedBody(c, next) : c.req.path === '/library/upload-zip' ? zipBody(c, next) : c.req.path === '/library/upload' ? libraryBody(c, next) : c.req.path === '/api/worker/previews' ? previewBody(c, next) : c.req.path === '/api/worker/place-lease' ? placeBody(c, next) : /^\/projects\/\d+\/context\/import$/.test(c.req.path) ? importBody(c, next) : smallBody(c, next)))
+  app.use('*', (c, next) => (/^\/projects\/\d+\/chats\/\d+\/messages$/.test(c.req.path) ? chatBody(c, next) : /^\/projects\/\d+\/chats\/\d+\/attachments$/.test(c.req.path) ? uploadBody(c, next) : c.req.path === '/models/upload' ? modelBody(c, next) : c.req.path === '/api/worker/models' ? workerModelBody(c, next) : c.req.path === '/api/worker/models/animations' ? workerAnimBody(c, next) : c.req.path === '/api/worker/generated-images' && c.req.method === 'POST' ? generatedBody(c, next) : c.req.path === '/library/upload-zip' ? zipBody(c, next) : c.req.path === '/library/upload' ? libraryBody(c, next) : c.req.path === '/api/worker/previews' ? previewBody(c, next) : c.req.path === '/api/worker/place-lease' ? placeBody(c, next) : /^\/projects\/\d+\/context\/import$/.test(c.req.path) ? importBody(c, next) : /^\/projects\/\d+\/boards\/\d+\/upload$/.test(c.req.path) ? uploadBody(c, next) : /^\/projects\/\d+\/boards\/\d+\/drawing$/.test(c.req.path) ? drawingBody(c, next) : /^\/projects\/\d+\/boards\/\d+\/(create|update|paste)$/.test(c.req.path) ? chatBody(c, next) : smallBody(c, next)))
 
   // --- controle d'origine : toute requete qui modifie l'etat doit venir de ce site ----------------------------------------------
   app.use('*', async (c, next) => {
@@ -158,6 +160,8 @@ export function createApp(db: Db, opts: { githubFor?: GithubFactory; roblox?: Ro
   app.get('/static/library.js', asset('library.js', 'text/javascript'))
   app.get('/static/models.js', asset('models.js', 'text/javascript'))
   app.get('/static/vault.js', asset('vault.js', 'text/javascript'))
+  app.get('/static/board-draw.js', asset('board-draw.js', 'text/javascript'))
+  app.get('/static/boards.js', asset('boards.js', 'text/javascript'))
   app.get('/static/vault-graph.js', asset('vault-graph.js', 'text/javascript'))
   app.get('/static/image-modal.js', asset('image-modal.js', 'text/javascript'))
   app.get('/static/model-modal.js', asset('model-modal.js', 'text/javascript'))
@@ -195,6 +199,7 @@ export function createApp(db: Db, opts: { githubFor?: GithubFactory; roblox?: Ro
   generatedRoutes(app, { db, form, csrfOk, requireFull: shared.requireFull })
   meshyRoutes(app, { db, roblox, meshy: opts.meshy ?? createMeshyClient({ fetchImpl: opts.meshyFetch }), html, form, csrfOk, requireFull: shared.requireFull })
   vaultRoutes(app, { db, html, form, csrfOk, requireFull: shared.requireFull })
+  boardRoutes(app, { db, html, csrfOk, requireFull: shared.requireFull })
   libraryRoutes(app, { db, hub, roblox, html, form, csrfOk, requireFull: shared.requireFull })
   previewRoutes(app, { db })
   attachmentRoutes(app, { db, roblox })

@@ -3,6 +3,7 @@ import { serve } from '@hono/node-server'
 import { createApp } from './app.ts'
 import { config } from './config.ts'
 import { openDb } from './db.ts'
+import { sweepBoards } from './boards.ts'
 import { purgeStaged } from './attachments.ts'
 import { sweepDrafts } from './models.ts'
 import { sweepGenerated } from './generated.ts'
@@ -18,6 +19,9 @@ sweepDrafts(db) // modeles 3D hors bibliotheque (jamais ajoutes ni valides) depu
 setInterval(() => sweepDrafts(db), 3600_000).unref()
 sweepGenerated(db) // images generees par IA depuis plus de 30 jours (la bibliotheque garde sa copie de celles qui y ont ete ajoutees)
 setInterval(() => sweepGenerated(db), 6 * 3600_000).unref()
+
+sweepBoards(db) // tableaux du contexte v2 : elements supprimes depuis plus de 30 jours, images inutilisees
+setInterval(() => sweepBoards(db), 6 * 3600_000).unref()
 
 const hub = new WorkerHub(db)
 const server = serve({ fetch: createApp(db, { hub }).fetch, port: config.port, hostname: config.host }, (info) => {

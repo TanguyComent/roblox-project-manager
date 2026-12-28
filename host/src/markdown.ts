@@ -32,6 +32,30 @@ export interface MarkdownOptions {
   modelBlock?: (n: number, raw: string) => string
   /** Rendu des blocs ```rpm-page (page HTML autonome ecrite par l'IA, affichee dans un cadre isole) : meme principe, rang compte a part (voir pageBlocks). */
   pageBlock?: (n: number, raw: string) => string
+  /** Listes completes (notes des tableaux) : listes imbriquees, et cases a cocher « - [ ] » / « - [x] » dont data-line donne la ligne dans le texte source. */
+  tasks?: boolean
+}
+
+const LIST_ITEM = /^(\s*)([-*+]|\d+[.)])\s+(.*)$/
+interface ListLine { indent: number; ordered: boolean; text: string; line: number }
+
+/** Lignes de liste consecutives -> listes imbriquees selon le retrait. */
+function nestedList(items: ListLine[]): string {
+  let out = ''
+  let k = 0
+  while (k < items.length) {
+    const { ordered, indent } = items[k]
+    let lis = ''
+    while (k < items.length && items[k].ordered === ordered) {
+      const it = items[k++]
+      const inner: ListLine[] = []
+      while (k < items.length && items[k].indent > indent + 1) inner.push(items[k++])
+      const task = /^\[([ xX])\]\s+(.*)$/.exec(it.text)
+      lis += `<li${task ? ' class="task"' : ''}>${task ? `<input type="checkbox" data-line="${it.line}"${task[1] === ' ' ? '' : ' checked'}><span>${renderInline(task[2])}</span>` : renderInline(it.text)}${inner.length ? nestedList(inner) : ''}</li>`
+    }
+    out += ordered ? `<ol>${lis}</ol>` : `<ul>${lis}</ul>`
+  }
+  return out
 }
 
 /** Contenu des blocs ```rpm-page d'un texte, dans l'ordre : meme balayage que renderMarkdown (blocs de premier niveau), donc meme numerotation. */
@@ -81,6 +105,12 @@ export function renderMarkdown(src: string, opts: MarkdownOptions = {}): string 
       const q: string[] = []
       while (i < lines.length && /^>\s?/.test(lines[i])) q.push(lines[i++].replace(/^>\s?/, ''))
       out.push(`<blockquote>${q.map(renderInline).join('<br>')}</blockquote>`)
+      continue
+    }
+    if (opts.tasks && LIST_ITEM.test(line)) {
+      const items: ListLine[] = []
+      for (let m: RegExpExecArray | null; i < lines.length && (m = LIST_ITEM.exec(lines[i])); i++) items.push({ indent: m[1].replace(/\t/g, '  ').length, ordered: /\d/.test(m[2]), text: m[3], line: i })
+      out.push(nestedList(items))
       continue
     }
     const li = /^\s*([-*+]|\d+[.)])\s+(.*)$/.exec(line)

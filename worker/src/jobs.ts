@@ -21,6 +21,8 @@ export interface JobContext {
   modelsApi?: import('./model-publish-tools.ts').ModelsApi
   /** Contexte du projet (vault) : outils vault_search, vault_read, vault_write et fin de tour. */
   vaultApi?: import('./vault-tools.ts').VaultApi
+  /** Contexte v2 (boards) : outils board_list, board_read, board_search, board_create, board_delete, board_restore. */
+  boardApi?: import('./board-tools.ts').BoardApi
   /** Images generees par Codex : depot au Host, images validees par l'utilisateur (outils image_generate, image_reference). */
   imageApi?: import('./image-tools.ts').ImageApi
   /** Meshy (le Host tient la cle) : maillage a partir d'une image validee, texture d'un maillage valide (outils meshy_generate, meshy_texture). */

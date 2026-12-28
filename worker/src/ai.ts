@@ -20,6 +20,7 @@ import { meshyTools } from './meshy-tools.ts'
 import { ModelSync, uploadModels, type ModelResult } from './models.ts'
 import { modelPublishTools } from './model-publish-tools.ts'
 import { vaultContext, vaultTools } from './vault-tools.ts'
+import { boardContext, boardTools } from './board-tools.ts'
 import { chatTools, type ChatToolsState } from './chat-tools.ts'
 import { placeTools } from './place-tools.ts'
 import { createStudio, STUDIO_STATE_FILE } from './studio.ts'
@@ -71,7 +72,7 @@ export interface AiOptions {
 export const DEFAULT_ALLOW = ['Read', 'Edit', 'Write', 'Glob', 'Grep', 'Bash(git *)']
 export const DEFAULT_DENY = ['Bash(git push *)', 'Bash(git push)', 'Bash(git * push *)', 'Bash(git * push)', 'Bash(git remote *)', 'Bash(git * remote *)', 'WebFetch', 'WebSearch']
 /** Nos outils (serveur « rpm », voir chat-tools.ts) : les seuls outils MCP autorises. */
-export const TOOL_ALLOW = ['mcp__rpm__ui_preview', 'mcp__rpm__project', 'mcp__rpm__library_search', 'mcp__rpm__library_get', 'mcp__rpm__library_publish', 'mcp__rpm__model_build', 'mcp__rpm__model_search', 'mcp__rpm__model_get', 'mcp__rpm__model_texture', 'mcp__rpm__model_publish', 'mcp__rpm__vault_search', 'mcp__rpm__vault_read', 'mcp__rpm__vault_write', 'mcp__rpm__vault_attach', 'mcp__rpm__progress_update', 'mcp__rpm__image_generate', 'mcp__rpm__image_reference', 'mcp__rpm__meshy_generate', 'mcp__rpm__meshy_texture', 'mcp__rpm__meshy_reduce', 'mcp__rpm__test_place']
+export const TOOL_ALLOW = ['mcp__rpm__ui_preview', 'mcp__rpm__project', 'mcp__rpm__library_search', 'mcp__rpm__library_get', 'mcp__rpm__library_publish', 'mcp__rpm__model_build', 'mcp__rpm__model_search', 'mcp__rpm__model_get', 'mcp__rpm__model_texture', 'mcp__rpm__model_publish', 'mcp__rpm__vault_search', 'mcp__rpm__vault_read', 'mcp__rpm__vault_write', 'mcp__rpm__vault_attach', 'mcp__rpm__progress_update', 'mcp__rpm__board_list', 'mcp__rpm__board_read', 'mcp__rpm__board_search', 'mcp__rpm__board_create', 'mcp__rpm__board_delete', 'mcp__rpm__board_restore', 'mcp__rpm__image_generate', 'mcp__rpm__image_reference', 'mcp__rpm__meshy_generate', 'mcp__rpm__meshy_texture', 'mcp__rpm__meshy_reduce', 'mcp__rpm__test_place']
 
 const MAX_PROMPT = 20_000
 const MAX_DIFF = 30_000
@@ -110,6 +111,12 @@ function toolSummary(name: string, input: Record<string, unknown>, cwd: string):
     case 'mcp__rpm__image_reference': return input.id ? "Lecture d'une image validee" : "Images validees par l'utilisateur"
     case 'mcp__rpm__meshy_generate': return input.task ? `Meshy : suite de la generation « ${String(input.name ?? '')} »` : `Meshy : generation du maillage « ${String(input.name ?? '')} »`
     case 'mcp__rpm__meshy_texture': return `Meshy : texture de « ${String(input.name ?? '')} »`
+    case 'mcp__rpm__board_list': return 'Contexte v2 : liste des boards'
+    case 'mcp__rpm__board_read': return input.item ? `Contexte v2 : lecture de l'element #${String(input.item)}` : `Contexte v2 : lecture du board ${input.board ? String(input.board) : "d'accueil"}`
+    case 'mcp__rpm__board_search': return `Contexte v2 : recherche « ${clip(String(input.query ?? ''), 80)} »`
+    case 'mcp__rpm__board_delete': return `Contexte v2 : suppression de ${Array.isArray(input.ids) ? input.ids.length : 0} element(s)`
+    case 'mcp__rpm__board_restore': return `Contexte v2 : restauration de ${Array.isArray(input.ids) ? input.ids.length : 0} element(s)`
+    case 'mcp__rpm__board_create': return `Contexte v2 : pose de ${Array.isArray(input.items) ? input.items.length : 0} element(s)`
     case 'mcp__rpm__meshy_reduce': return `Meshy : reduction de « ${String(input.name ?? '')} »`
     default: return name
   }
@@ -336,7 +343,7 @@ export const IMAGE_GEN_CONTEXT = `IMAGES GENEREES (Codex) : image_generate cree 
 - MODELE 3D : une image de reference aide beaucoup. Si l'utilisateur n'en a pas fourni, genere-en une toi-meme (personnage ou objet entier, trois quarts, fond uni), regarde-la et construis le modele d'apres elle avec model_build, SANS attendre de validation. Si l'utilisateur a valide une image (image_reference la liste), suis-la.
 `
 
-const contextBlock = (o: { atelier: string; project: ChatPayload['project']; reference: string | null; worktree: string | null; open: boolean; vault?: { index: string; count: number; pinned?: string } | null; images?: boolean; meshy?: boolean; mode?: AgentMode }) => `[Contexte automatique]
+const contextBlock = (o: { atelier: string; project: ChatPayload['project']; reference: string | null; worktree: string | null; open: boolean; vault?: { index: string; count: number; pinned?: string } | null; boards?: Record<string, unknown> | null; images?: boolean; meshy?: boolean; mode?: AgentMode }) => `[Contexte automatique]
 Ton dossier de travail est l'ATELIER de ce chat : ${o.atelier}
 C'est un espace libre (copie du kit de composants du studio quand il y en a un), jamais pousse sur GitHub : ideal pour discuter et imaginer des interfaces avec de FAUSSES donnees.
 ${o.project ? `Le projet « ${o.project.slug} » (depot GitHub) est accessible par l'outil project :
@@ -354,7 +361,7 @@ Tu n'as pas de shell general (seul git est autorise) : lis avec Read / Glob / Gr
 MODELES 3D : si l'utilisateur te demande un modele 3D, construis-le avec model_build (script Blender ; tu vois trois rendus, corrige jusqu'a ce que ce soit bon) puis montre-le avec un bloc \`\`\`rpm-model {"file": "_models/<nom>.glb", "title": "..."}\`\`\` : il est alors ajoute a sa bibliotheque de modeles. Le skill rpm-3d detaille la methode.
 ANIMATIONS 3D ET ROBLOX : un modele = un MAILLAGE (rigge ou non) + des ANIMATIONS (un fichier chacune). Tu SAIS animer (cette consigne remplace toute ancienne indication disant le contraire) : construis des pieces SEPAREES et NOMMEES (Head, Torso, ArmL, ArmR, LegL, LegR, Sword...) avec leur pivot aux articulations ; chaque piece devient un os, et animation(nom, fps) puis a.key(piece, image, rotation=en degres, location=decalage) declarent des animations nommees (Idle, Walk, Attack...), jouables dans la visionneuse. rig() demande le squelette sans animation. Pour AJOUTER une animation a un modele existant : model_search puis model_get (il te donne son script), puis model_build avec ce script complete (meme name) : le maillage n'est pas reimporte. Pour IMPORTER sur Roblox (maillage et/ou animations, chacune avec son identifiant) : model_publish, de toi-meme des que l'utilisateur le demande ou que le jeu en a besoin.
 ANIMATIONS R15 (animations de personnages joueurs, jouables sur n'importe quel avatar R15) : la bibliotheque contient un rig R15 (model_search « R15 »). model_get le depose (_library/<slug>.blend) et te donne son script ; puis model_build avec name = ce slug, base = _library/<slug>.blend et ce script COMPLETE (garde les animations existantes). Le script anime les CONTROLEURS de \`armature\` par leur nom, jamais les os R15 eux-memes (ils suivent le rig) : TORSO (tout le corps), LowTorso (bassin), UpTorso (buste), HEAD (tete), FK_UpperArm / FK_LowerArm / FK_Hand .L ou .R (bras en FK), IK_Hand.L/.R et POLE_ARM.L/.R (bras en IK), IK_LEG.L/.R (pied, la jambe suit), POLE_LEG.L/.R (direction du genou), FOOT_ROLL.L/.R (derouler le pied). Par defaut bras et jambes sont en IK : la main et le pied restent fixes dans le monde quand le corps bouge. Pour animer un bras par rotations, passe-le en FK au debut du script : armature.pose.bones['PROPERTIES']['ARM_IK_FK.R'] = 0.0 (idem .L ; LEG_IK_FK.L/.R pour les jambes) ; ce reglage vaut pour toutes les animations du modele. a.key(controleur, image, rotation=(x, y, z) en degres, location=decalage) : axes du PERSONNAGE au repos (X = sa droite, Y = devant lui, Z = en haut). Exemples : bras droit leve sur le cote FK_UpperArm.R rotation=(0, -90, 0), bras gauche (0, 90, 0), bras tendu devant (90, 0, 0) ; tete tournee vers sa gauche HEAD rotation=(0, 0, 40) ; accroupi TORSO location=(0, 0, -0.8), jambes en IK. Seuls les os qui BOUGENT sont importes (le resultat de model_build les liste) : les autres restent libres, donc une attaque du haut du corps se joue par-dessus la marche. En IK, tourner le buste deplace aussi le bras dont la main reste fixe dans le monde : pour un geste qui ne doit pas toucher l'autre bras, passe ce bras en FK (il suit le buste sans etre importe). Regarde la planche de chaque animation. Le bloc rpm-model PROPOSE la modification du rig a l'utilisateur ; une fois validee, model_publish (id du rig, animations : [nom]) importe l'animation, a charger sur l'Animator du Humanoid.
-${o.project ? PLACES_CONTEXT : ''}${vaultContext(o.vault ?? null)}IMAGES : l'utilisateur a une bibliotheque d'images (icones, fonds...). Des qu'une interface a besoin d'une image, appelle library_search AVANT d'en inventer une ; si une image convient, library_get la recupere (tu la vois) et te donne la reference EXACTE a mettre dans la propriete Image : recopie-la telle quelle. Quand tu INTEGRES un concept valide dans le projet (branche ouverte), appelle library_publish : il publie sur Roblox les images utilisees et remplace les references provisoires rbxlib:// par les vrais rbxassetid:// dans le code ; n'ecris jamais un rbxassetid:// toi-meme.
+${o.project ? PLACES_CONTEXT : ''}${vaultContext(o.vault ?? null)}${boardContext(o.boards ?? null)}IMAGES : l'utilisateur a une bibliotheque d'images (icones, fonds...). Des qu'une interface a besoin d'une image, appelle library_search AVANT d'en inventer une ; si une image convient, library_get la recupere (tu la vois) et te donne la reference EXACTE a mettre dans la propriete Image : recopie-la telle quelle. Quand tu INTEGRES un concept valide dans le projet (branche ouverte), appelle library_publish : il publie sur Roblox les images utilisees et remplace les references provisoires rbxlib:// par les vrais rbxassetid:// dans le code ; n'ecris jamais un rbxassetid:// toi-meme.
 ${o.images ? IMAGE_GEN_CONTEXT : ''}${o.meshy ? MESHY_CONTEXT : ''}Pour MONTRER une interface a l'utilisateur, termine ta reponse par un bloc \`\`\`rpm-ui contenant {"file": "<story depuis la racine du depot>", "root": "sandbox|project", "viewport": "UI Labs|Desktop|Tablette|Telephone", "title": "<titre>"}. Le skill rpm-ui detaille tout : utilise-le.
 PAGES DANS LE CHAT : pour MONTRER quelque chose de visuel qui n'est pas une interface du jeu (palette de couleurs avec ses nuances, comparaison de styles, schema, tableau, petit outil interactif), ecris dans ta reponse un bloc \`\`\`rpm-page contenant une page HTML COMPLETE et AUTONOME (CSS et JavaScript en ligne, images en data: seulement ; aucun fichier, aucune ressource externe ni requete reseau : tout cela est bloque ; 40 Ko au plus, garde-la simple) : elle s'affiche directement dans le chat, dans un cadre isole. Donne-lui un <title>. Ne cree jamais une page HTML sur le disque pour donner son chemin a l'utilisateur : il ne peut pas l'ouvrir (le Worker n'est pas sur sa machine).
 ${modeContext(o.mode ?? 'executant')}A la fin, resume en quelques phrases ce que tu as fait.
@@ -478,6 +485,9 @@ export function aiHandlers(o: AiOptions): Record<string, JobHandler> {
         const pluginDir = o.pluginDir ?? join(WORKER_DIR, '..', 'ui-framework', 'plugin')
         // contexte du projet (vault) : les titres vont dans le bloc de contexte, les notes se lisent a la demande ; seulement pour un chat rattache a un projet
         const vaultInfo = ctx.vaultApi && p.project ? await ctx.vaultApi.index().catch((e: unknown) => { ctx.event('warn', `Contexte du projet indisponible : ${e instanceof Error ? e.message.slice(0, 120) : 'erreur'}`); return null }) : null
+        // contexte v2 (boards) : l'arborescence va dans le bloc de contexte ; seulement pour un chat rattache a un projet
+        const boardInfo = ctx.boardApi && p.project ? await ctx.boardApi.list().catch((e: unknown) => { ctx.event('warn', `Contexte v2 indisponible : ${e instanceof Error ? e.message.slice(0, 120) : 'erreur'}`); return null }) : null
+        const boards = ctx.boardApi && p.project && boardInfo ? boardTools({ ctx, api: ctx.boardApi, atelier: cwd }) : []
         const vault = ctx.vaultApi && p.project && vaultInfo ? vaultTools({ ctx, api: ctx.vaultApi, projectDir: () => (paths ? (state.branchOpen ? paths.worktree : state.referenceReady ? paths.repo : null) : null) }) : null
         // generation d'images : seulement si Codex est installe sur ce Worker
         const codexCli = o.codex === false ? null : (o.codex ?? { cmd: 'codex', args: [] })
@@ -499,7 +509,7 @@ export function aiHandlers(o: AiOptions): Record<string, JobHandler> {
         }) : null
         // outils Studio de l'IA : relayes vers l'instance de SA place de test (jamais une autre)
         const studio = places && ctx.placesApi && o.studioMcp ? await studioTools({ mcp: o.studioMcp, instance: places.instance }).catch((e: unknown) => { ctx.event('warn', `Outils Studio indisponibles : ${e instanceof Error ? e.message.slice(0, 160) : 'erreur'}`); return [] }) : []
-        const session = await toolServer.register([...chat, ...modelTools({ ctx, atelier: cwd }), ...modelPublishTools({ ctx, api: ctx.modelsApi, sync: modelSync, atelier: cwd }), ...(vault ? vault.tools : []), ...(imagesOn ? imageTools({ ctx, atelier: cwd, codex: codexFound!.cli }) : []), ...(ctx.meshyApi ? meshyTools({ ctx, atelier: cwd, sync: modelSync }) : []), ...libraryTools({ ctx, atelier: cwd, project: () => ({ open: state.branchOpen, dir: paths && state.branchOpen ? paths.worktree : null }) }), ...(places ? places.tools : []), ...studio], ctx.signal)
+        const session = await toolServer.register([...chat, ...modelTools({ ctx, atelier: cwd }), ...modelPublishTools({ ctx, api: ctx.modelsApi, sync: modelSync, atelier: cwd }), ...(vault ? vault.tools : []), ...boards, ...(imagesOn ? imageTools({ ctx, atelier: cwd, codex: codexFound!.cli }) : []), ...(ctx.meshyApi ? meshyTools({ ctx, atelier: cwd, sync: modelSync }) : []), ...libraryTools({ ctx, atelier: cwd, project: () => ({ open: state.branchOpen, dir: paths && state.branchOpen ? paths.worktree : null }) }), ...(places ? places.tools : []), ...studio], ctx.signal)
         let result: ClaudeResult
         let contextHash = ''
         let contextSent = true
@@ -533,7 +543,7 @@ export function aiHandlers(o: AiOptions): Record<string, JobHandler> {
             parsed.contextTokens = tokens
             return parsed
           }
-          const context = () => contextBlock({ atelier: cwd, project: p.project, reference: paths?.repo ?? null, worktree: paths?.worktree ?? null, open: state.branchOpen, vault: vaultInfo, images: imagesOn, meshy: !!ctx.meshyApi, mode })
+          const context = () => contextBlock({ atelier: cwd, project: p.project, reference: paths?.repo ?? null, worktree: paths?.worktree ?? null, open: state.branchOpen, vault: vaultInfo, boards: boardInfo, images: imagesOn, meshy: !!ctx.meshyApi, mode })
           const build = (text: string) => {
             if (!ctx.uploadPreview) return Promise.resolve([] as PreviewResult[])
             const roots = { project: paths ? (state.branchOpen ? paths.worktree : state.referenceReady ? paths.repo : undefined) : undefined, sandbox: cwd }
