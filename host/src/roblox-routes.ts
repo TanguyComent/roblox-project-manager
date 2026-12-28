@@ -1,6 +1,7 @@
 // Comptes Roblox (cles d'API) depuis la page Compte : connecter, changer la cle, verifier, deconnecter.
 import type { Context, Hono } from 'hono'
 import type { Env } from './app.ts'
+import type { WorkerHub } from './worker-hub.ts'
 import { renderAccount } from './account-view.ts'
 import type { Db } from './db.ts'
 import { RateLimiter } from './auth.ts'
@@ -12,6 +13,7 @@ type Status = 200 | 400 | 403 | 502
 
 interface Ctx {
   db: Db
+  hub: WorkerHub
   roblox: RobloxClient
   html: (c: Context, body: string, status?: Status) => Response
   form: (c: Context) => Promise<{ s: (k: string) => string }>
@@ -20,7 +22,7 @@ interface Ctx {
 }
 
 export function robloxRoutes(app: Hono<Env>, ctx: Ctx) {
-  const { db, roblox, html, form, csrfOk, requireFull } = ctx
+  const { db, hub, roblox, html, form, csrfOk, requireFull } = ctx
   const attempts = new RateLimiter(20, 60 * 60_000) // essais de cle par utilisateur et par heure (evite de s'en servir pour tester des cles)
 
   const guard = async (c: Context) => {
@@ -31,7 +33,7 @@ export function robloxRoutes(app: Hono<Env>, ctx: Ctx) {
     return { a, f } as const
   }
   const back = async (c: Context, a: Auth, robloxError: string, status: Status) =>
-    html(c, await renderAccount(db, roblox, a, { robloxError }), status)
+    html(c, await renderAccount(db, hub, roblox, a, { robloxError }), status)
 
   app.post('/account/roblox', async (c) => {
     const g = await guard(c)

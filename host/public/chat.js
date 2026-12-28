@@ -237,6 +237,7 @@
     if (composer) for (const x of composer.querySelectorAll('textarea, button.send')) if (x.disabled && el.dataset.pending !== 'true') x.dataset.locked = '1'
 
     let lastMeta = null
+    let lastAccounts = null
     const showThread = (html) => {
       window.clearTimeout(waitTimer)
       waiting = null
@@ -262,6 +263,14 @@
       if (metaEl && typeof j.meta === 'string' && j.meta && j.meta !== lastMeta) { metaEl.innerHTML = j.meta; lastMeta = j.meta }
       const costEl = el.querySelector('.chat-cost')
       if (costEl && typeof j.cost === 'string') { costEl.textContent = j.cost; costEl.hidden = !j.cost }
+      const accts = el.querySelector('[data-ai-accounts]')
+      const focused = accts && accts.contains(document.activeElement) ? document.activeElement : null
+      if (accts && typeof j.accounts === 'string' && j.accounts !== lastAccounts && !(focused instanceof HTMLSelectElement)) { // pas pendant que la liste est ouverte
+        accts.innerHTML = j.accounts
+        lastAccounts = j.accounts
+        accts.dispatchEvent(new Event('ai-accounts', { bubbles: true }))
+        if (focused) { const gauge = accts.querySelector('[data-ai-for]:not([hidden]) [data-ai-modal]'); if (gauge) gauge.focus() }
+      }
       const mergeBtn = el.querySelector('[data-merge]')
       if (mergeBtn && typeof j.canMerge === 'boolean') mergeBtn.hidden = !j.canMerge
       setTitle(j.title)
@@ -1141,7 +1150,7 @@
       if (r.j.prompt) {
         const sel = (n) => { const x = pane.el.querySelector(`.composer select[name="${n}"]`); return x ? x.value : '' }
         const chatUrl = f.action.replace(/\/develop\/\d+$/, '')
-        const m = await postParams(chatUrl + '/messages', { prompt: r.j.prompt, model: sel('model'), effort: sel('effort') })
+        const m = await postParams(chatUrl + '/messages', { prompt: r.j.prompt, provider: sel('provider'), model: sel('model'), effort: sel('effort') })
         if (!m.ok) pane.showError('Changement valide, mais ' + m.error + " Demande a l'IA de l'appliquer (develop_apply) quand elle aura fini.")
       }
       pane.poll()
@@ -1357,6 +1366,7 @@
     } catch { next = 8000 } finally { sbInflight = false }
     sbTimer = window.setTimeout(refreshSidebar, document.hidden ? 15000 : next)
   }
+  document.addEventListener('ai-account-changed', () => { for (const p of panes.values()) p.poll() }) // compte change (app.js) : jauges a jour tout de suite
   document.addEventListener('visibilitychange', () => { if (!document.hidden) { refreshSidebar(); for (const p of panes.values()) p.poll() } })
 
   // ==========================================================================================================================================

@@ -1,6 +1,9 @@
 // Pages HTML (rendues cote serveur). Tout texte dynamique passe par esc() ; aucun script en ligne (CSP stricte).
 import { statSync } from 'node:fs'
 import { join } from 'node:path'
+import { aiAccountsCard, type AiAccountsCardData } from './ai-account-views.ts'
+import { aiSelects } from './ai-selects.ts'
+import type { AiChoice, ProviderInfo } from './chats.ts'
 import { config } from './config.ts'
 
 // Version de la feuille de style (date de modification) : l'adresse change des qu'elle change, donc pas de cache perime.
@@ -338,13 +341,33 @@ function meshyCard(m: MeshyCardData, csrf: string) {
 </section>`
 }
 
-export function accountPage(o: Viewer & { recoveryLeft: number; notice?: string; github: GithubCardData; roblox: RobloxCardData; meshy: MeshyCardData }) {
+export interface AiCardData { catalog: ProviderInfo[]; choice: AiChoice; notice?: string }
+
+function aiCard(d: AiCardData, csrf: string) {
+  const ai = aiSelects(d.catalog, d.choice)
+  return `
+<section class="card" id="ai">
+  <h2>Default model</h2>
+  ${alert(d.notice, 'ok')}
+  <p class="muted">L'IA, le modele et l'effort de depart de chaque nouveau chat. Tu peux toujours les changer en bas du chat ; les chats deja crees ne bougent pas.
+  L'IA choisie doit etre installee sur ton Worker (page Workers).</p>
+  <form method="post" action="/account/ai" autocomplete="off">
+    ${csrfField(csrf)}
+    <div class="ai-choice"><label>IA ${ai.provider}</label><label>Modele ${ai.model}</label><label>Effort ${ai.effort}</label></div>
+    <div class="actions"><button class="primary" type="submit">Enregistrer</button></div>
+  </form>
+</section>`
+}
+
+export function accountPage(o: Viewer & { recoveryLeft: number; notice?: string; github: GithubCardData; roblox: RobloxCardData; meshy: MeshyCardData; ai: AiCardData; aiAccounts: AiAccountsCardData }) {
   return appPage('Compte', o, 'account', `
 <section class="card">
   <h1>Compte</h1>
   ${alert(o.notice, 'ok')}
   <p class="muted">${esc(o.email)}</p>
 </section>
+${aiCard(o.ai, o.csrf)}
+${aiAccountsCard(o.aiAccounts, o.csrf ?? '')}
 ${robloxCard(o.roblox, o.csrf)}
 ${githubCard(o.github, o.csrf)}
 ${meshyCard(o.meshy, o.csrf)}

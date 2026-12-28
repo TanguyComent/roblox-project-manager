@@ -56,4 +56,6 @@ export function parsePairingCode(input: string): { hostUrl: string; token: strin
 }
 
 /** Ce a quoi un Worker a acces (voir host/src/worker-protocol.ts). */
-export interface Capability { id: string; label: string; version: string | null }
+export interface Capability { id: string; label: string; version: string | null; /** Claude Code et Codex : les modeles que leur CLI annonce. */ models?: AiModel[] }
+/** Un modele propose par un CLI d'IA, avec les niveaux d'effort qu'il accepte (aucun : pas reglable). `default` : celui que le CLI prend sans choix. */
+export interface AiModel { id: string; label: string; efforts: string[]; default?: boolean }

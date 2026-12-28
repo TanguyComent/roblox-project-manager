@@ -6,7 +6,7 @@ import { WebSocketServer, type WebSocket } from 'ws'
 import type { Db } from './db.ts'
 import { CLOSE, JOB_KINDS, PROTOCOL_VERSION, WORKER_WS_PATH, type HostMessage, type WorkerMessage } from './worker-protocol.ts'
 import {
-  addJobEvent, failOrphanedJobs, finishJob, findWorkerByToken, getJob, getWorker, insertJob, markJobRunning, queuedJobs, runningJobOf, sanitizeCapabilities, setWorkerCapabilities, touchWorker,
+  addJobEvent, failOrphanedJobs, finishJob, findWorkerByToken, getJob, getWorker, insertJob, markJobRunning, queuedJobs, runningJobOf, sanitizeCapabilities, setWorkerCapabilities, setWorkerModels, touchWorker,
   type Job,
 } from './workers.ts'
 
@@ -79,6 +79,7 @@ export class WorkerHub {
     this.conns.set(w.id, conn)
     const info = { ...(typeof msg.info === 'object' && msg.info ? msg.info : {}), version: String(msg.version ?? '').slice(0, 40), connectedAt: Date.now(), capabilities: sanitizeCapabilities(msg.capabilities) }
     touchWorker(this.db, w.id, info)
+    setWorkerModels(this.db, w.id, msg.capabilities)
     this.send(ws, { type: 'welcome', workerId: w.id, name: w.name, heartbeatMs: HEARTBEAT_MS })
     this.dispatch(w.user_id)
     return conn
@@ -90,6 +91,7 @@ export class WorkerHub {
     if (msg.type === 'heartbeat') { conn.alive = true; return }
     if (msg.type === 'capabilities') {
       setWorkerCapabilities(this.db, conn.workerId, msg.capabilities)
+      setWorkerModels(this.db, conn.workerId, msg.capabilities)
       conn.caps = sanitizeCapabilities(msg.capabilities).map((c) => c.id)
       this.dispatch(conn.userId) // un outil qui apparait peut debloquer des taches en attente
       return
@@ -173,6 +175,11 @@ export class WorkerHub {
   /** Un Worker connecte de cet utilisateur (le Worker precise, s'il y en a un) a-t-il tous les outils demandes ? Sert a prevenir quand une tache n'a aucune chance de partir. */
   hasCapable(userId: number, requires: string[], workerId?: number | null): boolean {
     return [...this.conns.values()].some((c) => c.userId === userId && (workerId == null || c.workerId === workerId) && requires.every((r) => c.caps.includes(r)))
+  }
+
+  /** Workers connectes d'un utilisateur, avec les outils qu'ils annoncent. */
+  online(userId: number): { id: number; name: string; caps: string[] }[] {
+    return [...this.conns.values()].filter((c) => c.userId === userId).map((c) => ({ id: c.workerId, name: c.name, caps: c.caps })).sort((a, b) => a.name.localeCompare(b.name))
   }
 
   private accepts(c: Conn, job: Job) {

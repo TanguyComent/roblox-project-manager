@@ -100,6 +100,7 @@ test('droits de l\'IA : outils du Worker seulement, aucun autre serveur MCP, pas
   assert.deepEqual(c.settings!.permissions.deny, DEFAULT_DENY)
   assert.ok(c.settings!.permissions.deny.includes('Bash(git * push *)') && c.settings!.permissions.deny.includes('Bash(git * remote *)'))
   assert.equal(c.mcp!.auth, true)
+  assert.equal((c as unknown as { bgWait: string }).bgWait, '7200000', 'un sous-agent en arriere-plan a 2 h pour finir (10 min par defaut)')
   assert.match(c.mcp!.url, /^http:\/\/127\.0\.0\.1:\d+\/mcp$/)
   assert.ok(!c.args.some((a) => a.includes('Bearer') || a.includes(c.mcp!.url)), 'le jeton des outils ne passe pas dans la ligne de commande')
   assert.equal(c.args[c.args.indexOf('--permission-mode') + 1], 'acceptEdits')

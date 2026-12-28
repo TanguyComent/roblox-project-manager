@@ -1,3 +1,4 @@
 node_modules
 .env
 .studio-launched.json
+.codex-accounts

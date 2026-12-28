@@ -1,8 +1,9 @@
 // Chats IA d'un projet : un chat = une branche git dediee + une conversation Claude Code sur un Worker. Les reponses viennent des taches `ai.chat` :
 // le Host stocke ici le texte, les commits et le diff qu'elles renvoient. Tout est rattache a un projet (donc a son proprietaire).
+import { accountsOfPayload } from './ai-accounts.ts'
 import type { Db } from './db.ts'
 import { slugify } from './projects.ts'
-import { getJob, type EventKind, type JobEvent, type JobStatus } from './workers.ts'
+import { getJob, type EventKind, type JobEvent, type JobStatus, latestModels } from './workers.ts'
 
 /** Etat d'un chat dans la liste : reponse en cours, en attente d'un Worker, reponse non lue, echec non lu, ou rien a signaler. */
 export type ChatState = 'running' | 'queued' | 'unread' | 'error' | 'idle'
@@ -11,6 +12,10 @@ export interface Chat {
   id: number; project_id: number; title: string; branch: string; session_id: string | null
   worker_id: number | null; worker_name: string | null; created_at: number; updated_at: number; message_count: number
   model: string | null; effort: string | null; seen_message_id: number
+  /** IA qui repond dans ce chat, et IA a qui appartient la conversation `session_id` (differentes juste apres un changement d'IA). */
+  provider: Provider; session_provider: Provider
+  /** Compte IA (voir ai-accounts.ts) de cette conversation, null : celui du PC. */
+  session_account: number | null
   /** Dossier de la liste (null : a la racine). */
   folder_id: number | null
   /** Pilule « Modifications 3D » : a la liberation de sa place de test, l'etat de la place est sauvegarde dans Template.rbxl sur la branche. */
@@ -34,6 +39,10 @@ export interface ChatDetails {
   branch?: string; head?: string; commits?: string[]; diffStat?: string; diff?: string
   costUsd?: number | null; durationMs?: number | null; turns?: number | null
   pushed?: boolean; pushError?: string | null; leftoverFiles?: number
+  /** IA qui a repondu (absent : reponse d'avant le choix de l'IA, donc Claude). */
+  provider?: Provider
+  /** Compte avec lequel l'IA a repondu (absent : aucun compte enregistre a ce moment-la). */
+  account?: string
   /** Un plafond (tours ou cout) a interrompu la reponse. */
   limit?: 'turns' | 'budget' | null
   /** Taille du contexte de la conversation a la fin de ce tour (tokens). */
@@ -52,15 +61,78 @@ export const MAX_TITLE = 80
 export const MAX_PROMPT = 20_000
 export const DEFAULT_TITLE = 'Nouveau chat'
 
-/** Choix proposes a l'utilisateur (la valeur vide = reglage par defaut du CLI). */
-export const MODELS: { value: string; label: string }[] = [
-  { value: '', label: 'Modele par defaut' }, { value: 'fable', label: 'Fable' }, { value: 'opus', label: 'Opus' },
-  { value: 'sonnet', label: 'Sonnet' }, { value: 'haiku', label: 'Haiku' },
-]
-export const EFFORTS: { value: string; label: string }[] = [
+export type Provider = 'claude' | 'codex'
+export interface Choice { value: string; label: string }
+export interface ProviderInfo {
+  value: Provider; label: string
+  /** Outil que le Worker doit avoir (identifiant de capacite), et son nom pour l'utilisateur. */
+  tool: string; toolLabel: string
+  /** Modeles proposes, chacun avec ses niveaux d'effort (la valeur vide = reglage par defaut). Dans PROVIDERS : ceux de secours, voir aiCatalog. */
+  models: (Choice & { efforts: Choice[] })[]
+}
+const EFFORTS: Choice[] = [
   { value: '', label: 'Effort par defaut' }, { value: 'low', label: 'Faible' }, { value: 'medium', label: 'Moyen' },
   { value: 'high', label: 'Eleve' }, { value: 'xhigh', label: 'Tres eleve' }, { value: 'max', label: 'Maximum' },
 ]
+const EFFORT_LABELS = new Map([...EFFORTS, { value: 'ultra', label: 'Ultra' }].map((e) => [e.value, e.label]))
+const DEFAULT_MODEL = 'Modele par defaut'
+
+/**
+ * IA proposees dans le composeur. Les modeles viennent des CLI des Workers (aiCatalog) ; ceux d'ici ne servent que tant qu'aucun Worker n'a annonce les siens :
+ * rien a mettre a jour quand un modele sort. Les alias de Claude (opus, sonnet...) designent toujours la version du moment.
+ */
+export const PROVIDERS: ProviderInfo[] = [
+  {
+    value: 'claude', label: 'Claude', tool: 'claude', toolLabel: 'Claude Code',
+    models: [
+      { value: '', label: DEFAULT_MODEL }, { value: 'fable', label: 'Fable' }, { value: 'opus', label: 'Opus' }, { value: 'sonnet', label: 'Sonnet' }, { value: 'haiku', label: 'Haiku' },
+    ].map((m) => ({ ...m, efforts: EFFORTS })),
+  },
+  {
+    value: 'codex', label: 'Astra (Codex)', tool: 'codex', toolLabel: 'Codex',
+    models: [{ value: '', label: DEFAULT_MODEL, efforts: EFFORTS }],
+  },
+]
+export const providerOk = (v: string): v is Provider => PROVIDERS.some((p) => p.value === v)
+export const providerInfo = (v: Provider) => PROVIDERS.find((p) => p.value === v)!
+const effortChoices = (ids: string[]): Choice[] => [EFFORTS[0], ...ids.map((e) => ({ value: e, label: EFFORT_LABELS.get(e) ?? e }))]
+
+/**
+ * Les IA avec les modeles que les CLI des Workers de l'utilisateur annoncent. Le choix de l'IA determine la liste des modeles, et le modele celle des efforts
+ * (public/app.js suit la meme liste). La valeur vide laisse le CLI choisir ; seul Codex dit d'avance quel modele ce sera.
+ */
+export function aiCatalog(db: Db, userId: number): ProviderInfo[] {
+  const found = latestModels(db, userId)
+  return PROVIDERS.map((p) => {
+    const list = found[p.value]
+    if (!list) return p
+    const auto = list.find((m) => m.default)
+    return {
+      ...p,
+      models: [
+        { value: '', label: auto ? `${DEFAULT_MODEL} (${auto.label})` : DEFAULT_MODEL, efforts: auto ? effortChoices(auto.efforts) : EFFORTS },
+        ...list.map((m) => ({ value: m.id, label: m.label, efforts: effortChoices(m.efforts) })),
+      ],
+    }
+  })
+}
+/** Le modele existe pour cette IA, et l'effort pour ce modele. */
+export const choiceOk = (catalog: ProviderInfo[], provider: Provider, model: string, effort: string) =>
+  !!catalog.find((p) => p.value === provider)?.models.find((m) => m.value === model)?.efforts.some((e) => e.value === effort)
+
+export interface AiChoice { provider: Provider; model: string | null; effort: string | null }
+/** Reglage « Default model » du compte : l'IA, le modele et l'effort d'un nouveau chat. Un modele ou un effort retire du catalogue depuis : ceux par defaut de cette IA. */
+export function aiDefaultOf(db: Db, userId: number): AiChoice {
+  const r = db.prepare('SELECT provider, model, effort FROM ai_settings WHERE user_id = ?').get(userId) as { provider: string; model: string | null; effort: string | null } | undefined
+  if (!r || !providerOk(r.provider)) return { provider: 'claude', model: null, effort: null }
+  const catalog = aiCatalog(db, userId)
+  if (choiceOk(catalog, r.provider, r.model ?? '', r.effort ?? '')) return { provider: r.provider, model: r.model, effort: r.effort }
+  return { provider: r.provider, model: choiceOk(catalog, r.provider, r.model ?? '', '') ? r.model : null, effort: null }
+}
+export function setAiDefault(db: Db, userId: number, provider: Provider, model: string, effort: string) {
+  db.prepare(`INSERT INTO ai_settings (user_id, provider, model, effort) VALUES (?, ?, ?, ?)
+    ON CONFLICT(user_id) DO UPDATE SET provider = excluded.provider, model = excluded.model, effort = excluded.effort`).run(userId, provider, model || null, effort || null)
+}
 export type AgentMode = 'executant' | 'orchestrateur'
 export const AGENT_MODES: { value: AgentMode; label: string; hint: string }[] = [
   { value: 'executant', label: 'Executant', hint: "L'agent fait tout lui-meme : ideal pour les questions et les petites taches." },
@@ -80,12 +152,9 @@ export function nextMode(chat: Pick<Chat, 'agent_mode' | 'work_count'>, wanted: 
 }
 export const setAgentMode = (db: Db, chatId: number, mode: AgentMode) => db.prepare('UPDATE chats SET agent_mode = ? WHERE id = ?').run(mode, chatId)
 
-export const modelOk = (v: string) => MODELS.some((m) => m.value === v)
-export const effortOk = (v: string) => EFFORTS.some((m) => m.value === v)
-
 const CHAT_SELECT = `SELECT c.id, c.project_id, c.title, c.branch, c.session_id, c.worker_id, w.name AS worker_name, c.created_at, c.updated_at,
   c.model, c.effort, c.seen_message_id, c.branch_open, c.folder_id, c.three_d, c.merged_pr, c.merged_url, c.merged_method, c.merged_at,
-  c.agent_mode, c.context_tokens, c.relay_note, c.relay_count,
+  c.provider, c.session_provider, c.session_account, c.agent_mode, c.context_tokens, c.relay_note, c.relay_count,
   (SELECT COUNT(*) FROM chat_messages m WHERE m.chat_id = c.id) AS message_count,
   (SELECT COUNT(*) FROM chat_messages m WHERE m.chat_id = c.id AND m.role = 'assistant' AND (m.details_json IS NULL OR m.details_json NOT LIKE '{"modeCheck"%')) AS work_count,
   (SELECT m.id FROM chat_messages m WHERE m.chat_id = c.id AND m.role = 'assistant' AND m.status != 'pending' ORDER BY m.id DESC LIMIT 1) AS last_done_id,
@@ -143,9 +212,13 @@ export function titleProblem(title: string): string | null {
 const branchFor = (id: number, title: string) => `ai/chat-${id}-${slugify(title).slice(0, 30).replace(/-+$/, '') || 'chat'}`
 
 // Chaque chat a sa branche : « ai/chat-<id>-<titre> » (le numero la rend unique et stable, meme si deux chats ont le meme titre).
+// Son IA, son modele et son effort sont ceux du reglage « Default model » du proprietaire du projet ; ils se changent ensuite dans le chat.
 export function createChat(db: Db, projectId: number, title: string = DEFAULT_TITLE): Chat {
   const now = Date.now()
-  const r = db.prepare("INSERT INTO chats (project_id, title, branch, created_at, updated_at) VALUES (?, ?, '', ?, ?)").run(projectId, title, now, now)
+  const owner = db.prepare('SELECT owner_id FROM projects WHERE id = ?').get(projectId) as { owner_id: number } | undefined
+  const ai = aiDefaultOf(db, owner?.owner_id ?? 0)
+  const r = db.prepare("INSERT INTO chats (project_id, title, branch, provider, model, effort, created_at, updated_at) VALUES (?, ?, '', ?, ?, ?, ?, ?)")
+    .run(projectId, title, ai.provider, ai.model, ai.effort, now, now)
   const id = Number(r.lastInsertRowid)
   db.prepare('UPDATE chats SET branch = ? WHERE id = ?').run(branchFor(id, title), id)
   return getChat(db, projectId, id)!
@@ -191,8 +264,30 @@ export function markMerged(db: Db, chat: Chat, pr: { number: number; url: string
     .run(pr.number, pr.url, method, Date.now(), method === 'squash' ? 1 : 0, nextBranch(chat.branch), method === 'squash' ? 1 : 0, chat.id)
 }
 
-export function setChatPrefs(db: Db, chatId: number, model: string, effort: string) {
-  db.prepare('UPDATE chats SET model = ?, effort = ? WHERE id = ?').run(model || null, effort || null, chatId)
+export function setChatPrefs(db: Db, chatId: number, provider: Provider, model: string, effort: string) {
+  db.prepare('UPDATE chats SET provider = ?, model = ?, effort = ? WHERE id = ?').run(provider, model || null, effort || null, chatId)
+}
+
+/**
+ * De quoi reprendre un chat dont l'utilisateur vient de changer l'IA (ou le compte Codex) : la nouvelle ne voit pas la conversation de l'autre, on lui en donne les derniers
+ * echanges. `prompt` : la demande en cours, deja envoyee a part.
+ */
+export function handoverNote(db: Db, chat: Chat, prompt: string): string {
+  const rows = db.prepare(`SELECT role, content FROM chat_messages WHERE chat_id = ? AND status = 'done' AND (details_json IS NULL OR details_json NOT LIKE '{"modeCheck"%') ORDER BY id DESC LIMIT 40`)
+    .all(chat.id) as unknown as { role: 'user' | 'assistant'; content: string }[]
+  if (rows[0]?.role === 'user' && rows[0].content === prompt) rows.shift()
+  const change = chat.session_provider === chat.provider ? `de compte ${providerInfo(chat.provider).label}` : `d'IA (${providerInfo(chat.session_provider).label} -> ${providerInfo(chat.provider).label})`
+  const head = `L'utilisateur vient de changer ${change} : tu reprends ce chat. Derniers echanges, du plus ancien au plus recent (les fichiers deja produits sont dans l'atelier et sur la branche) :`
+  const parts: string[] = []
+  let left = MAX_RELAY - head.length
+  for (const r of rows) {
+    const text = r.content.length > 1500 ? `${r.content.slice(0, 1500)}…` : r.content
+    const part = `\n\n[${r.role === 'user' ? 'Utilisateur' : 'IA'}]\n${text}`
+    if (part.length > left) break
+    left -= part.length
+    parts.unshift(part)
+  }
+  return parts.length ? head + parts.join('') : ''
 }
 
 /** L'utilisateur a vu tout ce qui est termine dans ce chat : plus de point « non lu ». */
@@ -306,10 +401,13 @@ const pick = (r: Record<string, unknown>): ChatDetails => ({
   pushed: r.pushed === true,
   pushError: typeof r.pushError === 'string' ? r.pushError : null,
   leftoverFiles: typeof r.leftoverFiles === 'number' ? r.leftoverFiles : 0,
+  provider: providerOf(r),
   limit: r.limit === 'turns' || r.limit === 'budget' ? r.limit : null,
   contextTokens: tokensOf(r.contextTokens),
   relayed: typeof r.relay === 'string' && !!r.relay.trim(),
 })
+/** IA qui a repondu, dite par le Worker (un Worker plus ancien ne connait que Claude). */
+const providerOf = (r: Record<string, unknown>): Provider => (r.provider === 'codex' ? 'codex' : 'claude')
 const tokensOf = (v: unknown) => (typeof v === 'number' && Number.isFinite(v) && v >= 0 ? Math.round(v) : null)
 const MAX_RELAY = 6000
 
@@ -345,10 +443,16 @@ export function syncChat(db: Db, userId: number, chatId: number) {
         continue
       }
       const text = typeof r.text === 'string' ? r.text : ''
-      db.prepare("UPDATE chat_messages SET status = 'done', content = ?, details_json = ? WHERE id = ?").run(text || '(reponse vide)', JSON.stringify(pick(r)).slice(0, 60_000), m.id)
+      const provider = providerOf(r)
+      const account = accountsOfPayload(job.payload)[provider]
+      db.prepare("UPDATE chat_messages SET status = 'done', content = ?, details_json = ? WHERE id = ?").run(text || '(reponse vide)', JSON.stringify({ ...pick(r), ...(account ? { account: account.label } : {}) }).slice(0, 60_000), m.id)
       // La conversation Claude et le dossier de travail vivent sur CE Worker : les messages suivants y retournent.
       // contextHash / contextSent : le Worker dit quel contexte il a envoye a la conversation Claude (pour ne le renvoyer que s'il change)
       const hash = typeof r.contextHash === 'string' && /^[0-9a-f]{8,64}$/.test(r.contextHash) ? r.contextHash : null
+      // L'IA du chat a change : la conversation de l'ancienne (et sa taille) est abandonnee. Tant que la nouvelle n'a pas repondu, on peut y revenir.
+      // Une session Codex est rangee avec son compte : meme chose quand le compte change. Une conversation Claude se reprend avec n'importe quel compte.
+      db.prepare("UPDATE chats SET session_id = NULL, context_tokens = NULL WHERE id = ? AND (session_provider != ? OR (session_provider = 'codex' AND session_account IS NOT ?))").run(chatId, provider, account?.id ?? null)
+      db.prepare('UPDATE chats SET session_provider = ?, session_account = ? WHERE id = ?').run(provider, account?.id ?? null, chatId)
       db.prepare('UPDATE chats SET session_id = COALESCE(?, session_id), worker_id = COALESCE(?, worker_id), updated_at = ?, branch_open = CASE WHEN ? THEN 1 ELSE branch_open END, context_hash = COALESCE(?, context_hash), context_age = CASE WHEN ? THEN 0 ELSE context_age + 1 END WHERE id = ?')
         .run(typeof r.sessionId === 'string' ? r.sessionId : null, job.worker_id, Date.now(), typeof r.branch === 'string' && r.branch ? 1 : 0, hash, r.contextSent === false ? 0 : 1, chatId)
       // relais : la conversation a ete resumee, la suivante repart de ce compte rendu ; sinon le compte rendu precedent a servi (il est oublie)

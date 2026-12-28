@@ -9,7 +9,7 @@ import type { Context, Hono } from 'hono'
 import { config } from './config.ts'
 import type { Env } from './app.ts'
 import {
-  LibraryError, addImage, addZip, findResult, startFind, cancelSortJobs, discard, renameFacet, deleteImage, editImage, getImage, imageCounts, listImages, readImage, resetSorting, startSort, syncLibrary, SORT_REQUIRES,
+  LibraryError, addImage, addZip, findResult, startFind, cancelSortJobs, discard, renameFacet, deleteImage, editImage, getImage, imageCounts, listImages, readImage, resetSorting, startSort, syncLibrary, claudeRequires,
 } from './library.ts'
 import { findResultsHtml, groupOf, libraryGridHtml, libraryInfoHtml, libraryPage, viewOf, type View } from './library-views.ts'
 import type { Db } from './db.ts'
@@ -40,7 +40,7 @@ export function libraryRoutes(app: Hono<Env>, ctx: Ctx) {
   const state = (a: Auth) => {
     const sync = syncLibrary(db, a.user.id, hub)
     const counts = imageCounts(db, a.user.id)
-    return { autoPublish: autoPublishOf(db, a.user.id), targets: publishTargets(db, a.user.id), images: listImages(db, a.user.id), counts, error: sync.error ?? undefined, noWorker: (counts.pending > 0 || counts.sorting > 0) && !hub.hasCapable(a.user.id, SORT_REQUIRES, null) }
+    return { autoPublish: autoPublishOf(db, a.user.id), targets: publishTargets(db, a.user.id), images: listImages(db, a.user.id), counts, error: sync.error ?? undefined, noWorker: (counts.pending > 0 || counts.sorting > 0) && !hub.hasCapable(a.user.id, claudeRequires(db, a.user.id), null) }
   }
   const viewer = (a: Auth) => ({ email: a.user.email, csrf: a.session.csrf })
   // retour a la vue d'ou vient le formulaire (champ cache « view »), jamais une adresse libre

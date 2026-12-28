@@ -8,6 +8,7 @@ import type { Db } from './db.ts'
 import { MeshyError, cleanMeshyKey, deleteMeshyKey, getMeshyTask, meshyTaskJson, readMeshyGlb, refreshTask, setMeshyApproved, setMeshyKey, startMesh, startRemesh, startTexture, type MeshyClient } from './meshy.ts'
 import { isModelId } from './models.ts'
 import type { RobloxClient } from './roblox.ts'
+import type { WorkerHub } from './worker-hub.ts'
 import { findWorkerByToken } from './workers.ts'
 
 type Auth = NonNullable<Context<Env>['var']['auth']>
@@ -16,6 +17,7 @@ interface Ctx {
   db: Db
   roblox: RobloxClient
   meshy: MeshyClient
+  hub: WorkerHub
   html: (c: Context, body: string, status?: 200 | 400 | 403) => Response
   form: (c: Context) => Promise<{ s: (k: string) => string }>
   csrfOk: (c: Context, given: string) => boolean
@@ -23,7 +25,7 @@ interface Ctx {
 }
 
 export function meshyRoutes(app: Hono<Env>, ctx: Ctx) {
-  const { db, roblox, meshy, html, form, csrfOk, requireFull } = ctx
+  const { db, hub, roblox, meshy, html, form, csrfOk, requireFull } = ctx
   const polls = new RateLimiter(600, 60 * 60_000) // suivi des taches par utilisateur et par heure
 
   // --- page Compte ---
@@ -38,7 +40,7 @@ export function meshyRoutes(app: Hono<Env>, ctx: Ctx) {
     const g = await guard(c)
     if ('res' in g) return g.res
     const key = cleanMeshyKey(g.f.s('apiKey'))
-    if (typeof key !== 'string') return html(c, await renderAccount(db, roblox, g.a, { meshyError: key.error }), 400)
+    if (typeof key !== 'string') return html(c, await renderAccount(db, hub, roblox, g.a, { meshyError: key.error }), 400)
     setMeshyKey(db, g.a.user.id, key)
     return c.redirect('/account?m=saved', 303)
   })

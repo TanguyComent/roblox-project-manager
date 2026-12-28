@@ -113,7 +113,7 @@ Voir [`../worker/README.md`](../worker/README.md) pour lancer un Worker.
 
 Chaque projet a ses **chats IA** (page *Projets > un projet > Chats IA*) : creer, ouvrir, renommer, supprimer. Un chat est cree **sans branche ni depot** : il travaille dans un **atelier** (dossier libre sur le Worker,
 copie du depot de maquette choisi dans Compte > GitHub, jamais pousse) et l'IA ne touche au projet que **si elle doit le modifier** : elle ouvre alors elle-meme la branche du chat (`ai/chat-<n>-<titre>`) par un
-outil du Worker. Envoyer un message cree une tache `ai.chat` pour un de tes Workers qui a **Git et Claude Code** (outils detectes, voir ci-dessus) ; le Worker lance `claude -p` dans l'atelier et renvoie la reponse,
+outil du Worker. Envoyer un message cree une tache `ai.chat` pour un de tes Workers qui a **Git et l'IA choisie** (Claude Code ou Codex, outils detectes, voir ci-dessus) ; le Worker lance `claude -p` ou `codex exec` dans l'atelier et renvoie la reponse,
 les commits et le diff de la branche (s'il y en a une), que le Host **stocke** dans le chat. Les messages suivants retournent sur le meme Worker et reprennent la meme conversation ; si ce Worker est supprime,
 un autre prend le relais (nouvelle conversation, meme branche : le travail pousse est retrouve). Details du fonctionnement et des outils de l'IA : [`../ui-framework/README.md`](../ui-framework/README.md).
 
@@ -122,8 +122,23 @@ un autre prend le relais (nouvelle conversation, meme branche : le travail pouss
 - Une tache peut exiger des outils (`requires`) : elle ne part que sur un Worker qui les a, et attend sinon (un outil detecte plus tard la debloque).
 - Les reponses de l'IA sont rendues en Markdown **echappe** (jamais de HTML venant de l'IA) ; une page de chat ne contient aucun script en ligne (CSP stricte).
 - **Interface** (dans l'esprit de Claude Code) : liste des chats a gauche avec une pastille par chat (en cours, en attente d'un Worker, reponse non lue, echec), conversation a droite avec
-  l'**activite de l'IA** en direct (pensee quand le modele en produit une, lecture / ecriture de fichiers, commandes), choix du **modele** et de l'**effort** par chat, titre et branche deduits
+  l'**activite de l'IA** en direct (pensee quand le modele en produit une, lecture / ecriture de fichiers, commandes), choix de l'**IA** (Claude ou Astra, par Codex), du **modele** et de l'**effort** par chat, titre et branche deduits
   du premier message. La page se met a jour sans rechargement (interrogation de `/projects/:id/chats/:cid/live`, `public/chat.js`) ; Entree envoie, Maj+Entree passe a la ligne.
+- **Choix de l'IA** : la liste des modeles depend de l'IA, celle des efforts depend du modele (`aiCatalog` de `src/chats.ts`). Les deux viennent des CLI Claude Code et Codex du Worker, qui les annoncent au Host (`workers.models_json`) : un nouveau modele apparait quand le CLI est mis a jour, sans rien changer ici. On peut changer d'IA en cours de chat : une conversation
+  appartient a une seule IA (`chats.session_provider`), la nouvelle demarre donc une conversation neuve avec les derniers echanges (6000 caracteres au plus) ; tant qu'elle n'a pas repondu, revenir a l'ancienne reprend sa conversation.
+  Codex ne donne pas de cout estime. Le tri et la recherche de la bibliotheque restent avec Claude.
+- **Comptes IA** (page Compte, `src/ai-accounts.ts`) : c'est le Host qui dit au Worker avec quel compte lancer Claude ou Codex. Chaque chat peut avoir **son** compte, par IA
+  (`chat_ai_accounts`), choisi sous sa zone de saisie : la liste, ou la jauge ronde de la session de 5 h, qui ouvre une modale avec tous les comptes. Des chats differents peuvent donc tourner en meme temps sur des comptes differents. Un chat sans choix suit le compte **par defaut** de la page Compte (qui sert aussi au tri de la bibliotheque). Un changement vaut des le message suivant. Sans compte par defaut : « Compte du PC », celui qui est connecte sur la machine du Worker.
+  - **Claude** : jeton `claude setup-token` (un an, l'expiration est annoncee 30 jours avant) ou cle API. La conversation continue d'un compte a l'autre ; seul le cache est perdu au changement.
+  - **Codex** : cle API, ou abonnement ChatGPT. Une session ChatGPT ne se partage pas entre machines : « Connecter » affiche un lien et un code, une fois par Worker, et la session reste sur ce Worker.
+    Changer de compte Codex ouvre une conversation neuve, avec un resume des derniers echanges.
+  - **Secrets** : chiffres en base, jamais reaffiches, jamais dans le contenu d'une tache. Le Worker demande celui de SA tache en cours (`GET /api/worker/ai-credential`). Refuse si le Worker n'est ni sur la machine du
+    Host, ni en HTTPS (`PUBLIC_URL` en https, et proxy qui envoie `X-Forwarded-Proto: https`).
+  - **Utilisation** : pourcentages « 5 h » et « 7 jours » de chaque abonnement, releves apres chaque reponse. « Actualiser » les relit : gratuit pour Codex, un tout petit message Haiku pour Claude.
+    Une cle API n'a pas de pourcentages (cout estime pour Claude).
+  - Un Worker plus ancien ne recoit pas les taches d'un compte enregistre : il repondrait avec celui de sa machine.
+  - N'ajoute que tes propres comptes : une autre personne qui utilise ton site doit passer par une cle API.
+- **Default model** (page Compte) : IA, modele et effort de depart de chaque nouveau chat, y compris ceux que cree le tableur de balancing (table `ai_settings`, Claude sans choix particulier par defaut). Les chats deja crees ne changent pas.
 
 ### Apercus d'interface et maquettes
 

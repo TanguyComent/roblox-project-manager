@@ -33,16 +33,16 @@ export interface Git {
   registry(): RegistryView[]
   /** Dossier de travail (absolu) d'une branche deja preparee. */
   worktreePath(project: string, branch: string): string
-  /** Lance une commande git dans le dossier d'une branche preparee (sortie renvoyee, rien n'est emis en evenement). */
-  exec(project: string, branch: string, args: string[], ctx: Pick<JobContext, 'signal' | 'event'>): Promise<string>
+  /** Lance une commande git dans le dossier d'une branche preparee (sortie renvoyee, rien n'est emis en evenement). `config` : reglages « cle=valeur » pour cette commande. */
+  exec(project: string, branch: string, args: string[], ctx: Pick<JobContext, 'signal' | 'event'>, config?: string[]): Promise<string>
   /** Marque un projet « en cours d'utilisation » le temps de `fn` : le nettoyage ne le touche pas. */
   withProject<T>(project: string, fn: () => Promise<T>): Promise<T>
   /** Dossiers d'un projet (sans les creer) : clone principal et dossier de travail de la branche. */
   projectPaths(project: string, branch: string): { repo: string; worktree: string }
   /** Copie en lecture seule du projet (branche principale a jour, remise a zero a chaque appel). */
   reference(project: string, url: string, ctx: RunCtxLike, token?: string | null): Promise<{ path: string; defaultBranch: string; cloned: boolean }>
-  /** Fin de tour : termine (commit) une fusion de la branche principale dont les conflits sont resolus, sinon l'annule. Jamais de marqueur commite. */
-  finishMerge(project: string, branch: string, ctx: RunCtxLike): Promise<{ state: 'none' | 'committed' | 'aborted'; files: string[] }>
+  /** Fin de tour : termine (commit) une fusion de la branche principale dont les conflits sont resolus, sinon l'annule. Jamais de marqueur commite. `config` : comme pour `exec`. */
+  finishMerge(project: string, branch: string, ctx: RunCtxLike, config?: string[]): Promise<{ state: 'none' | 'committed' | 'aborted'; files: string[] }>
   /** Remet la copie de reference a zero ; renvoie le nombre de fichiers qui avaient ete touches. */
   cleanReference(project: string, ctx: RunCtxLike): Promise<number>
   atelierPath(chatId: number): string
@@ -121,7 +121,7 @@ export function createGit(o: GitOptions): Git {
     return realpathSync(ws)
   }
 
-  function run(args: string[], r: { cwd: string; ctx: RunCtx; token?: string | null; timeoutMs?: number; quiet?: boolean }): Promise<string> {
+  function run(args: string[], r: { cwd: string; ctx: RunCtx; token?: string | null; timeoutMs?: number; quiet?: boolean; config?: string[] }): Promise<string> {
     const secret = r.token ? [r.token, Buffer.from(`x-access-token:${r.token}`).toString('base64')] : []
     const scrub = (s: string) => secret.reduce((t, x) => t.split(x).join('***'), s)
     const env: NodeJS.ProcessEnv = { ...process.env, GIT_TERMINAL_PROMPT: '0', GCM_INTERACTIVE: 'never', GIT_SSH_COMMAND: 'ssh -o BatchMode=yes' }
@@ -134,6 +134,7 @@ export function createGit(o: GitOptions): Git {
       env.GIT_CONFIG_VALUE_0 = `Authorization: Basic ${secret[1]}`
       full.push('-c', 'credential.helper=')
     }
+    for (const c of r.config ?? []) full.push('-c', c)
     full.push(...args)
     return new Promise((resolve, reject) => {
       execFile(o.gitPath ?? 'git', full, { cwd: r.cwd, env, signal: r.ctx.signal, timeout: r.timeoutMs ?? 300_000, maxBuffer: 4 * 1024 * 1024, windowsHide: true }, (err, stdout, stderr) => {
@@ -212,7 +213,7 @@ export function createGit(o: GitOptions): Git {
   const CONFLICT_MARKER = /^(<{7}|>{7}) /m
   // Fin de tour : une fusion laissee en cours est terminee si plus aucun fichier ne contient de marqueur de conflit (commit de fusion), sinon annulee :
   // un conflit non resolu n'est JAMAIS commite.
-  async function finishMerge(project: string, branch: string, ctx: RunCtx): Promise<{ state: 'none' | 'committed' | 'aborted'; files: string[] }> {
+  async function finishMerge(project: string, branch: string, ctx: RunCtx, config?: string[]): Promise<{ state: 'none' | 'committed' | 'aborted'; files: string[] }> {
     const ws = workspaceOf()
     const cwd = worktree(ws, project, branch)
     const conflicts = await mergeConflicts(cwd, ctx)
@@ -227,7 +228,7 @@ export function createGit(o: GitOptions): Git {
     }
     const identity = (await run(['config', 'user.email'], { cwd, ctx }).catch(() => '')).trim() ? [] : ['-c', 'user.name=RPM Worker', '-c', 'user.email=worker@rpm.local']
     await run(['add', '-A'], { cwd, ctx })
-    await run([...identity, 'commit', '-q', '--no-edit'], { cwd, ctx })
+    await run([...identity, 'commit', '-q', '--no-edit'], { cwd, ctx, config })
     return { state: 'committed', files: conflicts }
   }
 
@@ -608,7 +609,7 @@ export function createGit(o: GitOptions): Git {
     sweep,
     withProject,
     worktreePath: (project, branch) => worktree(workspaceOf(), project, branch),
-    exec: (project, branch, args, ctx) => run(args, { cwd: worktree(workspaceOf(), project, branch), ctx, quiet: true }),
+    exec: (project, branch, args, ctx, config) => run(args, { cwd: worktree(workspaceOf(), project, branch), ctx, quiet: true, config }),
     registry() {
       const ws = o.workspace()
       if (!ws || !existsSync(ws)) return []

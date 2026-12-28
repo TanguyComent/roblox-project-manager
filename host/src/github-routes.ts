@@ -1,6 +1,7 @@
 // Connexion du compte GitHub de l'utilisateur (page Compte).
 import type { Context, Hono } from 'hono'
 import type { Env } from './app.ts'
+import type { WorkerHub } from './worker-hub.ts'
 import { RateLimiter } from './auth.ts'
 import { deleteConnection, getConnection, getToken, saveConnection, updateOwner, updateTemplate, updateUiTemplate } from './github-connection.ts'
 import { GithubError, type GithubFactory } from './github.ts'
@@ -14,6 +15,7 @@ type Status = 200 | 400 | 403 | 502
 
 interface Ctx {
   db: Db
+  hub: WorkerHub
   githubFor: GithubFactory
   roblox: RobloxClient
   html: (c: Context, body: string, status?: Status) => Response
@@ -26,7 +28,7 @@ const REPO = /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})\/[A-Za-z0-9._-]{1,100}$/
 const OWNER = /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})$/
 
 export function githubRoutes(app: Hono<Env>, ctx: Ctx) {
-  const { db, githubFor, roblox, html, form, csrfOk, requireFull } = ctx
+  const { db, hub, githubFor, roblox, html, form, csrfOk, requireFull } = ctx
   const connectLimit = new RateLimiter(10, 60 * 60_000) // essais de jeton par utilisateur et par heure
 
   const guard = async (c: Context) => {
@@ -37,7 +39,7 @@ export function githubRoutes(app: Hono<Env>, ctx: Ctx) {
     return { a, f } as const
   }
   const back = async (c: Context, a: Auth, extra: { githubError?: string; githubNotice?: string }, status: Status = 200) =>
-    html(c, await renderAccount(db, roblox, a, extra), status)
+    html(c, await renderAccount(db, hub, roblox, a, extra), status)
 
   app.post('/account/github', async (c) => {
     const g = await guard(c)

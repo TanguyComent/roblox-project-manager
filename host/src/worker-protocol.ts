@@ -5,7 +5,7 @@ export const WORKER_WS_PATH = '/ws/worker'
 export const PROTOCOL_VERSION = 1
 
 /** Types de taches que le Host sait envoyer. Les autres seront ajoutes avec les agents, Studio, Blender... */
-export const JOB_KINDS = ['echo', 'sleep', 'git.prepare', 'git.pull', 'git.push', 'git.status', 'git.cleanup', 'ai.chat', 'library.sort', 'library.find', 'git.slot'] as const
+export const JOB_KINDS = ['echo', 'sleep', 'git.prepare', 'git.pull', 'git.push', 'git.status', 'git.cleanup', 'ai.chat', 'library.sort', 'library.find', 'git.slot', 'ai.usage', 'codex.login', 'codex.forget'] as const
 export type JobKind = (typeof JOB_KINDS)[number]
 
 // Worker -> Host
@@ -35,4 +35,6 @@ export const encodePairingCode = (hostUrl: string, token: string) =>
   PAIRING_PREFIX + Buffer.from(JSON.stringify({ u: hostUrl, t: token }), 'utf8').toString('base64url')
 
 /** Ce a quoi un Worker a acces (outils detectes sur sa machine). Seule la presence et la version sont envoyees. */
-export interface Capability { id: string; label: string; version: string | null }
+export interface Capability { id: string; label: string; version: string | null; /** Claude Code et Codex : les modeles que leur CLI annonce. */ models?: AiModel[] }
+/** Un modele propose par un CLI d'IA, avec les niveaux d'effort qu'il accepte (aucun : pas reglable). `default` : celui que le CLI prend sans choix. */
+export interface AiModel { id: string; label: string; efforts: string[]; default?: boolean }

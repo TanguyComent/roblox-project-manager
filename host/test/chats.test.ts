@@ -13,6 +13,9 @@ import { startWorker, type RunningWorker } from '../../worker/src/worker.ts'
 import { JobCancelled, type JobHandler } from '../../worker/src/jobs.ts'
 import { client, csrfOf, registerAndEnable } from './helpers.ts'
 
+/** Modeles que le CLI Codex d'un Worker annonce. */
+const CODEX_MODELS = [['gpt-6.3-astra', 'GPT-6.3 Astra'], ['gpt-6.2-sol', 'GPT-6.2 Sol'], ['gpt-6-luna', 'GPT-6 Luna']].map(([id, label], i) => ({ id, label, efforts: ['low', 'medium', 'high', 'xhigh', 'max', ...(id === 'gpt-6-luna' ? [] : ['ultra'])], default: i === 0 }))
+
 async function waitFor(cond: () => boolean, what: string, ms = 4000) {
   const end = Date.now() + ms
   while (!cond()) {
@@ -26,7 +29,7 @@ type Payload = {
   project: { slug: string; url: string; branch: string; base: string | null; open: boolean } | null
   atelier: { url: string; base: string | null } | null
   contextHash?: string | null; contextAge?: number
-  mode?: string; checkMode?: boolean; contextTokens?: number | null; relayNote?: string | null
+  provider?: string; mode?: string; checkMode?: boolean; contextTokens?: number | null; relayNote?: string | null
 }
 
 async function setup(repo: string | null = 'acme/jeu') {
@@ -59,7 +62,7 @@ async function setup(repo: string | null = 'acme/jeu') {
     n++
     const size = /CTX=(\d+)/.exec(p.prompt)
     return {
-      mode: p.mode, contextTokens: size ? Number(size[1]) : null, relay: size && Number(size[1]) >= 150_000 ? `Resume du tour ${n}` : null,
+      mode: p.mode, provider: p.provider, contextTokens: size ? Number(size[1]) : null, relay: size && Number(size[1]) >= 150_000 ? `Resume du tour ${n}` : null,
       text: `Reponse ${n} <b>gras</b>`, sessionId: 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee', costUsd: 0.0123, durationMs: 4200, turns: 2,
       project: p.project?.slug ?? null, branch: p.project && (p.project.open || p.prompt.includes('OUVRE')) ? p.project.branch : null, branchOpened: !!p.project && !p.project.open && p.prompt.includes('OUVRE'),
       // comme le vrai Worker : le contexte n'est renvoye qu'au demarrage, s'il change, ou tous les 10 messages
@@ -72,7 +75,7 @@ async function setup(repo: string | null = 'acme/jeu') {
     assert.ok(r.ok)
     const w = startWorker({
       hostUrl: url, token: r.token, handlers: { 'ai.chat': ai }, backoff: { minMs: 20, maxMs: 60 },
-      getCapabilities: () => caps.map((id) => ({ id, label: id, version: '1.0' })),
+      getCapabilities: () => caps.map((id) => ({ id, label: id, version: '1.0', ...(id === 'codex' ? { models: CODEX_MODELS } : {}) })),
     })
     running.push(w)
     return { id: r.id, run: w }
@@ -460,6 +463,59 @@ test('modele et effort : memorises par chat, transmis au Worker, valeurs inconnu
       assert.equal(r.res.status, 400, JSON.stringify(bad))
     }
     assert.equal(t.payloads.length, 2, 'aucune tache pour des valeurs refusees')
+  } finally { await t.close() }
+})
+
+test('IA du chat : Claude ou Codex, ses modeles et ses efforts ; changer d IA repart d une conversation neuve avec les derniers echanges', async () => {
+  const t = await setup()
+  try {
+    const w = t.addWorker('PC', ['git', 'claude', 'codex'])
+    await t.online(w.id)
+    const chat = createChat(t.c.db, t.project.id, 'IA')
+    const say = async (prompt: string, body: Record<string, string> = {}) => { const r = await t.post(`/${chat.id}/messages`, { prompt, ...body }); await t.settle(chat.id); return r.res.status }
+    const last = () => t.payloads[t.payloads.length - 1]
+    const get = () => getChat(t.c.db, t.project.id, chat.id)!
+
+    await say('Premier CTX=5000')
+    assert.deepEqual([last().provider, last().sessionId], ['claude', null])
+    assert.deepEqual([get().session_provider, get().context_tokens], ['claude', 5000])
+
+    // un echec de la nouvelle IA ne perd rien : la conversation de l'autre reste reprenable
+    await say('BOOM', { provider: 'codex', model: 'gpt-6.2-sol', effort: 'ultra' })
+    assert.deepEqual([last().provider, last().model, last().effort, last().sessionId, last().contextTokens], ['codex', 'gpt-6.2-sol', 'ultra', null, null])
+    assert.match(last().relayNote!, /Claude -> Astra \(Codex\)[\s\S]*\[Utilisateur\]\nPremier CTX=5000[\s\S]*\[IA\]\nReponse 1/)
+    await say('Retour', { provider: 'claude' })
+    assert.deepEqual([last().sessionId, last().relayNote], ['aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee', null])
+
+    // Codex repond : la conversation est a lui, les messages suivants la reprennent
+    await say('Avec Codex', { provider: 'codex' })
+    assert.deepEqual([get().provider, get().session_provider, get().context_tokens], ['codex', 'codex', null])
+    await say('Suite') // sans preciser l'IA : celle du chat
+    assert.deepEqual([last().provider, last().sessionId, last().relayNote], ['codex', 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee', null])
+    await say('Encore', { provider: 'codex', model: 'gpt-6-luna', effort: 'max' })
+    const html = await t.page(chat.id)
+    assert.match(html, /<option value="codex" selected>Astra \(Codex\)/)
+    assert.match(html, /<option value="gpt-6-luna" selected>/)
+    assert.doesNotMatch(html, /<option value="(opus|ultra)"/, 'ni les modeles de Claude, ni un effort que Luna n a pas')
+    assert.match(html, /<span>Astra \(Codex\)<\/span>/, 'la reponse dit quelle IA a repondu')
+
+    const n = t.payloads.length
+    for (const bad of [{ provider: 'gemini' }, { provider: 'claude', model: 'gpt-6.2-sol' }, { provider: 'codex', model: 'opus' }, { provider: 'claude', effort: 'ultra' }, { provider: 'codex', model: 'gpt-6-luna', effort: 'ultra' }]) {
+      assert.equal(await say('Mauvais', bad as Record<string, string>), 400, JSON.stringify(bad))
+    }
+    assert.equal(t.payloads.length, n)
+  } finally { await t.close() }
+})
+
+test('un chat Codex attend un Worker qui a Codex, et le dit', async () => {
+  const t = await setup()
+  try {
+    const w = t.addWorker('Sans Codex')
+    await t.online(w.id)
+    const chat = createChat(t.c.db, t.project.id, 'IA')
+    await t.post(`/${chat.id}/messages`, { prompt: 'Salut', provider: 'codex' })
+    assert.match(await t.page(chat.id), /ne dispose de Git et de Codex/)
+    assert.equal(t.payloads.length, 0)
   } finally { await t.close() }
 })
 

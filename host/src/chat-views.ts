@@ -1,8 +1,9 @@
 // Interface de chat IA, dans l'esprit de Claude Code : liste des chats a gauche (pastilles : en cours, en attente, reponse non lue), conversation a droite
-// avec l'activite de l'IA (pensee, outils) et une zone de saisie avec choix du modele et de l'effort. Les fragments (liste, fil) sont aussi renvoyes par
+// avec l'activite de l'IA (pensee, outils) et une zone de saisie avec choix de l'IA, du modele et de l'effort. Les fragments (liste, fil) sont aussi renvoyes par
 // l'endpoint « live » : la page se met a jour sans rechargement.
+import { aiSelects } from './ai-selects.ts'
 import { isInline, type Attachment } from './attachments.ts'
-import { AGENT_MODES, DEFAULT_TITLE, modeLabel, type AgentMode, EFFORTS, MAX_FOLDER_NAME, MAX_PROMPT, MAX_TITLE, MODELS, type Chat, type ChatFolder, type ChatMessage, type ChatState } from './chats.ts'
+import { AGENT_MODES, DEFAULT_TITLE, modeLabel, type AgentMode, MAX_FOLDER_NAME, MAX_PROMPT, MAX_TITLE, providerInfo, type Provider, type ProviderInfo, type Chat, type ChatFolder, type ChatMessage, type ChatState } from './chats.ts'
 import { renderMarkdown } from './markdown.ts'
 import { generatedGalleryHtml } from './generated-views.ts'
 import type { GeneratedRow } from './generated.ts'
@@ -112,7 +113,7 @@ export const chatCostLabel = (messages: ChatMessage[]): string => {
 const duration = (ms: number | null | undefined) => (typeof ms === 'number' ? (ms < 60_000 ? `${Math.max(1, Math.round(ms / 1000))} s` : `${Math.round(ms / 60_000)} min`) : '')
 
 // Etapes visibles : pensee, outils, texte intermediaire, et les deux messages d'avancement du Worker (le reste est du bruit git).
-const visible = (e: JobEvent) => e.kind !== 'info' || /^(Preparation|Claude)/.test(e.text)
+const visible = (e: JobEvent) => e.kind !== 'info' || /^(Preparation|Claude|Codex) /.test(e.text)
 
 function activityHtml(m: ChatMessage, events: JobEvent[]) {
   const pending = m.status === 'pending'
@@ -240,7 +241,7 @@ function assistantHtml(m: ChatMessage, events: JobEvent[], previews: PreviewRow[
     const meta = d ? [
       d.commits?.length ? `${d.commits.length} commit${d.commits.length > 1 ? 's' : ''}` : 'aucune modification',
       d.commits?.length ? (d.pushed ? 'pousse sur GitHub' : '<span class="warn-text">non pousse</span>') : '',
-      duration(d.durationMs), money(d.costUsd),
+      d.provider === 'codex' ? esc(providerInfo('codex').label) : '', d.account ? `<span title="Compte IA utilise pour cette reponse">${esc(d.account)}</span>` : '', duration(d.durationMs), money(d.costUsd),
       typeof d.contextTokens === 'number' ? `<span title="Taille du contexte de la conversation a la fin de cette reponse (tout est relu a chaque etape de l'IA)">contexte ${kTokens(d.contextTokens)}</span>` : '',
       d.relayed ? `<span title="Contexte devenu trop gros : la conversation a ete resumee, la prochaine reponse repart d'un contexte neuf avec ce resume">conversation relayee</span>` : '',
       d.limit ? `<span class="warn-text" title="La reponse a ete interrompue pour controler la consommation : ecris « continue » pour poursuivre.">${d.limit === 'turns' ? 'limite de tours atteinte' : 'plafond de cout atteint'}</span>` : '',
@@ -276,9 +277,9 @@ function stagedHtml(files: Attachment[], chatUrl: string) {
 }
 
 /** Fil de la conversation (renvoye tel quel par l'endpoint live). */
-export function threadHtml(o: { files: Map<number, Attachment[]>; chatUrl: string; messages: ChatMessage[]; events: Map<number, JobEvent[]>; previews: Map<number, PreviewRow[]>; models: Map<number, ModelRow[]>; generated?: Map<number, GeneratedRow[]>; placeTests?: Map<number, PlaceTest>; patches?: Map<number, DevelopPatch[]>; csrf?: string; noWorker: boolean; workerName: string | null }) {
+export function threadHtml(o: { files: Map<number, Attachment[]>; chatUrl: string; messages: ChatMessage[]; events: Map<number, JobEvent[]>; previews: Map<number, PreviewRow[]>; models: Map<number, ModelRow[]>; generated?: Map<number, GeneratedRow[]>; placeTests?: Map<number, PlaceTest>; patches?: Map<number, DevelopPatch[]>; csrf?: string; noWorker: boolean; noWorkerAccount?: string | null; provider?: Provider; workerName: string | null }) {
   const parts: string[] = []
-  if (o.noWorker) parts.push(alert(`Aucun Worker connecte${o.workerName ? ` (« ${o.workerName} »)` : ''} ne dispose de Git et de Claude Code : la demande attend. Lance un Worker, ou verifie ses outils sur la page Workers.`))
+  if (o.noWorker) parts.push(alert(`Aucun Worker connecte${o.workerName ? ` (« ${o.workerName} »)` : ''} ne dispose de Git et de ${providerInfo(o.provider ?? 'claude').toolLabel}${o.noWorkerAccount ? ` avec le compte « ${o.noWorkerAccount} »` : ''} : la demande attend. Lance un Worker, ou verifie ses outils sur la page Workers${o.noWorkerAccount ? ' (Worker a jour, et compte Codex connecte sur la page Compte)' : ''}.`))
   if (!o.messages.length) {
     parts.push(`<div class="hello"><h2>Que veux-tu faire ?</h2>
       <p>Discute, demande une <strong>idee d'interface</strong> (l'IA te propose un visuel dans son atelier, tu valides avant qu'elle l'integre) ou une <strong>modification du projet</strong> (elle ouvre sa branche et te montre le resultat).</p></div>`)
@@ -292,8 +293,10 @@ export function threadHtml(o: { files: Map<number, Attachment[]>; chatUrl: strin
 }
 
 export interface ChatPageData {
+  /** IA et modeles proposes (aiCatalog). */
+  catalog: ProviderInfo[]
   project: Project; chats: Chat[]; folders: ChatFolder[]; chat: Chat | null; files: Map<number, Attachment[]>; staged: Attachment[]; messages: ChatMessage[]; events: Map<number, JobEvent[]>; previews: Map<number, PreviewRow[]>; models: Map<number, ModelRow[]>; generated: Map<number, GeneratedRow[]>; placeTests?: Map<number, PlaceTest>; patches?: Map<number, DevelopPatch[]>
-  hasProjectRepo: boolean; noWorker: boolean; pending: boolean; error?: string
+  hasProjectRepo: boolean; noWorker: boolean; noWorkerAccount?: string | null; accountsHtml?: string; pending: boolean; error?: string
   /** Place de test louee par le chat affiche. */
   lease?: { label: string; placeId: number; state: 'working' | 'testing' } | null
 }
@@ -312,7 +315,7 @@ export function chatMetaHtml(o: { project: Project; chat: Chat; messages: ChatMe
     ? `<span class="chip${c.context_tokens >= 150_000 ? ' warn' : ''}" title="Taille du contexte de la conversation au dernier tour : tout est relu a chaque etape de l'IA. Au-dela d'environ 150k, elle est resumee et repart d'un contexte neuf.${c.relay_count ? ` Relais deja faits : ${c.relay_count}.` : ''}">Contexte ${kTokens(c.context_tokens)}</span>`
     : c.relay_note ? `<span class="chip" title="La conversation a ete resumee : la prochaine reponse repart d'un contexte neuf avec ce resume.">Contexte relaye</span>` : ''
   const modeChip = `<span class="chip${c.agent_mode === 'orchestrateur' ? ' accent' : ''} chat-mode" title="${esc(AGENT_MODES.find((x) => x.value === c.agent_mode)!.hint)}">${modeLabel(c.agent_mode)}</span>`
-  return `${modeChip}${ctxChip}<span class="chip chat-cost" title="Cout estime cumule des reponses de ce chat (estimation du CLI Claude Code ; sur abonnement, ce sont tes limites d'usage qui sont consommees)"${chatCostLabel(o.messages) ? '' : ' hidden'}>${esc(chatCostLabel(o.messages))}</span>${c.branch_open
+  return `${modeChip}${ctxChip}<span class="chip chat-cost" title="Cout estime cumule des reponses de ce chat (estimation du CLI Claude Code, Codex n'en donne pas ; sur abonnement, ce sont tes limites d'usage qui sont consommees)"${chatCostLabel(o.messages) ? '' : ' hidden'}>${esc(chatCostLabel(o.messages))}</span>${c.branch_open
             ? `<span class="chip" title="Branche de travail du projet, ouverte par l'IA">${I.branch}${esc(c.branch)}</span>`
             : '<span class="chip accent" title="Dossier libre de ce chat : l\'IA y discute et y imagine des interfaces. Aucune branche, rien n\'est pousse sur GitHub tant que le projet n\'est pas modifie.">Atelier</span>'}${c.merged_pr && c.merged_url ? `<a class="chip ok" href="${esc(c.merged_url)}" target="_blank" rel="noopener" title="Derniere fusion dans la branche principale (${c.merged_method === 'squash' ? "squash : la prochaine modification repartira d'une nouvelle branche" : 'merge commit'})">Merge · PR #${c.merged_pr}</a>` : ''}${c.three_d ? `<span class="chip accent" title="Modifications 3D : quand l'IA libere sa place de test, l'etat de la place est sauvegarde dans Template.rbxl sur sa branche (sa prochaine place repartira de cet etat au lieu de DEVELOP).">Modifications 3D</span>` : ''}${o.lease ? `<a class="chip${o.lease.state === 'testing' ? ' accent' : ''}" href="/projects/${p.id}" title="${o.lease.state === 'testing' ? "Place de test a tester : l'IA a fini ses modifications (place " + o.lease.placeId + ')' : "Place de test sur laquelle l'IA travaille (place " + o.lease.placeId + ')'}">${o.lease.state === 'testing' ? 'A tester' : 'Place'} : ${esc(o.lease.label)}</a>` : ''}${c.worker_name ? `<span class="chip" title="Worker qui detient ce chat">${I.worker}${esc(c.worker_name)}</span>` : ''}`
 }
@@ -330,18 +333,17 @@ function modeSelect(c: Chat) {
 export function chatPaneHtml(o: ChatPageData & { csrf: string }) {
   const p = o.project
   const c = o.chat
-  const select = (name: string, label: string, options: { value: string; label: string }[], current: string | null) =>
-    `<select name="${name}" aria-label="${label}">${options.map((x) => `<option value="${esc(x.value)}"${(current ?? '') === x.value ? ' selected' : ''}>${esc(x.label)}</option>`).join('')}</select>`
 
   if (!c) {
     return `<section class="chat-pane empty" data-pending="false">
       <header class="chat-head"><div class="ttl"><h1>Chats IA</h1></div>${switchBar}<div class="tools"><button class="ghost toggle-list" type="button" data-toggle-list>Chats</button><div class="pane-ctl">${paneControls}</div></div></header>
       <div class="messages"><div class="thread"><div class="hello"><h2>Discute avec l'IA sur « ${esc(p.name)} »</h2>
-        <p>Chaque chat a sa propre branche git et tourne sur l'un de tes Workers avec Claude Code.</p>
+        <p>Chaque chat a sa propre branche git et tourne sur l'un de tes Workers, avec Claude Code ou Codex.</p>
         <form method="post" action="/projects/${p.id}/chats" data-new-chat>${csrfField(o.csrf)}<button class="primary" type="submit">+ Creer le premier chat</button></form></div></div></div>
     </section>`
   }
   const base = `/projects/${p.id}/chats/${c.id}`
+  const ai = aiSelects(o.catalog, c, "L'IA qui repond dans ce chat. En changer en cours de route : la nouvelle recoit les derniers echanges.")
   const folderOptions = `<option value="">Aucun (a la racine)</option>${o.folders.map((f) => `<option value="${f.id}"${c.folder_id === f.id ? ' selected' : ''}>${esc(f.name)}</option>`).join('')}`
   return `<section class="chat-pane" data-chat="${c.id}" data-title="${esc(c.title)}" data-live="${base}/live" data-base="${base}" data-pending="${o.pending}">
       <header class="chat-head">
@@ -377,7 +379,7 @@ export function chatPaneHtml(o: ChatPageData & { csrf: string }) {
           <div class="pane-ctl">${paneControls}</div>
         </div>
       </header>
-      <div class="messages">${threadHtml({ files: o.files, chatUrl: base, messages: o.messages, events: o.events, previews: o.previews, models: o.models, generated: o.generated, placeTests: o.placeTests, patches: o.patches, csrf: o.csrf, noWorker: o.noWorker, workerName: c.worker_name })}</div>
+      <div class="messages">${threadHtml({ files: o.files, chatUrl: base, messages: o.messages, events: o.events, previews: o.previews, models: o.models, generated: o.generated, placeTests: o.placeTests, patches: o.patches, csrf: o.csrf, noWorker: o.noWorker, noWorkerAccount: o.noWorkerAccount, provider: c.provider, workerName: c.worker_name })}</div>
       <div class="composer-wrap">
         <div class="composer-error">${alert(o.error)}</div>
         <form class="composer" method="post" action="${base}/messages" autocomplete="off" data-attach="${base}/attachments" data-csrf="${esc(o.csrf)}">
@@ -389,13 +391,15 @@ export function chatPaneHtml(o: ChatPageData & { csrf: string }) {
             <input type="file" class="file-input" multiple hidden>
             <button class="attach ghost" type="button" aria-label="Joindre des fichiers" title="Joindre des fichiers (ou glisser-deposer, ou coller une image)">${I.clip}</button>
             <button class="libpick ghost" type="button" data-picker="${base}/library-picker" aria-label="Joindre depuis la bibliotheque" title="Joindre une image ou un modele 3D de ta bibliotheque">${I.library}</button>
-            ${select('model', 'Modele', MODELS, c.model)}
-            ${select('effort', 'Effort de reflexion', EFFORTS, c.effort)}
+            ${ai.provider}
+            ${ai.model}
+            ${ai.effort}
             ${modeSelect(c)}
             <span class="spacer"></span>
             <button class="send primary" type="submit" aria-label="Envoyer"${o.pending ? ' disabled' : ''}>${I.send}</button>
             <button class="stop danger" type="submit" formaction="${base}/cancel" formnovalidate>Arreter</button>
           </div>
+          <div class="ai-accts" data-ai-accounts>${o.accountsHtml ?? ''}</div>
         </form>
       </div>
     </section>`

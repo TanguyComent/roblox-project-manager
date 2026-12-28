@@ -14,6 +14,7 @@ import { config } from './config.ts'
 import { otpauthUrl, safeEqual, sha256 } from './crypto.ts'
 import type { Db } from './db.ts'
 import { renderAccount } from './account-view.ts'
+import { aiAccountRoutes } from './ai-account-routes.ts'
 import { githubRoutes } from './github-routes.ts'
 import { createGithubClient, type GithubFactory } from './github.ts'
 import { createRobloxClient, type RobloxClient } from './roblox.ts'
@@ -170,34 +171,37 @@ export function createApp(db: Db, opts: { githubFor?: GithubFactory; roblox?: Ro
 
   app.get('/', (c) => home(c) ?? c.redirect('/projects'))
 
+  const hub = opts.hub ?? new WorkerHub(db)
   const roblox = opts.roblox ?? createRobloxClient({ fetchImpl: opts.robloxFetch })
   app.get('/account', async (c) => {
     const a = auth(c)
     const redirect = home(c)
     if (redirect) return redirect
-    return html(c, await renderAccount(db, roblox, a!, {
+    return html(c, await renderAccount(db, hub, roblox, a!, {
       notice: c.req.query('others') ? 'Les autres appareils ont ete deconnectes.' : undefined,
       githubKey: c.req.query('g'),
       robloxKey: c.req.query('r'),
       meshyKey: c.req.query('m'),
+      aiKey: c.req.query('i'),
+      aiAccountsKey: c.req.query('ia'),
     }))
   })
 
   // Projets, experiences, GitHub (sessions completes uniquement)
   const githubFor: GithubFactory = opts.githubFor ?? ((token) => createGithubClient(token))
   const shared = {
-    db, html, form, csrfOk, githubFor, roblox,
+    db, hub, html, form, csrfOk, githubFor, roblox,
     requireFull: (c: Context) => { const a = auth(c); return a && a.session.stage === 'full' ? a : (home(c) ?? c.redirect('/login')) },
   }
   githubRoutes(app, shared)
   robloxRoutes(app, shared)
-  const hub = opts.hub ?? new WorkerHub(db)
-  projectRoutes(app, { ...shared, hub })
+  aiAccountRoutes(app, shared)
+  projectRoutes(app, shared)
   workerRoutes(app, { db, hub, html, form, csrfOk, requireFull: shared.requireFull })
   chatRoutes(app, { db, hub, html, form, csrfOk, requireFull: shared.requireFull, githubFor })
   modelsRoutes(app, { db, roblox, html, form, csrfOk, requireFull: shared.requireFull })
   generatedRoutes(app, { db, form, csrfOk, requireFull: shared.requireFull })
-  meshyRoutes(app, { db, roblox, meshy: opts.meshy ?? createMeshyClient({ fetchImpl: opts.meshyFetch }), html, form, csrfOk, requireFull: shared.requireFull })
+  meshyRoutes(app, { db, hub, roblox, meshy: opts.meshy ?? createMeshyClient({ fetchImpl: opts.meshyFetch }), html, form, csrfOk, requireFull: shared.requireFull })
   vaultRoutes(app, { db, html, form, csrfOk, requireFull: shared.requireFull })
   boardRoutes(app, { db, html, csrfOk, requireFull: shared.requireFull })
   libraryRoutes(app, { db, hub, roblox, html, form, csrfOk, requireFull: shared.requireFull })

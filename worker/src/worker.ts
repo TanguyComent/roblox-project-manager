@@ -2,7 +2,7 @@
 import { defaultHandlers, JobCancelled, type JobHandler } from './jobs.ts'
 import { downloadAttachment } from './attachments.ts'
 import { downloadLibraryImage, publishLibrary, searchLibrary } from './library.ts'
-import { hostBoardApi, hostChatTitleApi, hostImageApi, hostMeshyApi, hostModelSink, hostModelsApi, hostPlacesApi, hostVaultApi, uploadPreview } from './upload.ts'
+import { hostAiAccountApi, hostBoardApi, hostChatTitleApi, hostImageApi, hostMeshyApi, hostModelSink, hostModelsApi, hostPlacesApi, hostVaultApi, uploadPreview } from './upload.ts'
 import { CLOSE, PROTOCOL_VERSION, WORKER_WS_PATH, type Capability, type HostMessage, type WorkerMessage } from './protocol.ts'
 
 export type WorkerState = 'connecting' | 'connected' | 'waiting' | 'stopped' | 'rejected'
@@ -61,12 +61,14 @@ export function startWorker(opts: WorkerOptions): RunningWorker {
     const abort = new AbortController()
     running.set(jobId, abort)
     const handler = handlers[kind]
+    const secrets: string[] = []
+    const mask = (t: string) => secrets.reduce((x, s) => x.replaceAll(s, '***'), t)
     try {
       if (!handler) throw new Error(`Type de tache non pris en charge par ce Worker : ${kind}`)
       log(`tache ${jobId} (${kind}) : debut`)
       const output = await handler({
         jobId, payload, signal: abort.signal,
-        event: (level, text, kind) => send({ type: 'event', jobId, level, text, ...(kind ? { kind } : {}) }),
+        event: (level, text, kind) => send({ type: 'event', jobId, level, text: mask(text), ...(kind ? { kind } : {}) }),
         uploadPreview: (dir, meta) => uploadPreview(opts.hostUrl, opts.token, jobId, dir, meta),
         downloadAttachment: (id) => downloadAttachment(opts.hostUrl, opts.token, id),
         downloadLibraryImage: (id) => downloadLibraryImage(opts.hostUrl, opts.token, id),
@@ -79,16 +81,18 @@ export function startWorker(opts: WorkerOptions): RunningWorker {
         meshyApi: hostMeshyApi(opts.hostUrl, opts.token, jobId),
         placesApi: hostPlacesApi(opts.hostUrl, opts.token, jobId),
         chatTitleApi: hostChatTitleApi(opts.hostUrl, opts.token, jobId),
+        aiAccountApi: hostAiAccountApi(opts.hostUrl, opts.token, jobId),
+        hide: (s) => { if (s.length >= 8) secrets.push(s) },
         publishLibrary: (ids) => publishLibrary(opts.hostUrl, opts.token, ids),
       })
-      send({ type: 'result', jobId, ok: true, output })
+      send({ type: 'result', jobId, ok: true, output: secrets.length ? JSON.parse(mask(JSON.stringify(output ?? null))) : output })
       log(`tache ${jobId} : terminee`)
     } catch (e) {
       if (e instanceof JobCancelled || abort.signal.aborted) {
         send({ type: 'result', jobId, ok: false, cancelled: true, error: 'Tache annulee.' })
         log(`tache ${jobId} : annulee`)
       } else {
-        const message = e instanceof Error ? e.message : String(e)
+        const message = mask(e instanceof Error ? e.message : String(e))
         send({ type: 'result', jobId, ok: false, error: message })
         log(`tache ${jobId} : echec (${message})`)
       }

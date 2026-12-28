@@ -29,6 +29,10 @@ export interface ImageToolsState {
   /** Dossier de l'atelier de ce chat. */
   atelier: string
   codex?: CodexCli
+  /** Compte Codex choisi sur le site. */
+  account?: { home: string; env: NodeJS.ProcessEnv }
+  /** Appele avant chaque generation (elle consomme les limites du compte Codex). */
+  onGenerate?: () => void
   /** Remplacable en test. */
   generate?: (o: { prompt: string; transparent: boolean; references: string[]; signal: AbortSignal }) => Promise<Generated>
 }
@@ -112,8 +116,9 @@ export function imageTools(s: ImageToolsState): ToolDef[] {
       }
       const transparent = args.transparent === true
       made += count
+      s.onGenerate?.()
       s.ctx.event('info', `Codex genere ${count} image${count > 1 ? 's' : ''}…`)
-      const one = (i: number) => (s.generate ?? ((o) => generateImage({ ...o, cli: s.codex })))({
+      const one = (i: number) => (s.generate ?? ((o) => generateImage({ ...o, cli: s.codex, home: s.account?.home, env: s.account?.env })))({
         prompt: count > 1 ? `${prompt}\n(Variation ${i + 1} of ${count}: make it clearly different from the others while keeping the same brief.)` : prompt,
         transparent, references, signal,
       })

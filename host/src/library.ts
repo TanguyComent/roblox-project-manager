@@ -12,6 +12,7 @@ import { createHash, randomBytes } from 'node:crypto'
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { rm } from 'node:fs/promises'
+import { accountRequires, activeAccount, jobAccounts } from './ai-accounts.ts'
 import { cleanName, isInline, sniff } from './attachments.ts'
 import { config } from './config.ts'
 import type { Db } from './db.ts'
@@ -32,6 +33,9 @@ export interface LibraryImage {
 
 export const SORT_BATCH = 40
 export const SORT_REQUIRES = ['claude']
+/** Le compte Claude actif sert aussi au tri et a la recherche (voir ai-accounts.ts). */
+export const claudeRequires = (db: Db, userId: number) => [...SORT_REQUIRES, ...accountRequires(activeAccount(db, userId, 'claude'))]
+export const accountPart = (db: Db, userId: number) => { const accounts = jobAccounts(db, userId); return accounts ? { accounts: { claude: accounts.claude } } : {} }
 /** Points de depart des vocabulaires : l'agent les reutilise et n'en ajoute un que s'il manque vraiment. */
 export const SEED_SCOPES = ['icon', 'decoration', 'background', 'character', 'button', 'logo', 'effect', 'texture']
 export const SEED_TRAITS = ['flat', 'cartoon', 'pixel-art', 'dessine-main', 'realiste', '3d', 'isometrique', 'contours-epais', 'contours-fins', 'sans-contour', 'saturee', 'pastel', 'sombre', 'monochrome', 'neon']
@@ -276,7 +280,8 @@ export function startSort(db: Db, hub: WorkerHub, userId: number, chain = false,
     chain,
     ...(want !== undefined ? { want } : {}),
     vault: vaultSummary(db, userId),
-  }, { requires: SORT_REQUIRES })
+    ...accountPart(db, userId),
+  }, { requires: claudeRequires(db, userId) })
   db.prepare(`UPDATE library_images SET status = 'sorting', sort_job_id = ? WHERE id IN (${pending.map(() => '?').join(',')})`).run(jobId, ...pending.map((p) => p.id))
   return { jobId, count: pending.length }
 }
@@ -480,7 +485,7 @@ export function startFind(db: Db, hub: WorkerHub, userId: number, rawQuery: unkn
   if (query.length < 3) throw new LibraryError("Decris l'image que tu cherches (3 caracteres au moins).")
   if (!db.prepare("SELECT 1 FROM library_images WHERE user_id = ? AND status = 'sorted' LIMIT 1").get(userId)) throw new LibraryError("Aucune image triee : la recherche ne porte que sur les images triees.", 409)
   if (db.prepare("SELECT 1 FROM jobs WHERE user_id = ? AND kind = 'library.find' AND status IN ('queued', 'running') LIMIT 1").get(userId)) throw new LibraryError('Une recherche est deja en cours : attends son resultat.', 409)
-  return hub.enqueue(userId, 'library.find', { query, limit: FIND_LIMIT }, { requires: SORT_REQUIRES })
+  return hub.enqueue(userId, 'library.find', { query, limit: FIND_LIMIT, ...accountPart(db, userId) }, { requires: claudeRequires(db, userId) })
 }
 
 /** Etat d'une recherche. Les resultats sont REVALIDES : seules des images triees de cet utilisateur sont montrees, sans doublon, 12 au plus. */

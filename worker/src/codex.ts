@@ -21,18 +21,18 @@ export class CodexError extends Error {}
 
 export const codexHome = (env: NodeJS.ProcessEnv = process.env) => env.CODEX_HOME || join(homedir(), '.codex')
 
-function killTree(pid: number | undefined) {
+export function killTree(pid: number | undefined) {
   if (!pid) return
   if (process.platform === 'win32') execFile('taskkill', ['/pid', String(pid), '/T', '/F'], { windowsHide: true }, () => {})
   else { try { process.kill(-pid, 'SIGKILL') } catch { try { process.kill(pid, 'SIGKILL') } catch { /* deja termine */ } } }
 }
 
-const spawnOpts = (cli: CodexCli, cwd: string, env?: NodeJS.ProcessEnv) => {
+export const spawnOpts = (cli: CodexCli, cwd: string, env?: NodeJS.ProcessEnv) => {
   // Sous Windows, `codex` peut etre un script .cmd (npm) : il faut un shell. (Un chemin d'executable complet n'en a pas besoin.)
   const viaShell = process.platform === 'win32' && cli.cmd === 'codex'
   return { viaShell, opts: { cwd, env: env ?? process.env, shell: viaShell, windowsHide: true, detached: process.platform !== 'win32', stdio: ['pipe', 'pipe', 'pipe'] as ['pipe', 'pipe', 'pipe'] } }
 }
-const quote = (a: string, viaShell: boolean) => (viaShell && /[\s"]/.test(a) ? `"${a.replace(/"/g, '')}"` : a)
+export const quote = (a: string, viaShell: boolean) => (viaShell && /[\s"&|<>^()]/.test(a) ? `"${a.replace(/"/g, '')}"` : a)
 
 const availability = new Map<string, Promise<string | null>>()
 /** Version de Codex si le CLI est installe et repond (sinon null). Un succes est memorise ; un echec ne l'est pas (installation ou PATH corriges ensuite). */
@@ -123,6 +123,8 @@ export interface GenerateOptions {
   signal: AbortSignal
   cli?: CodexCli
   home?: string
+  /** Environnement de Codex (compte choisi sur le site) ; par defaut celui du Worker. */
+  env?: NodeJS.ProcessEnv
   timeoutMs?: number
 }
 export interface Generated { data: Buffer; mime: string; summary: string }
@@ -140,7 +142,7 @@ export async function generateImage(o: GenerateOptions): Promise<Generated> {
     const args = [...cli.args, 'exec', '--json', '--skip-git-repo-check', '--ephemeral', '-s', 'read-only', '-C', work]
     for (const r of (o.references ?? []).slice(0, MAX_REFERENCES)) args.push('-i', r)
     args.push('-')
-    const { viaShell, opts } = spawnOpts(cli, work)
+    const { viaShell, opts } = spawnOpts(cli, work, o.env)
     const started = Date.now()
     const run = await new Promise<{ threadId: string | null; message: string; failure: string }>((resolve, reject) => {
       let threadId: string | null = null

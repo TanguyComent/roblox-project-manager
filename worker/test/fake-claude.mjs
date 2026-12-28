@@ -18,6 +18,15 @@ let prompt = ''
 process.stdin.setEncoding('utf8')
 for await (const chunk of process.stdin) prompt += chunk
 const args = process.argv.slice(2)
+// demande `initialize` du mode stream-json (liste des modeles, voir ai-models.ts) ; FAKE_CLAUDE_OPUS : la version que l'alias designe
+if (prompt.startsWith('{"type":"control_request"')) {
+  if (process.env.FAKE_CLAUDE_OPUS === 'panne') process.exit(1)
+  const supportedEffortLevels = ['low', 'high']
+  console.log(JSON.stringify({ type: 'control_response', response: { subtype: 'success', request_id: 'models', response: { models: [
+    { value: 'default', displayName: 'Default (recommended)', supportedEffortLevels }, { value: 'opus', displayName: `Opus ${process.env.FAKE_CLAUDE_OPUS}`, supportedEffortLevels },
+    { value: 'opus[1m]', displayName: 'Opus 1M' }, { value: 'claude-haiku-4-5', displayName: 'Haiku 4.5' }] } } }))
+  process.exit(0)
+}
 const flag = (name) => { const i = args.indexOf(name); return i >= 0 ? args[i + 1] : null }
 const flags = (name) => args.flatMap((a, i) => (a === name ? [args[i + 1]] : []))
 const settingsPath = flag('--settings')
@@ -25,6 +34,13 @@ const mcpPath = flag('--mcp-config')
 const mcp = mcpPath ? JSON.parse(readFileSync(mcpPath, 'utf8')).mcpServers?.rpm : null
 const entry = { args, prompt, cwd: process.cwd(), addDirs: flags('--add-dir'), settings: settingsPath ? JSON.parse(readFileSync(settingsPath, 'utf8')) : null, mcp: mcp ? { url: mcp.url, auth: !!mcp.headers?.Authorization } : null, tools: [], events: [] }
 const flush = () => { if (process.env.FAKE_CLAUDE_LOG) appendFileSync(process.env.FAKE_CLAUDE_LOG, JSON.stringify(entry) + '\n') }
+
+entry.bgWait = process.env.CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS ?? null
+entry.auth = { oauth: process.env.CLAUDE_CODE_OAUTH_TOKEN ?? null, apiKey: process.env.ANTHROPIC_API_KEY ?? null, bearer: process.env.ANTHROPIC_AUTH_TOKEN ?? null, scrub: process.env.CLAUDE_CODE_SUBPROCESS_ENV_SCRUB ?? null }
+// FUITE : le CLI ecrit son secret dans son erreur ; USAGE=<5 h>,<7 jours> : pourcentages de l'abonnement
+if (prompt.includes('FUITE')) { flush(); process.stderr.write(`401 invalid token ${process.env.CLAUDE_CODE_OAUTH_TOKEN}`); process.exit(1) }
+const usage = /USAGE=([\d.]+),([\d.]+)/.exec(process.env.FAKE_CLAUDE_USAGE ?? prompt)
+if (usage) console.log(JSON.stringify({ type: 'rate_limit_event', rate_limit_info: { status: 'allowed', rateLimitType: 'five_hour', unifiedWindows: { five_hour: { utilization: Number(usage[1]), resetsAt: 2_000_000_000 }, seven_day: { utilization: Number(usage[2]), resetsAt: 2_000_500_000 } } } }))
 
 const emit = (o) => console.log(JSON.stringify(o))
 const git = (cwd, ...a) => execFileSync('git', ['-C', cwd, '-c', 'user.name=ia', '-c', 'user.email=ia@x', ...a], { encoding: 'utf8' })

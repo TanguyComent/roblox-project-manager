@@ -1,11 +1,13 @@
 // L'« agent » : ce que l'interface locale pilote (configuration, connexion au Host, journal). Aucune dependance reseau ici hormis le Worker.
 import { DEFAULT_ENV_PATH, readConfig, readWorkspace, workspaceProblem, writeConfig, writeWorkspace } from './config.ts'
+import { accountCapabilities, accountHandlers } from './ai-account.ts'
 import { aiHandlers } from './ai.ts'
 import { createStudioMcp, studioMcpCommand } from './studio-mcp.ts'
 import { libraryHandlers } from './library.ts'
 import { ToolServer } from './tools.ts'
 import { createGit, type RegistryView, type SweepResult } from './git.ts'
 import { detectCapabilities } from './capabilities.ts'
+import { modelLister } from './ai-models.ts'
 import { readPairingInput, type Capability } from './protocol.ts'
 import { startWorker, type RunningWorker, type WorkerOptions, type WorkerState } from './worker.ts'
 
@@ -57,8 +59,11 @@ export function createAgent(o: { envPath?: string; version: string; info: Record
   const studioMcp = o.ai && 'studioMcp' in o.ai ? o.ai.studioMcp ?? null : mcpCmd ? createStudioMcp(mcpCmd) : null
   const aiInstance = aiHandlers({ git: gitInstance, ...o.ai, toolServer, studioMcp })
   let caps: Capability[] = []
+  /** Outils detectes, et comptes IA que ce Worker sait utiliser (le Host s'en sert pour choisir a qui confier une tache). */
+  const announced = () => [...caps, ...accountCapabilities()]
   let scanning = false
-  const detect = o.detect ?? detectCapabilities
+  const withModels = modelLister({ claude: o.ai?.claude, codex: o.ai?.codex || undefined })
+  const detect = o.detect ?? (async () => withModels(await detectCapabilities()))
   let generation = 0 // change a chaque (re)demarrage et a chaque arret : les evenements d'une connexion perimee sont ignores
 
   const log = (message: string) => {
@@ -76,7 +81,7 @@ export function createAgent(o: { envPath?: string; version: string; info: Record
     workerName = null
     const gen = ++generation
     current = launch({
-      hostUrl: cfg.hostUrl, token: cfg.token, version: o.version, info: o.info, backoff: o.backoff, log, getCapabilities: () => caps, handlers: { ...gitInstance.handlers, ...aiInstance, ...libraryHandlers({ claude: o.ai?.claude, timeoutMs: o.ai?.timeoutMs, toolServer }) },
+      hostUrl: cfg.hostUrl, token: cfg.token, version: o.version, info: o.info, backoff: o.backoff, log, getCapabilities: announced, handlers: { ...gitInstance.handlers, ...aiInstance, ...accountHandlers({ claude: o.ai?.claude, codex: o.ai?.codex || undefined, onChange: () => current?.setCapabilities(announced()) }), ...libraryHandlers({ claude: o.ai?.claude, timeoutMs: o.ai?.timeoutMs, toolServer }) },
       onState: (s, d) => {
         if (gen !== generation) return // evenement d'une ancienne connexion
         state = s
@@ -129,7 +134,7 @@ export function createAgent(o: { envPath?: string; version: string; info: Record
         const changed = JSON.stringify(next) !== JSON.stringify(caps)
         caps = next
         if (changed) log(`outils detectes : ${next.length ? next.map((c) => c.label + (c.version ? ` ${c.version}` : '')).join(', ') : 'aucun'}`)
-        current?.setCapabilities(caps) // le Host est tenu a jour sans reconnexion
+        current?.setCapabilities(announced()) // le Host est tenu a jour sans reconnexion
       } catch (e) { log(`detection des outils impossible : ${e instanceof Error ? e.message : String(e)}`) }
       finally { scanning = false }
     },

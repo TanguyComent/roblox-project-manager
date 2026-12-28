@@ -11,8 +11,12 @@ import { join } from 'node:path'
 import type { Git } from './git.ts'
 import { GitError } from './git.ts'
 import { JobCancelled, type JobContext, type JobHandler } from './jobs.ts'
+import { openClaude, openCodex, reportCodex, type ClaudeAccount } from './ai-account.ts'
 import { attachmentList, attachmentsBlock, deliverAttachments, type Delivered } from './attachments.ts'
 import { resolveCodex, type CodexCli } from './codex.ts'
+import { codexHelperModel, effortOk } from './ai-catalog.ts'
+import { codexContext, describeCodexEvent, runCodex } from './codex-chat.ts'
+import { SAFE as GIT_SAFE, agentGit, gitTool } from './git-tool.ts'
 import { imageTools } from './image-tools.ts'
 import { libraryTools } from './library-tools.ts'
 import { modelTools } from './model-tools.ts'
@@ -56,7 +60,7 @@ export interface AiOptions {
   classify?: (prompt: string, ctx: Pick<JobContext, 'signal'>) => Promise<Triage | null>
   /** Taille de contexte (tokens) au-dela de laquelle la conversation est resumee en fin de tour et la suivante repart d'un contexte neuf ; 0 = jamais. Defaut : AI_RELAY_TOKENS, sinon 150 000. */
   relayTokens?: number
-  /** CLI Codex (par defaut `codex`) pour la generation d'images ; false : desactivee. Les tests y mettent un faux CLI. */
+  /** CLI Codex (par defaut `codex`) : chats dont l'IA choisie est Codex, et generation d'images ; false : desactive. Les tests y mettent un faux CLI. */
   codex?: CodexCli | false
   timeoutMs?: number
   /** Plafonds PAR MESSAGE (une invocation du CLI) : nombre de tours et cout estime en dollars ; 0 = pas de plafond. Defaut : variables AI_MAX_TURNS et AI_MAX_BUDGET_USD, sans plafond si elles sont absentes. */
@@ -81,7 +85,8 @@ const MAX_TEXT = 40_000
 const SESSION_ID = /^[A-Za-z0-9][A-Za-z0-9-]{7,63}$/
 const MODEL = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/
 
-const EFFORT = ['low', 'medium', 'high', 'xhigh', 'max']
+/** IA qui repond : Claude Code, ou Codex (voir codex-chat.ts). */
+export type Provider = 'claude' | 'codex'
 
 type Step = { kind: 'thinking' | 'tool' | 'text'; text: string }
 
@@ -99,6 +104,7 @@ function toolSummary(name: string, input: Record<string, unknown>, cwd: string):
     case 'Read': return `Lecture de ${relPath(input.file_path, cwd)}`
     case 'Edit': case 'MultiEdit': return `Modification de ${relPath(input.file_path, cwd)}`
     case 'Write': return `Ecriture de ${relPath(input.file_path, cwd)}`
+    case 'Delete': return `Suppression de ${relPath(input.file_path, cwd)}`
     case 'NotebookEdit': return `Modification de ${relPath(input.notebook_path, cwd)}`
     case 'Glob': return `Recherche de fichiers : ${String(input.pattern ?? '')}`
     case 'Grep': return `Recherche : ${String(input.pattern ?? '')}`
@@ -107,6 +113,7 @@ function toolSummary(name: string, input: Record<string, unknown>, cwd: string):
     case 'TodoWrite': return 'Mise a jour de la liste de taches'
     case 'mcp__rpm__ui_preview': return `Capture de ${String(input.file ?? '')}${input.root === 'sandbox' ? ' (atelier)' : ''}`
     case 'mcp__rpm__project': return input.action === 'open_branch' ? 'Ouverture de la branche de travail du projet' : input.action === 'sync_main' ? 'Fusion de la branche principale dans la branche de travail' : 'Lecture du projet'
+    case 'mcp__rpm__git': return `Commande : git ${clip((Array.isArray(input.args) ? input.args : []).map((a) => (/^[^\s"]+$/.test(String(a)) ? String(a) : `"${String(a)}"`)).join(' '), 250)}`
     case 'mcp__rpm__image_generate': return `Generation d'image : ${clip(String(input.prompt ?? ''), 120)}`
     case 'mcp__rpm__image_reference': return input.id ? "Lecture d'une image validee" : "Images validees par l'utilisateur"
     case 'mcp__rpm__meshy_generate': return input.task ? `Meshy : suite de la generation « ${String(input.name ?? '')} »` : `Meshy : generation du maillage « ${String(input.name ?? '')} »`
@@ -135,6 +142,8 @@ export function describeStreamEvent(obj: unknown, cwd: string): Step[] {
   return steps
 }
 
+/** Somme de deux couts : null si aucun n'est connu (Codex n'en donne pas). */
+const addCost = (a: number | null, b: number | null) => (a === null && b === null ? null : (a ?? 0) + (b ?? 0))
 const field = (p: unknown, key: string): unknown => (p && typeof p === 'object' ? (p as Record<string, unknown>)[key] : undefined)
 
 interface ClaudeResult { text: string; sessionId: string | null; costUsd: number | null; durationMs: number | null; turns: number | null; /** Un plafond (tours ou cout) a interrompu la reponse. */ limit?: 'turns' | 'budget'; /** Taille du contexte a la derniere etape (tokens). */ contextTokens?: number | null }
@@ -242,13 +251,16 @@ function killTree(pid: number | undefined) {
   else { try { process.kill(-pid, 'SIGKILL') } catch { try { process.kill(pid, 'SIGKILL') } catch { /* deja termine */ } } }
 }
 
-export function runClaude(cmd: string, args: string[], cwd: string, prompt: string, ctx: Pick<JobContext, 'signal'>, timeoutMs: number, onLine?: (obj: unknown) => void): Promise<string> {
+/** Attente maximale des sous-agents encore en arriere-plan quand Claude a fini son tour. Par defaut, `claude -p` les coupe au bout de 10 min, sans erreur : le chat s'arretait en plein travail. */
+export const BACKGROUND_WAIT_MS = 2 * 60 * 60_000
+
+export function runClaude(cmd: string, args: string[], cwd: string, prompt: string, ctx: Pick<JobContext, 'signal'>, timeoutMs: number, onLine?: (obj: unknown) => void, account?: Pick<ClaudeAccount, 'label' | 'env' | 'seen'>): Promise<string> {
   return new Promise((resolve, reject) => {
     // Sous Windows, `claude` est souvent un script .cmd (npm) : il faut un shell. Les arguments sont des constantes ou des valeurs validees ; le prompt passe par stdin.
     const viaShell = process.platform === 'win32' && cmd === 'claude'
     const finalArgs = viaShell ? args.map((a) => (/[\s"]/.test(a) ? `"${a.replace(/"/g, '')}"` : a)) : args
     // MCP_TOOL_TIMEOUT : nos outils peuvent etre longs (reservation d'une place : publication + demarrage de Studio) ; le Worker les borne lui-meme a 10 min
-    const child = spawn(cmd, finalArgs, { cwd, shell: viaShell, windowsHide: true, detached: process.platform !== 'win32', stdio: ['pipe', 'pipe', 'pipe'], env: { ...process.env, MCP_TOOL_TIMEOUT: String(11 * 60_000) } })
+    const child = spawn(cmd, finalArgs, { cwd, shell: viaShell, windowsHide: true, detached: process.platform !== 'win32', stdio: ['pipe', 'pipe', 'pipe'], env: { ...(account?.env ?? process.env), MCP_TOOL_TIMEOUT: String(11 * 60_000), CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS: String(BACKGROUND_WAIT_MS) } })
     let out = ''
     let err = ''
     let pendingLine = ''
@@ -261,6 +273,7 @@ export function runClaude(cmd: string, args: string[], cwd: string, prompt: stri
       try {
         const obj = JSON.parse(t) as { type?: string }
         if (obj.type === 'result') lastResult = t
+        account?.seen(obj)
         onLine?.(obj)
       } catch { /* ligne partielle ou illisible : ignoree */ }
     }
@@ -289,7 +302,8 @@ export function runClaude(cmd: string, args: string[], cwd: string, prompt: stri
       // Claude ecrit parfois son erreur en JSON sur stdout : on la lit pour un message utile.
       let detail = err.trim() || out.trim()
       try { const j = JSON.parse(out.trim()) as { result?: unknown }; if (typeof j.result === 'string') detail = j.result } catch { /* texte brut */ }
-      reject(new GitError(`Claude s'est arrete avec le code ${code} : ${detail.slice(0, 600)}`))
+      const hint = account?.label && /401|authenticat|not logged in|expired|invalid.{0,20}(token|key)/i.test(detail) ? ` Compte « ${account.label} » : remplace son jeton sur la page Compte du site.` : ''
+      reject(new GitError(`Claude s'est arrete avec le code ${code} : ${detail.slice(0, 600)}${hint}`))
     }))
     child.stdin.on('error', () => { /* le processus a pu se terminer avant d'avoir tout lu */ })
     child.stdin.end(prompt)
@@ -343,7 +357,7 @@ export const IMAGE_GEN_CONTEXT = `IMAGES GENEREES (Codex) : image_generate cree 
 - MODELE 3D : une image de reference aide beaucoup. Si l'utilisateur n'en a pas fourni, genere-en une toi-meme (personnage ou objet entier, trois quarts, fond uni), regarde-la et construis le modele d'apres elle avec model_build, SANS attendre de validation. Si l'utilisateur a valide une image (image_reference la liste), suis-la.
 `
 
-const contextBlock = (o: { atelier: string; project: ChatPayload['project']; reference: string | null; worktree: string | null; open: boolean; vault?: { index: string; count: number; pinned?: string } | null; boards?: Record<string, unknown> | null; images?: boolean; meshy?: boolean; mode?: AgentMode }) => `[Contexte automatique]
+const contextBlock = (o: { atelier: string; project: ChatPayload['project']; reference: string | null; worktree: string | null; open: boolean; vault?: { index: string; count: number; pinned?: string } | null; boards?: Record<string, unknown> | null; images?: boolean; meshy?: boolean; mode?: AgentMode; codexSkills?: string | null }) => `[Contexte automatique]
 Ton dossier de travail est l'ATELIER de ce chat : ${o.atelier}
 C'est un espace libre (copie du kit de composants du studio quand il y en a un), jamais pousse sur GitHub : ideal pour discuter et imaginer des interfaces avec de FAUSSES donnees.
 ${o.project ? `Le projet « ${o.project.slug} » (depot GitHub) est accessible par l'outil project :
@@ -364,7 +378,7 @@ ANIMATIONS R15 (animations de personnages joueurs, jouables sur n'importe quel a
 ${o.project ? PLACES_CONTEXT : ''}${vaultContext(o.vault ?? null)}${boardContext(o.boards ?? null)}IMAGES : l'utilisateur a une bibliotheque d'images (icones, fonds...). Des qu'une interface a besoin d'une image, appelle library_search AVANT d'en inventer une ; si une image convient, library_get la recupere (tu la vois) et te donne la reference EXACTE a mettre dans la propriete Image : recopie-la telle quelle. Quand tu INTEGRES un concept valide dans le projet (branche ouverte), appelle library_publish : il publie sur Roblox les images utilisees et remplace les references provisoires rbxlib:// par les vrais rbxassetid:// dans le code ; n'ecris jamais un rbxassetid:// toi-meme.
 ${o.images ? IMAGE_GEN_CONTEXT : ''}${o.meshy ? MESHY_CONTEXT : ''}Pour MONTRER une interface a l'utilisateur, termine ta reponse par un bloc \`\`\`rpm-ui contenant {"file": "<story depuis la racine du depot>", "root": "sandbox|project", "viewport": "UI Labs|Desktop|Tablette|Telephone", "title": "<titre>"}. Le skill rpm-ui detaille tout : utilise-le.
 PAGES DANS LE CHAT : pour MONTRER quelque chose de visuel qui n'est pas une interface du jeu (palette de couleurs avec ses nuances, comparaison de styles, schema, tableau, petit outil interactif), ecris dans ta reponse un bloc \`\`\`rpm-page contenant une page HTML COMPLETE et AUTONOME (CSS et JavaScript en ligne, images en data: seulement ; aucun fichier, aucune ressource externe ni requete reseau : tout cela est bloque ; 40 Ko au plus, garde-la simple) : elle s'affiche directement dans le chat, dans un cadre isole. Donne-lui un <title>. Ne cree jamais une page HTML sur le disque pour donner son chemin a l'utilisateur : il ne peut pas l'ouvrir (le Worker n'est pas sur sa machine).
-${modeContext(o.mode ?? 'executant')}A la fin, resume en quelques phrases ce que tu as fait.
+${modeContext(o.mode ?? 'executant')}${o.codexSkills ? codexContext(o.codexSkills) : ''}A la fin, resume en quelques phrases ce que tu as fait.
 
 [Demande]
 `
@@ -398,8 +412,11 @@ export function aiHandlers(o: AiOptions): Record<string, JobHandler> {
       if (prompt.length > MAX_PROMPT) throw new GitError(`Message trop long (${MAX_PROMPT} caracteres maximum).`)
       const sessionId = field(ctx.payload, 'sessionId')
       if (sessionId !== undefined && sessionId !== null && (typeof sessionId !== 'string' || !SESSION_ID.test(sessionId))) throw new GitError('Identifiant de session invalide.')
+      const provider = (field(ctx.payload, 'provider') || 'claude') as Provider
+      if (provider !== 'claude' && provider !== 'codex') throw new GitError('IA inconnue.')
+      const aiName = provider === 'codex' ? 'Codex' : 'Claude'
       const effort = field(ctx.payload, 'effort')
-      if (effort !== undefined && effort !== null && effort !== '' && !EFFORT.includes(effort as string)) throw new GitError('Niveau d\'effort invalide.')
+      if (effort !== undefined && effort !== null && effort !== '' && !effortOk(provider, effort)) throw new GitError('Niveau d\'effort invalide.')
       const model = field(ctx.payload, 'model')
       if (model !== undefined && model !== null && model !== '' && (typeof model !== 'string' || !MODEL.test(model))) throw new GitError('Modele invalide.')
       const push = field(ctx.payload, 'push') !== false
@@ -413,6 +430,7 @@ export function aiHandlers(o: AiOptions): Record<string, JobHandler> {
       const maxBudget = o.maxBudgetUsd ?? envNum('AI_MAX_BUDGET_USD', 0)
       const p = chatPayload(ctx.payload)
 
+      let report = async () => {} // pourcentages d'utilisation du compte, envoyes au Host meme si la reponse echoue (limite atteinte)
       const work = async () => {
         // 1. l'ATELIER du chat : dossier de travail de l'IA, stable (la conversation Claude est rattachee a ce dossier)
         ctx.event('info', "Preparation de l'atelier…")
@@ -423,6 +441,24 @@ export function aiHandlers(o: AiOptions): Record<string, JobHandler> {
           atelier = await o.git.ensureAtelier(p.chatId, null, ctx)
         }
         const cwd = atelier.path
+
+        // Codex : pour repondre (si c'est l'IA du chat), et pour generer des images quelle que soit l'IA
+        const codexCli = o.codex === false ? null : (o.codex ?? { cmd: 'codex', args: [] })
+        const codexFound = codexCli && (ctx.imageApi || provider === 'codex') ? await resolveCodex(codexCli) : null
+        if (provider === 'codex' && !codexFound) throw new GitError('Le CLI « codex » ne repond pas sur ce Worker : installe-le, connecte-toi avec « codex login », ou choisis Claude pour ce chat.')
+        // le compte choisi sur le site (sinon celui de cette machine) ; sans compte Codex utilisable, un chat Claude continue sans generation d'images
+        const claudeAccount = provider === 'claude' ? await openClaude(ctx) : null
+        const codexAccount = codexFound ? await openCodex(ctx).catch((e: unknown) => {
+          if (provider === 'codex') throw e
+          ctx.event('warn', `Generation d'images indisponible : ${e instanceof Error ? e.message : 'erreur'}`)
+          return null
+        }) : null
+        let codexUsed = provider === 'codex'
+        report = async () => { await claudeAccount?.report(); if (codexUsed && codexAccount) await reportCodex(ctx, codexAccount, codexFound!.cli) }
+        // petites questions sans outil (classement, nom du chat) : a l'IA du chat, pour ne pas dependre de l'autre
+        const ask = async (text: string, c: Pick<JobContext, 'signal'>): Promise<string> => provider === 'codex'
+          ? (await runCodex({ cli: codexFound!.cli, cwd, prompt: text, model: process.env.AI_CODEX_TITLE_MODEL || codexHelperModel(), effort: 'low', oneShot: true, timeoutMs: 60_000, account: codexAccount! }, c)).text
+          : parseClaudeOutput(await runClaude(claude.cmd, [...claude.args, '-p', '--output-format', 'json', '--model', process.env.AI_TITLE_MODEL || 'haiku', '--max-turns', '1'], cwd, text, c, 60_000, undefined, claudeAccount!)).text
 
         // 1 bis. fichiers joints : telecharges dans <atelier>/_uploads (un echec n'arrete pas la conversation)
         let delivered: Delivered[] = []
@@ -438,7 +474,7 @@ export function aiHandlers(o: AiOptions): Record<string, JobHandler> {
         // 1 bis bis. verification du mode : un petit modele classe la demande (simple ou grosse), en meme temps que le choix du nom ; si elle ne correspond pas
         // au mode du chat, rien n'est lance : le Host pose la question a l'utilisateur, qui garde la decision (la meme demande est relancee sans verification).
         const triage = checkMode && prompt.trim().length >= TRIAGE_MIN_CHARS
-          ? (o.classify ?? (async (m, c) => parseTriage(parseClaudeOutput(await runClaude(claude.cmd, [...claude.args, '-p', '--output-format', 'json', '--model', process.env.AI_TITLE_MODEL || 'haiku', '--max-turns', '1'], cwd, triagePrompt(m), c, 60_000)).text)))(prompt, ctx)
+          ? (o.classify ?? (async (m, c) => parseTriage(await ask(triagePrompt(m), c))))(prompt, ctx)
             .catch((e: unknown) => { if (e instanceof JobCancelled || ctx.signal.aborted) throw e; ctx.event('warn', `Classement de la demande impossible (${e instanceof Error ? e.message.slice(0, 160) : 'erreur'}) : le mode choisi est garde.`); return null })
           : Promise.resolve(null)
 
@@ -446,7 +482,7 @@ export function aiHandlers(o: AiOptions): Record<string, JobHandler> {
         if (field(ctx.payload, 'nameChat') === true && ctx.chatTitleApi) {
           ctx.event('info', 'Choix du nom du chat…')
           try {
-            const name = await (o.nameChat ?? (async (m, c) => cleanTitle(parseClaudeOutput(await runClaude(claude.cmd, [...claude.args, '-p', '--output-format', 'json', '--model', process.env.AI_TITLE_MODEL || 'haiku', '--max-turns', '1'], cwd, titlePrompt(m), c, 60_000)).text)))(prompt, ctx)
+            const name = await (o.nameChat ?? (async (m, c) => cleanTitle(await ask(titlePrompt(m), c))))(prompt, ctx)
             if (name) {
               const r = await ctx.chatTitleApi(name)
               if (p.project && BRANCH_OK(r.branch)) p.project.branch = r.branch
@@ -480,7 +516,7 @@ export function aiHandlers(o: AiOptions): Record<string, JobHandler> {
           state.startHead = (await o.git.exec(p.project.slug, p.project.branch, ['rev-parse', 'HEAD'], ctx)).trim()
         }
 
-        // 3. Claude, avec des droits limites et NOS outils (capture d'UI, acces au projet) a l'exclusion de tout autre serveur d'outils de la machine
+        // 3. l'IA, avec des droits limites et NOS outils (capture d'UI, acces au projet) a l'exclusion de tout autre serveur d'outils de la machine
         const dir = mkdtempSync(join(tmpdir(), 'rpm-claude-'))
         const pluginDir = o.pluginDir ?? join(WORKER_DIR, '..', 'ui-framework', 'plugin')
         // contexte du projet (vault) : les titres vont dans le bloc de contexte, les notes se lisent a la demande ; seulement pour un chat rattache a un projet
@@ -490,9 +526,7 @@ export function aiHandlers(o: AiOptions): Record<string, JobHandler> {
         const boards = ctx.boardApi && p.project && boardInfo ? boardTools({ ctx, api: ctx.boardApi, atelier: cwd }) : []
         const vault = ctx.vaultApi && p.project && vaultInfo ? vaultTools({ ctx, api: ctx.vaultApi, projectDir: () => (paths ? (state.branchOpen ? paths.worktree : state.referenceReady ? paths.repo : null) : null) }) : null
         // generation d'images : seulement si Codex est installe sur ce Worker
-        const codexCli = o.codex === false ? null : (o.codex ?? { cmd: 'codex', args: [] })
-        const codexFound = codexCli && ctx.imageApi ? await resolveCodex(codexCli) : null
-        const imagesOn = !!codexFound
+        const imagesOn = !!codexFound && !!codexAccount && !!ctx.imageApi
         if (codexCli && ctx.imageApi && !codexFound) ctx.event('warn', "Generation d'images indisponible : le CLI « codex » ne repond pas sur ce Worker (installe-le, connecte-toi avec « codex login », puis relance le Worker).")
         const modelSync = ctx.modelSink ? new ModelSync(cwd, ctx.modelSink, ctx.event) : undefined
         // places de test : seulement pour un chat rattache a un projet ; une place laissee en travail est liberee en fin de tour (avant le commit : Template.rbxl)
@@ -509,7 +543,7 @@ export function aiHandlers(o: AiOptions): Record<string, JobHandler> {
         }) : null
         // outils Studio de l'IA : relayes vers l'instance de SA place de test (jamais une autre)
         const studio = places && ctx.placesApi && o.studioMcp ? await studioTools({ mcp: o.studioMcp, instance: places.instance }).catch((e: unknown) => { ctx.event('warn', `Outils Studio indisponibles : ${e instanceof Error ? e.message.slice(0, 160) : 'erreur'}`); return [] }) : []
-        const session = await toolServer.register([...chat, ...modelTools({ ctx, atelier: cwd }), ...modelPublishTools({ ctx, api: ctx.modelsApi, sync: modelSync, atelier: cwd }), ...(vault ? vault.tools : []), ...boards, ...(imagesOn ? imageTools({ ctx, atelier: cwd, codex: codexFound!.cli }) : []), ...(ctx.meshyApi ? meshyTools({ ctx, atelier: cwd, sync: modelSync }) : []), ...libraryTools({ ctx, atelier: cwd, project: () => ({ open: state.branchOpen, dir: paths && state.branchOpen ? paths.worktree : null }) }), ...(places ? places.tools : []), ...studio], ctx.signal)
+        const session = await toolServer.register([...chat, ...(provider === 'codex' && p.project ? [gitTool(state)] : []), ...modelTools({ ctx, atelier: cwd }), ...modelPublishTools({ ctx, api: ctx.modelsApi, sync: modelSync, atelier: cwd }), ...(vault ? vault.tools : []), ...boards, ...(imagesOn ? imageTools({ ctx, atelier: cwd, codex: codexFound!.cli, account: codexAccount!, onGenerate: () => { codexUsed = true } }) : []), ...(ctx.meshyApi ? meshyTools({ ctx, atelier: cwd, sync: modelSync }) : []), ...libraryTools({ ctx, atelier: cwd, project: () => ({ open: state.branchOpen, dir: paths && state.branchOpen ? paths.worktree : null }) }), ...(places ? places.tools : []), ...studio], ctx.signal)
         let result: ClaudeResult
         let contextHash = ''
         let contextSent = true
@@ -519,10 +553,23 @@ export function aiHandlers(o: AiOptions): Record<string, JobHandler> {
         let relay: string | null = null
         try {
           const settings = join(dir, 'settings.json')
-          writeFileSync(settings, JSON.stringify({ permissions: { allow: [...(o.allow ?? DEFAULT_ALLOW), ...TOOL_ALLOW, ...studio.map((t) => `mcp__rpm__${t.name}`)], deny: o.deny ?? DEFAULT_DENY } }))
+          // `git` : pour Codex seulement (Claude lance git lui-meme, voir DEFAULT_ALLOW)
+          const ourTools = [...TOOL_ALLOW, ...(provider === 'codex' && p.project ? ['mcp__rpm__git'] : []), ...studio.map((t) => `mcp__rpm__${t.name}`)]
+          writeFileSync(settings, JSON.stringify({ permissions: { allow: [...(o.allow ?? DEFAULT_ALLOW), ...ourTools], deny: o.deny ?? DEFAULT_DENY } }))
           const mcp = join(dir, 'mcp.json')
           writeFileSync(mcp, JSON.stringify({ mcpServers: { rpm: { type: 'http', url: session.url, headers: { Authorization: `Bearer ${session.token}` } } } }), { mode: 0o600 })
+          if (provider === 'codex' && (maxTurns > 0 || maxBudget > 0)) ctx.event('warn', 'AI_MAX_TURNS et AI_MAX_BUDGET_USD ne s\'appliquent pas a Codex : cette reponse n\'a pas de plafond.')
+          const codexTurn = async (text: string, resume: string | null): Promise<ClaudeResult> => {
+            const r = await runCodex({
+              cli: codexFound!.cli, cwd, prompt: text, model: model as string | null, effort: effort as string | null, resume, timeoutMs: o.timeoutMs ?? 0, account: codexAccount!,
+              writable: paths ? [paths.worktree] : [], gitDirs: [cwd, ...(paths ? [paths.worktree, paths.repo] : [])],
+              tools: { url: session.url, token: session.token, names: ourTools.map((t) => t.replace('mcp__rpm__', '')) },
+              onEvent: (obj) => { for (const s of describeCodexEvent(obj, (name, input) => toolSummary(name, input, cwd))) ctx.event('info', s.text, s.kind) },
+            }, ctx)
+            return { text: r.text.slice(0, MAX_TEXT), sessionId: r.sessionId, costUsd: null, durationMs: r.durationMs, turns: null, contextTokens: r.contextTokens }
+          }
           const turn = async (text: string, resume: string | null, extra?: string[]) => {
+            if (provider === 'codex') return codexTurn(text, resume)
             const args = [...claude.args, '-p', '--output-format', 'stream-json', '--verbose', '--permission-mode', 'acceptEdits', '--permission-prompts', 'none', '--settings', settings,
               '--mcp-config', mcp, '--strict-mcp-config']
             for (const d of paths ? [paths.worktree, paths.repo] : []) args.push('--add-dir', d)
@@ -538,18 +585,18 @@ export function aiHandlers(o: AiOptions): Record<string, JobHandler> {
             const parsed = parseClaudeOutput(await runClaude(claude.cmd, args, cwd, text, ctx, o.timeoutMs ?? 0, (obj) => {
               tokens = contextTokensOf(obj) ?? tokens
               for (const s of describeStreamEvent(obj, cwd)) { ctx.event('info', s.text, s.kind); if (s.kind === 'text') lastText = s.text }
-            }))
+            }, claudeAccount!))
             if (parsed.limit && !parsed.text) parsed.text = lastText // un plafond ne laisse pas de resultat final : on garde ce que l'IA avait deja ecrit
             parsed.contextTokens = tokens
             return parsed
           }
-          const context = () => contextBlock({ atelier: cwd, project: p.project, reference: paths?.repo ?? null, worktree: paths?.worktree ?? null, open: state.branchOpen, vault: vaultInfo, boards: boardInfo, images: imagesOn, meshy: !!ctx.meshyApi, mode })
+          const context = () => contextBlock({ atelier: cwd, project: p.project, reference: paths?.repo ?? null, worktree: paths?.worktree ?? null, open: state.branchOpen, vault: vaultInfo, boards: boardInfo, images: imagesOn, meshy: !!ctx.meshyApi, mode, codexSkills: provider === 'codex' ? join(pluginDir, 'skills') : null })
           const build = (text: string) => {
             if (!ctx.uploadPreview) return Promise.resolve([] as PreviewResult[])
             const roots = { project: paths ? (state.branchOpen ? paths.worktree : state.referenceReady ? paths.repo : undefined) : undefined, sandbox: cwd }
             return buildPreviews(text, { project: roots.project, sandbox: roots.sandbox, emulatorDir: o.emulatorDir, images: join(cwd, '_library'), upload: ctx.uploadPreview, signal: ctx.signal, event: ctx.event })
           }
-          ctx.event('info', sessionId ? 'Claude reprend la conversation…' : 'Claude demarre…')
+          ctx.event('info', sessionId ? `${aiName} reprend la conversation…` : `${aiName} demarre…`)
           // Le contexte (regles, atelier, branche : ~900 tokens) n'est envoye que s'il a change, au demarrage d'une conversation, ou tous les CONTEXT_REFRESH messages :
           // la conversation Claude le garde en memoire, le renvoyer a chaque message le ferait s'accumuler dans l'historique.
           const contextText = context()
@@ -572,7 +619,7 @@ export function aiHandlers(o: AiOptions): Record<string, JobHandler> {
             ctx.event('info', "Un apercu pose probleme : l'IA le corrige…")
             const first = result
             result = await turn(`[Retour automatique]\nLes apercus demandes ont ces problemes :\n${problems}\nCorrige la story (ou les composants), verifie avec ui_preview, puis montre-la de nouveau avec un bloc rpm-ui.`, first.sessionId)
-            result = { ...result, sessionId: result.sessionId ?? first.sessionId, costUsd: (first.costUsd ?? 0) + (result.costUsd ?? 0), durationMs: (first.durationMs ?? 0) + (result.durationMs ?? 0), turns: (first.turns ?? 0) + (result.turns ?? 0) }
+            result = { ...result, sessionId: result.sessionId ?? first.sessionId, costUsd: addCost(first.costUsd, result.costUsd), durationMs: (first.durationMs ?? 0) + (result.durationMs ?? 0), turns: (first.turns ?? 0) + (result.turns ?? 0) }
             previews = await build(result.text)
             fixed = true
           }
@@ -584,7 +631,7 @@ export function aiHandlers(o: AiOptions): Record<string, JobHandler> {
               const r = await turn(relayPrompt(size), result.sessionId, ['--max-turns', '4'])
               const note = r.text.trim()
               if (note) { relay = note.slice(0, 6000); ctx.event('info', 'Conversation relayee : la prochaine reponse repartira de ce resume.') }
-              result = { ...result, costUsd: (result.costUsd ?? 0) + (r.costUsd ?? 0), durationMs: (result.durationMs ?? 0) + (r.durationMs ?? 0) }
+              result = { ...result, costUsd: addCost(result.costUsd, r.costUsd), durationMs: (result.durationMs ?? 0) + (r.durationMs ?? 0) }
             } catch (e) {
               if (e instanceof JobCancelled || ctx.signal.aborted) throw e
               ctx.event('warn', `Relais impossible (${e instanceof Error ? e.message.slice(0, 160) : 'erreur'}) : la conversation continue telle quelle.`)
@@ -614,14 +661,22 @@ export function aiHandlers(o: AiOptions): Record<string, JobHandler> {
           const git = (args: string[]) => o.git.exec(slug, branch, args, ctx)
           // une fusion de la branche principale (project sync_main) laissee en cours : terminee si les conflits sont resolus, sinon annulee
           // (jamais de marqueur de conflit commite par le commit automatique ci-dessous)
-          const merge = await o.git.finishMerge(slug, branch, ctx).catch((e: unknown) => { if (e instanceof JobCancelled) throw e; return { state: 'none' as const, files: [] as string[] } })
+          const merge = await o.git.finishMerge(slug, branch, ctx, provider === 'codex' ? GIT_SAFE : undefined).catch((e: unknown) => { if (e instanceof JobCancelled) throw e; return { state: 'none' as const, files: [] as string[] } })
           if (merge.state === 'aborted') ctx.event('warn', `Fusion de la branche principale annulee : conflits non resolus dans ${merge.files.slice(0, 5).join(', ')}${merge.files.length > 5 ? '…' : ''}. Demande a l'IA de relancer la synchronisation.`)
           else if (merge.state === 'committed') ctx.event('info', 'Fusion de la branche principale terminee (conflits resolus).')
-          const dirty =(await git(['status', '--porcelain'])).trim()
+          const status = ['status', '--porcelain', '--ignore-submodules=dirty']
+          const dirty = (await git(status)).trim()
+          // commit des oublis ; celui de Codex porte le debut de la demande, et passe par agentGit (ni hook ni depot imbrique, voir git-tool.ts)
+          const commitMessage = provider === 'codex' ? clip(prompt.trim().split('\n')[0].replace(/[\u0000-\u001f]/g, ' '), 72) : 'Modifications de la conversation IA (non commitees par l\'IA)'
           if (dirty) {
             try {
-              await git(['add', '-A'])
-              await git(['-c', 'user.name=RPM Worker', '-c', 'user.email=worker@rpm.local', 'commit', '-q', '-m', 'Modifications de la conversation IA (non commitees par l\'IA)'])
+              if (provider === 'codex') {
+                await agentGit(o.git, slug, branch, ['add', '-A'], ctx).catch((e: unknown) => { if (e instanceof JobCancelled) throw e; ctx.event('warn', e instanceof Error ? e.message : String(e)) })
+                await agentGit(o.git, slug, branch, ['commit', '-q', '-m', commitMessage], ctx)
+              } else {
+                await git(['add', '-A'])
+                await git(['-c', 'user.name=RPM Worker', '-c', 'user.email=worker@rpm.local', 'commit', '-q', '-m', commitMessage])
+              }
             } catch { /* rien a commiter ou configuration git manquante : on garde les modifications telles quelles */ }
           }
           head = (await git(['rev-parse', 'HEAD'])).trim()
@@ -632,7 +687,7 @@ export function aiHandlers(o: AiOptions): Record<string, JobHandler> {
           diffStat = changed ? (await git(['diff', '--stat', range])).trim().slice(0, 4000) : ''
           diff = changed ? (await git(['diff', range])).slice(0, MAX_DIFF) : ''
           changedFiles = changed ? (await git(['diff', '--name-only', range])).split('\n').map((x) => x.trim()).filter(Boolean).slice(0, 40) : []
-          leftover = (await git(['status', '--porcelain'])).split('\n').filter(Boolean).length
+          leftover = (await git(status)).split('\n').filter(Boolean).length
           if (push && changed) {
             try { await o.git.handlers['git.push']({ ...ctx, payload: { project: slug, branch, token: field(ctx.payload, 'token') } }); pushed = true }
             catch (e) { if (e instanceof JobCancelled) throw e; pushError = e instanceof Error ? e.message.slice(0, 400) : String(e) }
@@ -646,7 +701,7 @@ export function aiHandlers(o: AiOptions): Record<string, JobHandler> {
           }
         }
         return {
-          text: result.text, sessionId: result.sessionId, costUsd: result.costUsd, durationMs: result.durationMs, turns: result.turns,
+          text: result.text, provider, sessionId: result.sessionId, costUsd: result.costUsd, durationMs: result.durationMs, turns: result.turns,
           limit: result.limit ?? null, contextHash, contextSent, models, mode, contextTokens: result.contextTokens ?? null, relay,
           chatId: p.chatId, project: p.project?.slug ?? null,
           // la branche n'existe (pour l'utilisateur) qu'une fois ouverte ; `branchOpened` : ouverte pendant CE tour
@@ -655,7 +710,7 @@ export function aiHandlers(o: AiOptions): Record<string, JobHandler> {
           previews: previews.map((r) => ({ n: r.n, title: r.title, file: r.file, viewport: r.viewport, root: r.root, ok: r.ok, error: r.error, previewId: r.previewId, nodes: r.nodes, errors: r.errors, missing: r.missing })), previewFixed: fixed,
         }
       }
-      return o.git.withAtelier(p.chatId, () => (p.project ? o.git.withProject(p.project.slug, work) : work()))
+      try { return await o.git.withAtelier(p.chatId, () => (p.project ? o.git.withProject(p.project.slug, work) : work())) } finally { await report() }
     },
   }
 }

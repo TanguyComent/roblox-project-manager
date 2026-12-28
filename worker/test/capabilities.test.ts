@@ -60,16 +60,17 @@ test('agent : detection, journal, et prevenir le Host sans reconnexion', async (
   writeFileSync(envPath, 'RPM_HOST_URL=http://localhost:3000\nRPM_WORKER_TOKEN=rpmw_' + 'a'.repeat(43) + '\n')
   const agent = createAgent({ envPath, version: 't', info: {}, launch, detect: async () => result })
   agent.start()
-  assert.deepEqual(launched[0].getCapabilities!(), [], 'rien avant la premiere detection')
+  const accounts = { id: 'ai-accounts', label: 'Comptes IA', version: null } // toujours annonce : ce Worker sait changer de compte IA
+  assert.deepEqual(launched[0].getCapabilities!(), [accounts], 'aucun outil avant la premiere detection')
   await agent.rescan()
   assert.deepEqual(agent.snapshot().capabilities, result)
-  assert.deepEqual(sent.at(-1), result)
-  assert.deepEqual(launched[0].getCapabilities!(), result, 'le hello suivant (reconnexion) portera les outils')
+  assert.deepEqual(sent.at(-1), [...result, accounts])
+  assert.deepEqual(launched[0].getCapabilities!(), [...result, accounts], 'le hello suivant (reconnexion) portera les outils')
   assert.ok(agent.snapshot().logs.some((l) => /outils detectes : Git 2\.43\.0/.test(l)))
   const before = agent.snapshot().logs.length
   await agent.rescan()
   assert.equal(agent.snapshot().logs.length, before, 'pas de bruit si rien n\'a change')
   result = [...result, { id: 'claude', label: 'Claude Code', version: '2.0.5' }]
   await agent.rescan()
-  assert.deepEqual(sent.at(-1), result)
+  assert.deepEqual(sent.at(-1), [...result, accounts])
 })

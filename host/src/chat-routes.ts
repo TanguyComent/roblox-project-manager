@@ -2,11 +2,14 @@
 // et un endpoint « live » que la page interroge pour se mettre a jour sans rechargement.
 import type { Context, Hono } from 'hono'
 import type { Env } from './app.ts'
+import { accountRequires, accountsOfPayload, chatAccount, jobAccounts, setChatAccount, type AiAccount } from './ai-accounts.ts'
+import { accountsCardBody } from './ai-account-routes.ts'
+import { chatAccountsHtml } from './ai-account-views.ts'
 import { MAX_PAGE_BYTES, MAX_PAGES_PER_MESSAGE, chatCostLabel, chatListHtml, chatMetaHtml, chatPage, chatPaneHtml, threadHtml } from './chat-views.ts'
 import { pageBlocks } from './markdown.ts'
 import {
-  DEFAULT_TITLE, MAX_PROMPT, allJobIds, activityByJob, addExchange, createChatIn, createFolder, deleteChat, deleteFolder, effortOk, getChat, getFolder, hasPendingReply, listChats, listFolders, searchChats, SEARCH_LIMIT,
-  listMessages, markSeen, modelOk, moveChat, nextMode, setAgentMode, pendingJobIds, renameChat, renameFolder, setChatPrefs, syncChat, titleFromFirstMessage, titleProblem, wantsAiTitle, type Chat,
+  DEFAULT_TITLE, MAX_PROMPT, allJobIds, activityByJob, addExchange, aiCatalog, createChatIn, createFolder, deleteChat, deleteFolder, choiceOk, getChat, handoverNote, providerInfo, providerOk, setAiDefault, getFolder, hasPendingReply, listChats, listFolders, searchChats, SEARCH_LIMIT,
+  listMessages, markSeen, moveChat, nextMode, setAgentMode, pendingJobIds, renameChat, renameFolder, setChatPrefs, syncChat, titleFromFirstMessage, titleProblem, wantsAiTitle, type Chat, type Provider,
 } from './chats.ts'
 import {
   AttachmentError, type Attachment, attachToMessage, attachmentsForMessages, chatAttachments, deleteChatAttachments, deleteStaged, getAttachment, isInline, listStaged, readBytes, saveStaged, stagedByIds,
@@ -27,6 +30,7 @@ import { applyPrompt, decidePatch, patchesForJobs, revokePatch } from './develop
 import { getProject, type Project } from './projects.ts'
 import { messagePage } from './views.ts'
 import type { WorkerHub } from './worker-hub.ts'
+import { getJob } from './workers.ts'
 
 type Auth = NonNullable<Context<Env>['var']['auth']>
 type Status = 200 | 400 | 403 | 404 | 409
@@ -41,8 +45,8 @@ interface Ctx {
   githubFor: GithubFactory
 }
 
-/** Outils qu'un Worker doit avoir pour repondre : git (dossier de la branche) et le CLI Claude Code. */
-export const CHAT_REQUIRES = ['git', 'claude']
+/** Outils qu'un Worker doit avoir pour repondre : git (dossier de la branche) et le CLI de l'IA du chat (Claude Code ou Codex). */
+export const chatRequires = (provider: Provider, account: AiAccount | null = null) => ['git', providerInfo(provider).tool, ...accountRequires(account)]
 
 const intParam = (c: Context, name: string) => { const v = c.req.param(name); return v && /^\d{1,12}$/.test(v) ? Number(v) : null }
 const asciiName = (n: string) => n.replace(/[^\x20-\x7e]/g, '_').replace(/["\\]/g, '_')
@@ -95,15 +99,32 @@ export function chatRoutes(app: Hono<Env>, ctx: Ctx) {
     const patches = patchesForJobs(db, jobIds)
     const pendingMsg = messages.find((m) => m.status === 'pending')
     const pending = !!pendingMsg
-    const noWorker = !!pendingMsg && pendingMsg.job_status === 'queued' && !!chat && !hub.hasCapable(a.user.id, CHAT_REQUIRES, chat.worker_id)
+    // les outils demandes par la tache elle-meme : le compte du chat a pu changer depuis
+    const queued = pendingMsg?.job_status === 'queued' && pendingMsg.job_id ? getJob(db, a.user.id, pendingMsg.job_id) : undefined
+    const noWorker = !!queued && !!chat && !hub.hasCapable(a.user.id, queued.requires, chat.worker_id)
+    const account = queued && chat ? accountsOfPayload(queued.payload)[chat.provider] : undefined
+    const noWorkerAccount = account && account.id !== null ? account.label : null
+    const accountsHtml = chat ? chatAccountsHtml(db, a.user.id, chat) : ''
     const lease = chat ? leaseOfChat(db, chat.id) : undefined
-    return { chats, folders: listFolders(db, project.id), chat, lease: lease ? { label: lease.experience.label, placeId: lease.experience.place_id, state: lease.state } : null, messages, files, staged, events, models, generated, placeTests, patches, previews, pending, noWorker, hasProjectRepo: !!project.github_repo }
+    return { chats, folders: listFolders(db, project.id), chat, lease: lease ? { label: lease.experience.label, placeId: lease.experience.place_id, state: lease.state } : null, messages, files, staged, events, models, generated, placeTests, patches, previews, pending, noWorker, noWorkerAccount, accountsHtml, catalog: aiCatalog(db, a.user.id), hasProjectRepo: !!project.github_repo }
   }
 
   const renderPage = (c: Context, a: Auth, project: Project, activeId: number | null, error?: string, status: Status = 200) => {
     const s = snapshot(a, project, activeId)
     return html(c, chatPage({ ...viewer(a), project, ...s, error }), status)
   }
+
+  // Page Compte : IA, modele et effort d'un nouveau chat.
+  app.post('/account/ai', async (c) => {
+    const a = requireFull(c)
+    if (a instanceof Response) return a
+    const f = await form(c)
+    if (!csrfOk(c, f.s('csrf'))) return c.text('Jeton invalide', 403)
+    const provider = f.s('provider')
+    if (!providerOk(provider) || !choiceOk(aiCatalog(db, a.user.id), provider, f.s('model'), f.s('effort'))) return c.text('IA, modele ou effort inconnu', 400)
+    setAiDefault(db, a.user.id, provider, f.s('model'), f.s('effort'))
+    return c.redirect('/account?i=saved#ai', 303)
+  })
 
   // Sans chat choisi : on ouvre le plus recent (ou l'ecran d'accueil s'il n'y en a pas encore).
   app.get('/projects/:id{[0-9]+}/chats', async (c) => {
@@ -211,8 +232,9 @@ export function chatRoutes(app: Hono<Env>, ctx: Ctx) {
     const s = snapshot(g.a, g.project, g.chat!.id)
     c.header('Cache-Control', 'no-store')
     return c.json({
-      thread: threadHtml({ files: s.files, chatUrl: `/projects/${g.project.id}/chats/${g.chat!.id}`, messages: s.messages, events: s.events, previews: s.previews, models: s.models, generated: s.generated, placeTests: s.placeTests, patches: s.patches, csrf: g.a.session.csrf, noWorker: s.noWorker, workerName: s.chat?.worker_name ?? null }),
+      thread: threadHtml({ files: s.files, chatUrl: `/projects/${g.project.id}/chats/${g.chat!.id}`, messages: s.messages, events: s.events, previews: s.previews, models: s.models, generated: s.generated, placeTests: s.placeTests, patches: s.patches, csrf: g.a.session.csrf, noWorker: s.noWorker, noWorkerAccount: s.noWorkerAccount, provider: s.chat?.provider, workerName: s.chat?.worker_name ?? null }),
       pending: s.pending,
+      accounts: s.accountsHtml,
       busy: s.chats.some((x) => x.state === 'running' || x.state === 'queued'),
       unread: s.chats.filter((x) => x.state === 'unread').length,
       title: s.chat?.title ?? '',
@@ -221,6 +243,26 @@ export function chatRoutes(app: Hono<Env>, ctx: Ctx) {
       meta: s.chat ? chatMetaHtml({ project: g.project, chat: s.chat, messages: s.messages, lease: s.lease }) : '',
       canMerge: !!g.project.github_repo && !!s.chat?.branch_open,
     })
+  })
+
+  // Compte IA de ce chat : le contenu de la modale (`ai` : l'IA choisie dans le composeur), et le choix (id vide : compte du PC ; « default » : suivre le compte par defaut).
+  app.get('/projects/:id{[0-9]+}/chats/:cid{[0-9]+}/accounts', async (c) => {
+    const g = await guard(c, { chat: true })
+    if ('res' in g) return g.res
+    const ai = c.req.query('ai')
+    c.header('Cache-Control', 'no-store')
+    return c.json(accountsCardBody(db, hub, g.a, { first: ai && providerOk(ai) ? ai : g.chat!.provider, chatId: g.chat!.id, base: `/projects/${g.project.id}/chats/${g.chat!.id}` }))
+  })
+
+  app.post('/projects/:id{[0-9]+}/chats/:cid{[0-9]+}/account', async (c) => {
+    const g = await guard(c, { post: true, chat: true })
+    if ('res' in g) return g.res
+    const provider = g.f.s('provider')
+    const id = g.f.s('id')
+    if (!providerOk(provider) || !/^(default|\d{0,12})$/.test(id) || !setChatAccount(db, g.a.user.id, g.chat!.id, provider, id === 'default' ? id : id === '' ? null : Number(id))) {
+      return wantsJson(c) ? c.json({ error: 'Compte introuvable.' }, 400) : c.text('Compte introuvable', 400)
+    }
+    return wantsJson(c) ? c.json({ ok: true }) : c.redirect(`/projects/${g.project.id}/chats/${g.chat!.id}`, 303)
   })
 
   /** Ce que le Worker sait d'un fichier joint qui reference la bibliotheque (l'original peut avoir ete supprime depuis : on l'indique quand meme). */
@@ -240,7 +282,12 @@ export function chatRoutes(app: Hono<Env>, ctx: Ctx) {
   const launch = (a: Auth, project: Project, chatId: number, prompt: string, files: Attachment[], checkMode: boolean) => {
     const current = getChat(db, project.id, chatId)!
     // Le Worker qui detient le dossier et la conversation Claude est reutilise ; s'il n'existe plus, un autre prend le relais (nouvelle conversation, meme branche).
-    const sessionId = current.worker_id ? current.session_id : null
+    // Une conversation appartient a une IA : si l'utilisateur en a change, l'autre demarre une conversation neuve avec les derniers echanges.
+    // Une session Codex reste avec son compte : en changer, c'est aussi repartir a neuf. Claude reprend la sienne avec n'importe quel compte.
+    const account = chatAccount(db, a.user.id, current.id, current.provider)
+    const accounts = jobAccounts(db, a.user.id, current.id)
+    const switched = !!current.session_id && (current.session_provider !== current.provider || (current.provider === 'codex' && current.session_account !== (account?.id ?? null)))
+    const sessionId = current.worker_id && !switched ? current.session_id : null
     // Un chat ne demande rien d'avance : pas de branche, pas de depot. Le Worker lui donne un ATELIER (dossier libre, copie du depot de maquette du compte GitHub
     // s'il y en a un, jamais pousse). Le projet (depot GitHub) est lu et sa branche ouverte A LA DEMANDE de l'IA, quand elle doit vraiment le modifier ;
     // `open` dit si elle l'a deja fait. Un projet sans depot : l'atelier seul.
@@ -249,12 +296,14 @@ export function chatRoutes(app: Hono<Env>, ctx: Ctx) {
     const ids = new Set(files.map((x) => x.id))
     const all = chatAttachments(db, current.id).filter((x) => !ids.has(x.id)).concat(files)
     return hub.enqueue(a.user.id, 'ai.chat', {
-      chatId: current.id, prompt, sessionId, nameChat: wantsAiTitle(db, current.id), contextHash: ctxState.context_hash, contextAge: ctxState.context_age, model: current.model, effort: current.effort, push: true,
-      mode: current.agent_mode, checkMode, contextTokens: current.context_tokens, relayNote: sessionId ? null : current.relay_note,
+      chatId: current.id, prompt, sessionId, nameChat: wantsAiTitle(db, current.id), contextHash: ctxState.context_hash, contextAge: ctxState.context_age, provider: current.provider, model: current.model, effort: current.effort, push: true,
+      mode: current.agent_mode, checkMode, contextTokens: switched ? null : current.context_tokens,
+      relayNote: sessionId ? null : switched ? handoverNote(db, current, prompt) || null : current.relay_note,
       project: project.github_repo ? { slug: project.slug, url: `https://github.com/${project.github_repo}.git`, branch: current.branch, base: null, open: current.branch_open } : null,
       attachments: all.map((x) => ({ id: x.id, name: x.name, kind: x.kind, mime: x.mime, size: x.size, sha256: x.sha256, current: ids.has(x.id), ...refOf(a.user.id, x) })),
+      ...(accounts ? { accounts } : {}),
       atelier: template ? { url: `https://github.com/${template.repo}.git`, base: template.branch } : null,
-    }, { workerId: current.worker_id, requires: CHAT_REQUIRES })
+    }, { workerId: current.worker_id, requires: chatRequires(current.provider, account) })
   }
 
   app.post('/projects/:id{[0-9]+}/chats/:cid{[0-9]+}/messages', async (c) => {
@@ -264,6 +313,7 @@ export function chatRoutes(app: Hono<Env>, ctx: Ctx) {
     let prompt = f.s('prompt').replace(/\r\n/g, '\n').trim()
     const model = f.s('model')
     const effort = f.s('effort')
+    const provider = f.s('provider') || chat!.provider
     const back = `/projects/${project.id}/chats/${chat!.id}`
     const fail = (error: string, status: Status | 413 = 400) => (wantsJson(c) ? c.json({ error }, status) : renderPage(c, a, project, chat!.id, error, status === 413 ? 400 : status))
     let files: ReturnType<typeof stagedByIds> = []
@@ -274,14 +324,15 @@ export function chatRoutes(app: Hono<Env>, ctx: Ctx) {
     if (!prompt && !files.length) return fail('Ecris un message.')
     if (!prompt) prompt = files.length > 1 ? 'Voici des fichiers.' : 'Voici un fichier.'
     if (prompt.length > MAX_PROMPT) return fail(`Message trop long (${MAX_PROMPT} caracteres maximum).`)
-    if (!modelOk(model) || !effortOk(effort)) return fail('Modele ou effort inconnu.')
+    if (!providerOk(provider)) return fail('IA inconnue.')
+    if (!choiceOk(aiCatalog(db, a.user.id), provider, model, effort)) return fail('Modele ou effort inconnu.')
     syncChat(db, a.user.id, chat!.id)
     if (hasPendingReply(db, chat!.id)) return fail('Une reponse est deja en cours pour ce chat.', 409)
 
     const fresh = getChat(db, project.id, chat!.id)!
     const first = fresh.work_count === 0
     titleFromFirstMessage(db, fresh, prompt) // premier message : le titre (et la branche, pas encore utilisee) en sont deduits
-    setChatPrefs(db, fresh.id, model, effort)
+    setChatPrefs(db, fresh.id, provider, model, effort)
     // mode : libre avant le premier message ; ensuite seul le passage executant -> orchestrateur est possible
     const mode = nextMode(fresh, f.s('mode'))
     if (mode !== fresh.agent_mode) setAgentMode(db, fresh.id, mode)

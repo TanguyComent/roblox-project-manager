@@ -790,6 +790,8 @@ button.icon:hover { color: var(--text); }
 .err-line { color: var(--danger, #ff7a7a); margin: 4px 0 0; flex-basis: 100%; }
 .inline-form { display: flex; align-items: flex-end; gap: 10px; flex-wrap: wrap; }
 .inline-form label { flex: 1 1 220px; }
+.ai-choice { display: flex; gap: 12px; flex-wrap: wrap; }
+.ai-choice label { flex: 1 1 160px; min-width: 0; }
 .places-of ul.place-slots { list-style: none; padding: 0; margin: 8px 0; display: grid; gap: 6px; }
 .place-slot { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; padding: 6px 8px; background: var(--surface2); border: 1px solid var(--line); border-radius: var(--radius-sm); }
 .place-slot form.inline { display: flex; gap: 6px; align-items: center; }
@@ -1057,3 +1059,42 @@ a.bd-crumb:hover { color: var(--text); background: var(--surface3); }
   .bd-toast { bottom: 130px; width: max-content; max-width: 92%; }
 }
 
+/* Comptes IA : carte de la page Compte, et compte actif en bas d'un chat */
+#ai-accounts { scroll-margin-top: 70px; }
+#ai-accounts h3 { margin: 18px 0 8px; }
+.ai-account .row-actions { display: flex; gap: 8px; align-items: center; }
+.ai-account .row-actions button { padding: 6px 12px; font-size: 13px; }
+.ai-account .ai-meters, .ai-account .ai-nousage, .ai-account .ai-login, .ai-account > .alert, .ai-account > .muted.small { flex-basis: 100%; margin: 0; }
+.ai-meters { display: grid; gap: 6px; }
+.ai-meter { display: grid; grid-template-columns: 56px minmax(80px, 220px) 1fr; align-items: center; gap: 10px; font-size: 13px; font-variant-numeric: tabular-nums; }
+.ai-meter progress { width: 100%; height: 8px; appearance: none; border: 0; border-radius: 99px; overflow: hidden; background: rgba(255, 255, 255, .1); }
+.ai-meter progress::-webkit-progress-bar { background: transparent; }
+.ai-meter progress::-webkit-progress-value { background: var(--ok); border-radius: 99px; }
+.ai-meter progress::-moz-progress-bar { background: var(--ok); }
+.ai-meter.warn progress::-webkit-progress-value { background: var(--warn); }
+.ai-meter.warn progress::-moz-progress-bar { background: var(--warn); }
+.ai-meter.bad progress::-webkit-progress-value { background: var(--err); }
+.ai-meter.bad progress::-moz-progress-bar { background: var(--err); }
+.ai-login p { margin: 0 0 6px; }
+.ai-code code { font-size: 22px; letter-spacing: .08em; padding: 6px 12px; user-select: all; }
+.ai-acct { display: flex; align-items: center; gap: 8px; min-width: 0; padding: 8px 4px 0; font-size: 12px; color: var(--muted); }
+.ai-acct:empty { display: none; }
+.ai-acct[hidden] { display: none; }
+.ai-acct select { width: auto; min-width: 0; max-width: 260px; min-height: 26px; padding: 2px 26px 2px 9px; font-size: 12px; color: var(--text2); background-color: var(--surface3); border-radius: 999px; background-position: right 9px center; text-overflow: ellipsis; }
+.ai-usage { flex: none; gap: 7px; min-height: 26px; margin-left: auto; padding: 2px 9px 2px 5px; font-size: 12px; font-weight: 500; color: var(--muted); background: transparent; border-color: transparent; border-radius: 999px; font-variant-numeric: tabular-nums; }
+.ai-ring { flex: none; width: 20px; height: 20px; transform: rotate(-90deg); color: var(--ok); }
+.ai-ring.warn { color: var(--warn); }
+.ai-ring.bad { color: var(--err); }
+.ai-ring circle { fill: none; stroke-width: 3; }
+.ai-ring .track { stroke: rgba(255, 255, 255, .14); }
+.ai-ring .arc { stroke: currentColor; }
+.ai-modal { width: min(640px, calc(100vw - 32px)); }
+.ai-modal .modal-content:focus { outline: none; }
+.ai-modal h3 { margin: 18px 0 8px; }
+.ai-follow { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; margin: 0 0 8px; }
+.ai-follow .small { margin: 0; }
+.ai-follow button { min-height: 30px; padding: 4px 11px; font-size: 13px; white-space: normal; }
+.ai-modal-foot { margin: 16px 0 0; }
+.ai-usage.warn { color: var(--warn); }
+.ai-usage.bad { color: var(--err); }
+@media (max-width: 560px) { .ai-meter { grid-template-columns: 52px 1fr; } .ai-meter .val { grid-column: 2; } }

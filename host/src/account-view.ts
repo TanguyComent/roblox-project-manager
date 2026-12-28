@@ -1,6 +1,10 @@
 import type { Context } from 'hono'
 import type { Env } from './app.ts'
+import { accountsCardBody } from './ai-account-routes.ts'
+import { config } from './config.ts'
+import type { WorkerHub } from './worker-hub.ts'
 import { remainingRecoveryCodes } from './auth.ts'
+import { aiCatalog, aiDefaultOf } from './chats.ts'
 import type { Db } from './db.ts'
 import { getConnection } from './github-connection.ts'
 import { EXPIRY_WARNING_MS, canPublish, listAccounts, listAuthorizedGroups, manageableGroups, projectsUsingAccount, scopeLabels } from './roblox-accounts.ts'
@@ -19,6 +23,10 @@ const ROBLOX_NOTICES: Record<string, string> = {
   connected: 'Compte Roblox connecte.', updated: 'Cle mise a jour.', verified: 'Cle verifiee : elle est valide.', disconnected: 'Compte Roblox deconnecte.',
 }
 
+const AI_ACCOUNTS_NOTICES: Record<string, string> = {
+  added: 'Compte ajoute. Choisis-le en bas d\'un chat, ou clique sur « Utiliser par defaut ».', connect: 'Compte ajoute : connecte-le maintenant sur ton Worker.',
+  active: 'Compte par defaut change : il sert des le prochain message des chats qui n\'ont pas choisi le leur.', saved: 'Compte enregistre.', deleted: 'Compte supprime.',
+}
 const MESHY_NOTICES: Record<string, string> = { saved: 'Cle Meshy enregistree.', deleted: 'Cle Meshy retiree.' }
 
 const withTimeout = <T>(p: Promise<T>, ms: number): Promise<T> =>
@@ -26,8 +34,8 @@ const withTimeout = <T>(p: Promise<T>, ms: number): Promise<T> =>
 
 // Rend la page Compte (utilisee par la page elle-meme et par les formulaires qui re-affichent une erreur).
 export async function renderAccount(
-  db: Db, roblox: RobloxClient, a: Auth,
-  extra: { notice?: string; githubError?: string; githubNotice?: string; githubKey?: string; robloxError?: string; robloxKey?: string; meshyError?: string; meshyKey?: string } = {},
+  db: Db, hub: WorkerHub, roblox: RobloxClient, a: Auth,
+  extra: { notice?: string; githubError?: string; githubNotice?: string; githubKey?: string; robloxError?: string; robloxKey?: string; meshyError?: string; meshyKey?: string; aiKey?: string; aiAccountsError?: string; aiAccountsKey?: string } = {},
 ) {
   const c = getConnection(db, a.user.id)
   const now = Date.now()
@@ -58,6 +66,8 @@ export async function renderAccount(
     email: a.user.email, csrf: a.session.csrf, recoveryLeft: remainingRecoveryCodes(db, a.user.id), notice: extra.notice,
     roblox: { accounts, error: extra.robloxError, notice: ROBLOX_NOTICES[extra.robloxKey ?? ''] },
     meshy: { key: meshyKeyInfo(db, a.user.id) ?? null, error: extra.meshyError, notice: MESHY_NOTICES[extra.meshyKey ?? ''] },
+    ai: { catalog: aiCatalog(db, a.user.id), choice: aiDefaultOf(db, a.user.id), notice: extra.aiKey === 'saved' ? 'Reglage enregistre.' : undefined },
+    aiAccounts: { body: accountsCardBody(db, hub, a), error: extra.aiAccountsError, notice: AI_ACCOUNTS_NOTICES[extra.aiAccountsKey ?? ''], insecure: !config.secureCookies },
     github: {
       connection: c ? { login: c.login, template: c.template_repo ?? '', branch: c.template_branch ?? '', uiTemplate: c.ui_template_repo ?? '', uiBranch: c.ui_template_branch ?? '', owner: c.default_owner ?? '' } : null,
       error: extra.githubError, notice: extra.githubNotice ?? GITHUB_NOTICES[extra.githubKey ?? ''],

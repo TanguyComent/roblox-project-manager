@@ -33,6 +33,21 @@ const hostJson = async (url: URL, token: string, init: { method: string; body?: 
   return body
 }
 
+/** Compte IA d'une tache : son secret, et ce que le Worker releve (voir ai-account.ts). */
+export function hostAiAccountApi(hostUrl: string, token: string, jobId: number, fetchImpl: typeof fetch = fetch): import('./ai-account.ts').AiAccountApi {
+  const post = async (path: string, body: object) => { await hostJson(new URL(path, hostUrl), token, { method: 'POST', body: { jobId, ...body }, timeoutMs: 15_000 }, fetchImpl) }
+  return {
+    async credential(provider) {
+      const url = new URL('/api/worker/ai-credential', hostUrl)
+      url.searchParams.set('jobId', String(jobId))
+      url.searchParams.set('provider', provider)
+      return (await hostJson(url, token, { method: 'GET', timeoutMs: 15_000 }, fetchImpl)) as unknown as import('./ai-account.ts').Credential
+    },
+    usage: (provider, report) => post('/api/worker/ai-usage', { provider, ...report }),
+    login: (url, code) => post('/api/worker/ai-login', { url, code }),
+  }
+}
+
 /** Les envois de modeles 3D au Host (bibliotheque de modeles de l'utilisateur) : le modele, puis ses animations une par une. */
 export function hostModelSink(hostUrl: string, token: string, jobId: number, fetchImpl: typeof fetch = fetch): import('./models.ts').ModelSink {
   return {

@@ -33,8 +33,9 @@ const infoLine = (w: Worker) => {
   return [i.hostname, [i.platform, i.arch].filter(Boolean).join(' '), i.version ? `v${i.version}` : ''].filter(Boolean).map((x) => esc(x)).join(' · ')
 }
 
-const caps = (w: Worker) => w.capabilities.length
-  ? `<span class="caps">${w.capabilities.map((c) => `<span class="pill ok">${esc(c.label)}${c.version ? ` ${esc(c.version)}` : ''}</span>`).join(' ')}</span>`
+const shown = (w: Worker) => w.capabilities.filter((c) => c.id !== 'ai-accounts' && !c.id.startsWith('codex-acc-')) // annonces internes (voir ai-accounts.ts)
+const caps = (w: Worker) => shown(w).length
+  ? `<span class="caps">${shown(w).map((c) => `<span class="pill ok">${esc(c.label)}${c.version ? ` ${esc(c.version)}` : ''}</span>`).join(' ')}</span>`
   : '<span class="muted small">Aucun outil detecte (derniere connexion).</span>'
 
 export interface RevealedToken { name: string; token: string; hostUrl: string }

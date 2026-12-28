@@ -8,6 +8,7 @@ import { createHash } from 'node:crypto'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { extname, join } from 'node:path'
+import { openClaude } from './ai-account.ts'
 import { DEFAULT_DENY, describeStreamEvent, parseClaudeOutput, runClaude } from './ai.ts'
 import { GitError } from './git.ts'
 import type { JobHandler } from './jobs.ts'
@@ -130,6 +131,7 @@ export function libraryHandlers(o: LibraryOptions = {}): Record<string, JobHandl
       if (query.length < 3) throw new GitError("Decris l'image que tu cherches.")
       const limit = Math.max(1, Math.min(isObj(ctx.payload) && Number.isInteger(ctx.payload.limit) ? (ctx.payload.limit as number) : 12, 20))
       if (!ctx.searchLibrary || !ctx.downloadLibraryImage) throw new GitError('Ce Worker ne sait pas chercher dans la bibliotheque.')
+      const account = await openClaude(ctx)
       const toolServer = (o.toolServer ??= new ToolServer())
       const dir = mkdtempSync(join(tmpdir(), 'rpm-find-'))
       const tools = libraryTools({ ctx, atelier: dir }).filter((t) => t.name !== 'library_publish')
@@ -143,7 +145,7 @@ export function libraryHandlers(o: LibraryOptions = {}): Record<string, JobHandl
         const args = [...claude.args, '-p', '--output-format', 'stream-json', '--verbose', '--permission-mode', 'acceptEdits', '--permission-prompts', 'none', '--settings', settings, '--mcp-config', mcp, '--strict-mcp-config', '--effort', 'low', '--max-budget-usd', '0.6']
         if (o.model && /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(o.model)) args.push('--model', o.model)
         ctx.event('info', "L'IA cherche dans tes images…")
-        const out = await runClaude(claude.cmd, args, dir, findPrompt(query, limit), ctx, o.timeoutMs ?? 8 * 60_000, (obj) => { for (const s of describeStreamEvent(obj, dir)) ctx.event('info', s.text, s.kind) })
+        const out = await runClaude(claude.cmd, args, dir, findPrompt(query, limit), ctx, o.timeoutMs ?? 8 * 60_000, (obj) => { for (const s of describeStreamEvent(obj, dir)) ctx.event('info', s.text, s.kind) }, account)
         const r = parseClaudeOutput(out)
         if (r.limit) throw new GitError("L'agent a atteint son plafond de cout avant d'avoir termine : reessaie avec moins d'images.")
         const resultFile = join(dir, 'result.json')
@@ -159,12 +161,13 @@ export function libraryHandlers(o: LibraryOptions = {}): Record<string, JobHandl
         }
         ctx.event('info', `${matches.length} image(s) trouvee(s).`)
         return { matches, costUsd: r.costUsd, turns: r.turns }
-      } finally { session.dispose(); rmSync(dir, { recursive: true, force: true }) }
+      } finally { await account.report(); session.dispose(); rmSync(dir, { recursive: true, force: true }) }
     },
 
     async 'library.sort'(ctx) {
       const { images, notes, vocab } = sortPayload(ctx.payload)
       if (!ctx.downloadLibraryImage) throw new GitError('Ce Worker ne sait pas telecharger les images de la bibliotheque.')
+      const account = await openClaude(ctx)
       const dir = mkdtempSync(join(tmpdir(), 'rpm-library-'))
       try {
         // 1. le vault existant (notes seulement : l'agent n'a pas besoin des images deja triees) et les images a trier
@@ -195,7 +198,7 @@ export function libraryHandlers(o: LibraryOptions = {}): Record<string, JobHandl
         const args = [...claude.args, '-p', '--output-format', 'stream-json', '--verbose', '--permission-mode', 'acceptEdits', '--permission-prompts', 'none', '--settings', settings, '--mcp-config', mcp, '--strict-mcp-config', '--effort', 'low', '--max-budget-usd', '1.5']
         if (o.model && /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(o.model)) args.push('--model', o.model)
         ctx.event('info', "Claude regarde les images et les range…")
-        const out = await runClaude(claude.cmd, args, dir, prompt(files, vocab), ctx, o.timeoutMs ?? 20 * 60_000, (obj) => { for (const s of describeStreamEvent(obj, dir)) ctx.event('info', s.text, s.kind) })
+        const out = await runClaude(claude.cmd, args, dir, prompt(files, vocab), ctx, o.timeoutMs ?? 20 * 60_000, (obj) => { for (const s of describeStreamEvent(obj, dir)) ctx.event('info', s.text, s.kind) }, account)
         const r = parseClaudeOutput(out)
         if (r.limit) throw new GitError("L'agent a atteint son plafond de cout avant d'avoir termine : reessaie avec moins d'images.")
 
@@ -217,7 +220,7 @@ export function libraryHandlers(o: LibraryOptions = {}): Record<string, JobHandl
         }
         ctx.event('info', `${sorted.length} image(s) rangee(s) sur ${images.length}.`)
         return { sorted, costUsd: r.costUsd, turns: r.turns }
-      } finally { rmSync(dir, { recursive: true, force: true }) }
+      } finally { await account.report(); rmSync(dir, { recursive: true, force: true }) }
     },
   }
 }

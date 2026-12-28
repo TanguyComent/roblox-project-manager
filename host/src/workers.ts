@@ -1,7 +1,7 @@
 // Workers (machines qui executent les taches), pools et taches. Tout est rattache a un utilisateur : jamais de partage entre comptes.
 import { randomToken, sha256 } from './crypto.ts'
 import type { Db } from './db.ts'
-import type { Capability } from './worker-protocol.ts'
+import type { AiModel, Capability } from './worker-protocol.ts'
 
 export type JobStatus = 'queued' | 'running' | 'succeeded' | 'failed' | 'cancelled'
 
@@ -115,6 +115,47 @@ export function sanitizeCapabilities(input: unknown): Capability[] {
     })
   }
   return out
+}
+
+export type ModelProvider = 'claude' | 'codex'
+export type WorkerModels = Partial<Record<ModelProvider, AiModel[]>>
+
+/** Modeles annonces avec les outils (Claude Code, Codex) : meme mefiance, et meme forme d'identifiant que celle acceptee par le Worker. */
+export function sanitizeModels(caps: unknown): WorkerModels {
+  const out: WorkerModels = {}
+  for (const c of Array.isArray(caps) ? caps.slice(0, 30) as unknown[] : []) {
+    const { id, models } = (c ?? {}) as Record<string, unknown>
+    if ((id !== 'claude' && id !== 'codex') || !Array.isArray(models)) continue
+    const list: AiModel[] = []
+    for (const m of models.slice(0, 40) as unknown[]) {
+      const x = (m ?? {}) as Record<string, unknown>
+      if (typeof x.id !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(x.id) || list.some((o) => o.id === x.id)) continue
+      list.push({
+        id: x.id,
+        label: typeof x.label === 'string' && x.label.trim() ? x.label.trim().slice(0, 60) : x.id,
+        efforts: [...new Set((Array.isArray(x.efforts) ? x.efforts.slice(0, 12) as unknown[] : []).filter((e): e is string => typeof e === 'string' && /^[a-z]{2,16}$/.test(e)))],
+        ...(x.default === true ? { default: true } : {}),
+      })
+    }
+    if (list.length) out[id] = list
+  }
+  return out
+}
+
+const readModels = (json: string): WorkerModels => { try { return JSON.parse(json) as WorkerModels } catch { return {} } }
+
+/** Garde la derniere liste connue de chaque IA : un Worker qui vient de se connecter n'a pas encore interroge ses CLI. */
+export function setWorkerModels(db: Db, id: number, caps: unknown) {
+  const found = sanitizeModels(caps)
+  if (!Object.keys(found).length) return
+  const row = db.prepare('SELECT models_json FROM workers WHERE id = ?').get(id) as { models_json: string } | undefined
+  if (row) db.prepare('UPDATE workers SET models_json = ? WHERE id = ?').run(JSON.stringify({ ...readModels(row.models_json), ...found }), id)
+}
+
+/** Modeles proposes a un utilisateur, par IA : ceux de son Worker vu le plus recemment parmi ceux qui en ont annonce. */
+export function latestModels(db: Db, userId: number): WorkerModels {
+  const rows = db.prepare('SELECT models_json FROM workers WHERE user_id = ? ORDER BY last_seen_at DESC').all(userId) as { models_json: string }[]
+  return rows.reduce<WorkerModels>((all, r) => ({ ...readModels(r.models_json), ...all }), {})
 }
 
 export function setWorkerCapabilities(db: Db, id: number, caps: unknown) {
