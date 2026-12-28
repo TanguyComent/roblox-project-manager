@@ -21,6 +21,8 @@ export function fakeGithub(o: {
   compare?: Record<string, { ahead_by: number; behind_by: number; commits: { sha: string; commit: { message: string } }[]; files: { filename: string; status: string; additions: number; deletions: number }[] }>
   /** Reponse forcee de la fusion d'une PR (405 : protegee...). */
   mergeStatus?: number
+  /** Fichiers des depots, cle « depot:chemin ». */
+  files?: Record<string, string>
 } = {}) {
   const calls: { method: string; url: string; init: RequestInit }[] = []
   const repos = new Map<string, FakeRepo>((o.repos ?? DEFAULT_REPOS).map((r) => [r.full_name, { ...r, branches: [...r.branches] }]))
@@ -71,6 +73,11 @@ export function fakeGithub(o: {
       repos.set(full, { full_name: full, default_branch: tpl.default_branch, private: body.private, branches: body.include_all_branches ? [...tpl.branches] : [tpl.default_branch] })
       notReady = o.notReadyListings ?? 0
       return json({ full_name: full, html_url: `https://github.com/${full}` }, 201)
+    }
+    m = /^\/repos\/([^/]+\/[^/]+)\/contents\/(.+)$/.exec(path)
+    if (m) {
+      const f = o.files?.[`${m[1]}:${decodeURIComponent(m[2])}`]
+      return f === undefined ? json({ message: 'Not Found' }, 404) : json({ type: 'file', encoding: 'base64', content: Buffer.from(f).toString('base64') })
     }
     m = /^\/repos\/([^/]+\/[^/]+)\/branches$/.exec(path)
     if (m) {

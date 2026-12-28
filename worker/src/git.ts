@@ -43,6 +43,11 @@ export interface Git {
   reference(project: string, url: string, ctx: RunCtxLike, token?: string | null): Promise<{ path: string; defaultBranch: string; cloned: boolean }>
   /** Fin de tour : termine (commit) une fusion de la branche principale dont les conflits sont resolus, sinon l'annule. Jamais de marqueur commite. `config` : comme pour `exec`. */
   finishMerge(project: string, branch: string, ctx: RunCtxLike, config?: string[]): Promise<{ state: 'none' | 'committed' | 'aborted'; files: string[] }>
+  /**
+   * Comme `reference`, mais `fn` tourne pendant que le projet est VERROUILLE (aucune autre operation git du projet, ni remise a zero de la copie) :
+   * pour construire la branche principale (compilation, rojo build) sans qu'un tour d'IA la change en cours de route. `commit` : sa revision.
+   */
+  withReference<T>(project: string, url: string, ctx: RunCtxLike, fn: (r: { path: string; defaultBranch: string; commit: string }) => Promise<T>, token?: string | null, branch?: string | null): Promise<T>
   /** Remet la copie de reference a zero ; renvoie le nombre de fichiers qui avaient ete touches. */
   cleanReference(project: string, ctx: RunCtxLike): Promise<number>
   atelierPath(chatId: number): string
@@ -535,6 +540,25 @@ export function createGit(o: GitOptions): Git {
         await run(['clean', '-fdq'], { cwd: repo, ctx })
         registerProject(ws, project, url)
         return { path: repo, defaultBranch: def, cloned }
+      }))
+    },
+
+    // `branch` : une autre branche distante que la principale, le temps de `fn` ; la copie revient ensuite sur la branche principale.
+    async withReference(project, url, ctx, fn, token = null, branch = null) {
+      if (url.startsWith('-') || !allow(url)) fail("Adresse de depot refusee (https ou ssh uniquement, sans identifiants dans l'URL).")
+      if (branch) branchName({ branch }, 'branch')
+      return withProject(project, () => exclusive(project, async () => {
+        const { ws, repo } = await ensureRepo(project, url, ctx, token)
+        const def = await defaultBranch(repo, ctx)
+        if (branch) await run(['rev-parse', '--verify', '--quiet', `refs/remotes/origin/${branch}`], { cwd: repo, ctx, quiet: true }).catch(() => { if (ctx.signal.aborted) throw new JobCancelled(); fail(`La branche « ${branch} » n'existe pas dans le depot.`) })
+        await run(['checkout', '-f', '--detach', `origin/${branch ?? def}`], { cwd: repo, ctx })
+        await run(['clean', '-fdq'], { cwd: repo, ctx }) // les fichiers ignores (node_modules, sorties de compilation) restent : compilations suivantes plus rapides
+        registerProject(ws, project, url)
+        const commit = (await run(['rev-parse', 'HEAD'], { cwd: repo, ctx, quiet: true })).trim()
+        try { return await fn({ path: repo, defaultBranch: def, commit }) } finally {
+          // meme apres une annulation (signal deja declenche) : les agents lisent cette copie comme la branche principale
+          if (branch) await run(['checkout', '-f', '--detach', `origin/${def}`], { cwd: repo, ctx: { ...ctx, signal: new AbortController().signal } }).catch(() => {})
+        }
       }))
     },
 

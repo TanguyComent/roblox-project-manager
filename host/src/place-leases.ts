@@ -2,17 +2,19 @@
 // Trois etats :
 //   available  aucune ligne : n'importe quel chat peut la reserver ;
 //   working    une IA y travaille (pendant un tour de son chat) : jamais reservable ;
-//   testing    l'IA a fini et l'utilisateur teste : seul le chat qui l'y a mise peut la reprendre (il a recu un retour), l'utilisateur peut la liberer.
+//   testing    l'IA a fini et l'utilisateur teste : seul le chat qui l'y a mise peut la reprendre (il a recu un retour), l'utilisateur peut la liberer
+//              (page du projet), et un « Merger dans main » reussi de son chat la libere aussi.
 // Reserver la passe en working ; a la liberation, l'IA choisit testing ou available ; un tour qui se termine sans liberation la rend available.
 // Filet de securite : une place working dont le chat n'a plus aucune tache en cours (Worker plante...) est consideree comme disponible.
 import type { Db } from './db.ts'
 import type { Experience } from './projects.ts'
 
-export type LeaseSource = 'develop' | 'template'
+/** Ce qui a ete publie sur la place a la reservation : la branche RoGit du chat ('rogit') ; 'develop' et 'template' : baux d'avant RoGit. */
+export type LeaseSource = 'rogit' | 'develop' | 'template'
 export type LeaseState = 'working' | 'testing'
 export type BenchState = 'available' | LeaseState
-export interface Lease { experience_id: number; chat_id: number; state: LeaseState; source: LeaseSource; leased_at: number; updated_at: number; slot: string | null; target_place_id: number | null }
-export interface BenchEntry { experience: Experience; lease: (Lease & { chat_title: string; three_d: boolean }) | null; state: BenchState }
+export interface Lease { experience_id: number; chat_id: number; state: LeaseState; source: LeaseSource; leased_at: number; updated_at: number; slot: string | null; target_place_id: number | null; /** 1 : le commit RoGit de sa liberation a echoue, sa 3D n'est que sur la place. */ uncommitted: number }
+export interface BenchEntry { experience: Experience; lease: (Lease & { chat_title: string }) | null; state: BenchState }
 
 /** Condition SQL : le chat du bail `l` a une reponse en cours (sinon un bail « working » est perime). */
 const CHAT_BUSY = `EXISTS (SELECT 1 FROM chat_messages m JOIN jobs j ON j.id = m.job_id WHERE m.chat_id = l.chat_id AND j.status IN ('queued', 'running'))`
@@ -25,11 +27,11 @@ function dropStale(db: Db, projectId: number) {
 /** Les bancs d'essai du projet et leur etat. */
 export function listBenches(db: Db, projectId: number): BenchEntry[] {
   dropStale(db, projectId)
-  const rows = db.prepare(`SELECT e.*, l.chat_id, l.state AS lease_state, l.source, l.leased_at, l.updated_at, l.slot, l.target_place_id, c.title AS chat_title, c.three_d
+  const rows = db.prepare(`SELECT e.*, l.chat_id, l.state AS lease_state, l.source, l.leased_at, l.updated_at, l.slot, l.target_place_id, l.uncommitted, c.title AS chat_title
     FROM experiences e LEFT JOIN place_leases l ON l.experience_id = e.id LEFT JOIN chats c ON c.id = l.chat_id
-    WHERE e.project_id = ? AND e.kind = 'bench' ORDER BY e.id`).all(projectId) as unknown as (Experience & { chat_id: number | null; lease_state: LeaseState; source: LeaseSource; leased_at: number; updated_at: number; slot: string | null; target_place_id: number | null; chat_title: string; three_d: number })[]
-  return rows.map(({ chat_id, lease_state, source, leased_at, updated_at, slot, target_place_id, chat_title, three_d, ...experience }) => {
-    const lease = chat_id === null ? null : { experience_id: experience.id, chat_id, state: lease_state, source, leased_at, updated_at, slot, target_place_id, chat_title, three_d: three_d === 1 }
+    WHERE e.project_id = ? AND e.kind = 'bench' ORDER BY e.id`).all(projectId) as unknown as (Experience & { chat_id: number | null; lease_state: LeaseState; source: LeaseSource; leased_at: number; updated_at: number; slot: string | null; target_place_id: number | null; uncommitted: number; chat_title: string })[]
+  return rows.map(({ chat_id, lease_state, source, leased_at, updated_at, slot, target_place_id, uncommitted, chat_title, ...experience }) => {
+    const lease = chat_id === null ? null : { experience_id: experience.id, chat_id, state: lease_state, source, leased_at, updated_at, slot, target_place_id, uncommitted, chat_title }
     return { experience, lease, state: lease ? lease.state : 'available' }
   })
 }
@@ -65,9 +67,9 @@ export function setLeaseTarget(db: Db, chatId: number, slot: string | null, plac
 /** La place de test d'un bail (celle de son emplacement, ou la place de depart du banc d'essai). */
 export const leasePlaceId = (l: { target_place_id: number | null; experience: Experience }) => l.target_place_id ?? l.experience.place_id
 
-/** Change l'etat du bail du chat (testing -> working quand il reprend sa place ; working -> testing a la liberation). */
-export function setLeaseState(db: Db, chatId: number, state: LeaseState, now = Date.now()): boolean {
-  return Number(db.prepare('UPDATE place_leases SET state = ?, updated_at = ? WHERE chat_id = ?').run(state, now, chatId).changes) > 0
+/** Change l'etat du bail du chat (testing -> working quand il reprend sa place ; working -> testing a la liberation). uncommitted : le commit RoGit a echoue. */
+export function setLeaseState(db: Db, chatId: number, state: LeaseState, o: { uncommitted?: boolean; now?: number } = {}): boolean {
+  return Number(db.prepare('UPDATE place_leases SET state = ?, uncommitted = ?, updated_at = ? WHERE chat_id = ?').run(state, o.uncommitted ? 1 : 0, o.now ?? Date.now(), chatId).changes) > 0
 }
 
 /** Rend la place du chat disponible ; renvoie la place liberee. */
@@ -81,6 +83,11 @@ export function releaseChatLease(db: Db, chatId: number): Experience | null {
 /** L'utilisateur libere une place en test (une place working appartient a l'IA qui y travaille : on n'y touche pas). */
 export function releaseTestingBench(db: Db, projectId: number, experienceId: number): boolean {
   return Number(db.prepare("DELETE FROM place_leases WHERE state = 'testing' AND experience_id = ? AND experience_id IN (SELECT id FROM experiences WHERE project_id = ?)").run(experienceId, projectId).changes) > 0
+}
+
+/** Libere la place en test d'un chat (apres un « Merger dans main » reussi) ; sans effet si l'IA l'a reprise entre-temps, ou si sa 3D n'a pas pu etre commitee. */
+export function releaseTestingOfChat(db: Db, chatId: number): boolean {
+  return Number(db.prepare("DELETE FROM place_leases WHERE state = 'testing' AND uncommitted = 0 AND chat_id = ?").run(chatId).changes) > 0
 }
 
 /** Place mise en test par une reponse de l'IA (une tache) : affichee sous cette reponse. */
@@ -98,9 +105,3 @@ export function placeTestsForJobs(db: Db, jobIds: number[]): Map<number, PlaceTe
   for (const r of rows) out.set(r.job_id, { ...r, published: r.published === 1 })
   return out
 }
-
-/** Pilule « Modifications 3D » d'un chat. */
-export function setThreeD(db: Db, projectId: number, chatId: number, on: boolean): boolean {
-  return Number(db.prepare('UPDATE chats SET three_d = ? WHERE id = ? AND project_id = ?').run(on ? 1 : 0, chatId, projectId).changes) > 0
-}
-export const isThreeD = (db: Db, chatId: number) => (db.prepare('SELECT three_d FROM chats WHERE id = ?').get(chatId) as { three_d: number } | undefined)?.three_d === 1

@@ -80,6 +80,77 @@ une **Release**, un **Dev** (une seule de chaque) et autant de **Bench** (places
 
 Pages : `/projects`, `/projects/new`, `/projects/:id`, `/account`.
 
+### La 3D des places : RoGit
+
+Git ne sait pas fusionner un fichier de place (`.rbxl`, binaire). La 3D (Workspace, Lighting, terrain…) est donc versionnee par
+[RoGit](https://github.com/TanguyComent/rogit), un outil independant que le Host pilote en ligne de commande (`src/rogit.ts`) :
+`ROGIT_BIN` (chemin de `rogit.exe`) et `ROGIT_WORKDIR` (dossier des depots, par defaut `DATA_DIR/rogit`) dans le `.env`.
+Sans RoGit, les agents ne peuvent pas reserver de place de test.
+
+- **Un depot par emplacement** (`p<projet>-<emplacement>`, ou `p<projet>` sans emplacements). Sa branche `main` est la reference (DEVELOP).
+- **Activation** (page du projet, carte « Emplacements du jeu », un bouton par emplacement) : la place DEVELOP est telechargee, le depot est
+  cree avec un premier commit (chaque objet 3D recoit un attribut `RoGitId`), puis DEVELOP est **republiee** avec ces identifiants : DEVELOP et
+  RoGit partagent les memes. Si un Studio est ouvert sur DEVELOP, Roblox refuse la publication et le depot est supprime : rien n'a change.
+- **`.rogitignore`** (dans le dossier du depot, `ROGIT_WORKDIR/<depot>`) : ecrit a l'activation, avant le premier commit. Il exclut les scripts,
+  `Workspace/Camera` et chaque instance creee par Rojo (noeud avec `$path` de `places/<emplacement>/<emplacement>.project.json`, lu sur la branche
+  principale du depot GitHub : le compte GitHub doit etre connecte). Modifiable a la main ; une regle ne vaut que pour les commits suivants.
+- **Une branche par chat** (`chat-<id>`), creee depuis `main` a la premiere reservation d'une place de test.
+- **Reservation** : la branche du chat est exportee (`rogit export`, avec DEVELOP comme base pour ce que RoGit ne versionne pas : code, services
+  hors 3D) puis publiee sur la place de test.
+- **Liberation** (Studio ferme) : la derniere sauvegarde de la place est **commitee** sur la branche du chat, puis publiee (en test) ou rendue.
+  Si le commit echoue, la place reste au chat (« testing ») : rien ne l'ecrase. Liberer une place en test depuis la page commite aussi ce que
+  l'utilisateur y a retouche.
+- **« Merger dans main »** d'un chat dont la place est en test : la 3D fusionnee est celle de RoGit, qui fait foi. La place n'est **pas relue** : ce qui y
+  a ete change a la main depuis sa liberation par l'IA n'est pas fusionne. Apres une fusion reussie, meme du code seul, la place est liberee ; en cas
+  d'echec elle reste au chat. Si le commit de la liberation avait echoue, la 3D ne peut pas etre fusionnee et la place est gardee : la liberer depuis
+  la page du projet la recommite.
+- **Fusion** : l'agent peut fusionner `main` dans sa branche (`test_place` `rogit_merge`), seulement sans place de test reservee pour
+  l'emplacement. Les conflits lui sont rendus et la fusion annulee ; il la relance avec une resolution par conflit.
+- **Construction de DEVELOP** (bouton « Construire DEVELOP » d'un emplacement, et automatiquement apres chaque « Merger dans main ») : DEVELOP
+  recoit le code ET la 3D. Un Worker (tache `place.build`) compile l'emplacement sur la branche principale (`npm run build -- <emplacement>`) puis
+  lance `rojo build` ; le Host exporte RoGit `main` sur la place DEVELOP, puis **Lune** (`lune/splice-code.luau`, `LUNE_BIN`) remplace chaque
+  instance creee par Rojo (noeud avec `$path`) par celle du build : le code supprime du depot disparait aussi, le reste (scripts poses dans des
+  modeles, services) est garde. Le resultat est publie sur DEVELOP. Sans RoGit pour l'emplacement, le code est mis dans DEVELOP telle quelle.
+  Les places de test partant de DEVELOP, elles recoivent aussi le code de la branche principale avant que Rojo ne synchronise celui du chat.
+- RoGit fait foi : ce qui n'est pas commite est perdu. Les modifications faites **a la main sur DEVELOP** se commitent sur `main` par
+  l'utilisateur lui-meme, en posant d'abord les identifiants **dans Studio** (`rogit stamp --luau`, puis sauvegarder).
+
+### Balancing : le tableur du code
+
+Onglet « Balancing » d'un projet : les chiffres du jeu, lus et ecrits **directement dans son code TypeScript**, sur la branche `balancing` du depot
+(meme nom pour tous les projets, creee depuis la branche par defaut par un bouton). « Enregistrer » = un commit ; seuls les caracteres des valeurs
+modifiees changent. Tout passe par l'API GitHub avec le jeton du compte (`src/balancing*.ts`, `public/balancing*.js`), sans Worker.
+
+- **Fichiers** : `xxx.data.ts` ne contient que des `Record<EnumX, TypeX>` (ou `Partial<Record<...>>`), affiches en tableaux ; `xxx.variables.ts` contient
+  les variables globales et les groupes de reglages, affiches en listes ; `xxx.formulas.ts` contient les formules de jeu. Un fichier qui ne suit pas la convention affiche un message d'erreur, sans
+  reparation automatique. Une valeur calculee par le code est affichee, pas modifiable.
+- **Commentaires** (`///`, au-dessus de l'element ou en fin de ligne) : `UTILITY <markdown>` (aide, continue sur les lignes `///` suivantes), `LOCK` (grise,
+  a deverrouiller pour modifier ; ne concerne que le tableur, pas les agents), `FORMULA <formule>` (sur un champ de l'interface : toute la colonne ; sur
+  une variable : sa valeur), `MANUAL` (case qui ne suit pas la formule de sa colonne), `ANALYSIS <nom> = <formule>` (au-dessus du tableau : colonne
+  calculee a l'ecran seulement).
+- **Formules** (`public/balancing-core.js`, le meme code dans le navigateur et sur le serveur) : calculees par le site, le **resultat** est ecrit dans le code.
+  Colonnes de la meme ligne, `PREV(col, defaut)`, `ROW()`, `SUM(col)`, `AVG(col)`, `VARIABLE`, `GROUPE.cle`, `TABLEAU.LIGNE.col`, `TABLEAU[colonne].col`,
+  `ROUND`, `IF`, `CLAMP`... Les resultats sont refaits a l'enregistrement ; si un agent a change une valeur entre-temps, « Recalculer » les remet a jour.
+- **Formules de jeu** (`export const f = (level: number) => <expression>`, ou des `const` puis un `return`) : elles restent des fonctions, appelees par le jeu. Le tableur
+  les montre dans sa syntaxe (`src/balancing-code.ts` traduit dans les deux sens), avec un tableau et une courbe avant / apres pour des valeurs d'essai
+  (`/// PREVIEW base=100, level=1..10` ; `|` pour une courbe par valeur). Parametres : nombre, booleen, enum, ou objet dont tous ces champs sont utilisables (`DEFAULT(chest.bonus, 0)`, soit `??`, pour un champ facultatif). Seul le morceau
+  change est reecrit et les imports manquants sont ajoutes. Boucles, `let`, `math.random` et `OnoeNum` ne sont pas lus (message). Ajouter un parametre ou une
+  formule se fait dans le code, qui doit l'appeler. Une formule de tableau peut appeler une formule de jeu.
+- **Agents** (`worker/src/balancing-context.ts`) : ces conventions, avec un exemple complet, leur sont donnees a l'ouverture de la branche de travail et a tout moment par
+  `project(action="balancing")` ; une ligne du contexte de chaque chat les signale. A tenir a jour avec le lecteur (`test/balancing-context.test.ts` verifie l'exemple).
+- **Case changee ailleurs** : une case changee dans le depot depuis l'ouverture de la page est refusee (rien n'est enregistre) ; les autres modifications passent.
+- **Recuperer depuis / Publier sur la branche principale** (`src/balancing-sync.ts`, API GitHub) : « Recuperer » fusionne la branche principale dans `balancing`. « Publier »
+  exige une branche a jour (les conflits ne se reglent que sur `balancing`), fait compiler ce commit par un Worker (tache `place.build` avec `check`, sans rien
+  publier ; « Publier sans verifier » si elle echoue), pose un vrai commit de fusion au contenu exact de `balancing` (jamais de squash), avance `balancing` dessus et
+  reconstruit DEVELOP. Une branche protegee sur GitHub est refusee avec un message.
+- **Conflits** avec la branche principale : rien ne change ; un agent peut s'en charger dans un chat dont la branche part de `balancing` (`chats.base_branch`). Il liste ses
+  choix, puis « Appliquer » pose son resultat sur `balancing`. Ce chat ne peut pas etre fusionne dans la branche principale.
+- **Publier sur une place** (`src/balancing-publish.ts`) : le code de la branche `balancing` + la 3D de DEVELOP (RoGit main) sur une place choisie (une place, ou toutes celles
+  d'une experience), puis un lien pour jouer. C'est la construction de DEVELOP (tache `place.build`, un Worker avec git) avec une autre branche et une autre
+  destination ; DEVELOP n'est que lue. Les modifications en attente sont enregistrees avant. Refuse si un agent a reserve la place (revu juste avant l'envoi) ;
+  pendant la publication, aucun agent ne peut la reserver. Release : il faut taper le nom du projet. La place doit etre fermee dans Studio. Un Worker qui n'a pas
+  construit la branche demandee (version trop ancienne) est refuse.
+
 ## Securite
 
 - Mots de passe : scrypt (N=2^15) ; secrets A2F chiffres en AES-256-GCM (cle dans `DATA_DIR/secret.key` ou `HOST_SECRET_KEY`).

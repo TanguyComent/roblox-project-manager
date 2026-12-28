@@ -7,6 +7,7 @@ import { addExperience, createProject } from '../src/projects.ts'
 import type { PlaceOperation, RobloxClient } from '../src/roblox.ts'
 import { createWorker, markJobRunning } from '../src/workers.ts'
 import { fakeRoblox } from './fake-roblox.ts'
+import { fakeRogit } from './fake-rogit.ts'
 import { ORIGIN, client, csrfOf, registerAndEnable } from './helpers.ts'
 import { connectRoblox } from './roblox-helpers.ts'
 
@@ -33,7 +34,7 @@ test('etats : Available -> Working a la reservation ; Working jamais reservable 
   const [a, b, c] = ['A', 'B', 'C'].map((x) => t.busyChat(x).chat)
   assert.deepEqual(listBenches(t.db, t.project.id).map((x) => x.state), ['available', 'available'])
   assert.equal(reserveBench(t.db, t.project.id, a.id, 'develop')!.id, t.benches[0].id)
-  assert.equal(reserveBench(t.db, t.project.id, b.id, 'template')!.id, t.benches[1].id)
+  assert.equal(reserveBench(t.db, t.project.id, b.id, 'rogit')!.id, t.benches[1].id)
   assert.equal(reserveBench(t.db, t.project.id, c.id, 'develop'), null, 'tout est en travail')
   assert.deepEqual(listBenches(t.db, t.project.id).map((x) => x.state), ['working', 'working'])
 
@@ -86,10 +87,11 @@ function fakePlaces() {
   return { c, log, saved, published, state }
 }
 
-async function setup(benches: string[] = ['9100000003', '9100000004']) {
+async function setup(benches: string[] = ['9100000003', '9100000004'], o: { activate?: boolean; rogitInstalled?: boolean } = {}) {
   const rb = fakeRoblox()
   const places = fakePlaces()
-  const c = client({ roblox: { ...rb.client, ...places.c }, publishSleep: async () => {} })
+  const rg = fakeRogit({ installed: o.rogitInstalled })
+  const c = client({ roblox: { ...rb.client, ...places.c }, publishSleep: async () => {}, rogit: rg.rogit })
   await registerAndEnable(c)
   const csrf = csrfOf((await c.call('GET', '/projects')).text)
   await connectRoblox(c)
@@ -98,6 +100,12 @@ async function setup(benches: string[] = ['9100000003', '9100000004']) {
   const id = Number(/\/projects\/(\d+)/.exec(created.res.headers.get('location')!)![1])
   await c.call('POST', `/projects/${id}/experiences`, { csrf, kind: 'dev', universeId: '3828411582', placeId: '9100000002' })
   for (const p of benches) await c.call('POST', `/projects/${id}/experiences`, { csrf, kind: 'bench', universeId: '3828411582', placeId: p })
+  // RoGit active pour le projet (sans emplacements) : DEVELOP marquee et republiee, premier commit sur main
+  if (o.activate ?? true) {
+    await c.call('POST', `/projects/${id}/rogit`, { csrf, slot: '' })
+    places.log.length = 0
+    rg.log.length = 0
+  }
   const userId = (c.db.prepare('SELECT id FROM users').get() as { id: number }).id
   const w = createWorker(c.db, userId, 'PC', null)
   assert.ok(w.ok)
@@ -110,42 +118,68 @@ async function setup(benches: string[] = ['9100000003', '9100000004']) {
       chat,
       /** Le tour se termine et un nouveau commence (nouvelle tache). */
       nextTurn() { c.db.prepare("UPDATE jobs SET status = 'succeeded' WHERE id = ?").run(job); job = turn() },
-      lease: (body?: Buffer) => c.app.request(`${ORIGIN}/api/worker/place-lease?jobId=${job}`, { method: 'POST', headers: { ...auth, 'content-type': 'application/octet-stream' }, body: body ? new Uint8Array(body) : new Uint8Array(0) }),
-      snapshot: () => c.app.request(`${ORIGIN}/api/worker/place-snapshot?jobId=${job}`, { headers: auth }),
+      lease: () => c.app.request(`${ORIGIN}/api/worker/place-lease?jobId=${job}`, { method: 'POST', headers: auth }),
       post: (path: string, extra: Record<string, unknown> = {}) => c.app.request(`${ORIGIN}/api/worker/${path}`, { method: 'POST', headers: { ...auth, 'content-type': 'application/json' }, body: JSON.stringify({ jobId: job, ...extra }) }),
     }
   }
-  return { c, csrf, id, places, chatFor }
+  return { c, csrf, id, places, rg, chatFor, repo: `p${id}` }
 }
 const json = async (r: Response) => (await r.json()) as Record<string, unknown>
+const str = (b: Buffer | undefined) => b?.toString('latin1')
 
-test('API : reserver publie DEVELOP sur une place disponible ; rappeler rend la meme place', async () => {
+test('RoGit : activation (DEVELOP marquee et republiee, premier commit) ; refusee si Studio est ouvert sur DEVELOP ; sans RoGit, pas de place', async () => {
+  const t = await setup(['9100000003'], { activate: false })
+  let page = (await t.c.call('GET', `/projects/${t.id}`)).text
+  assert.match(page, /Activer RoGit/)
+  t.places.state.open.add('9100000002')
+  let r = await t.c.call('POST', `/projects/${t.id}/rogit`, { csrf: t.csrf, slot: '' })
+  assert.equal(r.res.status, 409)
+  assert.match(r.text, /Un Studio est ouvert sur la place DEVELOP/)
+  assert.equal(t.rg.repos.size, 0, 'le depot cree est supprime : rien n\'a change')
+  assert.ok(t.rg.log.includes(`drop ${t.repo}`))
+  assert.equal((await t.chatFor('Combat').lease()).status, 409, 'pas de place de test sans RoGit actif')
+  t.places.state.open.clear()
+  r = await t.c.call('POST', `/projects/${t.id}/rogit`, { csrf: t.csrf, slot: '' })
+  assert.equal(r.res.status, 200)
+  assert.match(r.text, /RoGit actif pour ce projet : premier commit [0-9a-f]{8} sur main, DEVELOP republiee avec les identifiants/)
+  assert.equal(str(t.places.published.get('9100000002')), '<roblox!develop +ids', 'DEVELOP porte les memes identifiants que RoGit')
+  assert.equal(t.rg.repos.get(t.repo)!.get('main')![0].data, '<roblox!develop +ids')
+  page = (await t.c.call('GET', `/projects/${t.id}`)).text
+  assert.match(page, /3D versionnee \(RoGit\)/)
+  assert.equal((await t.c.call('POST', `/projects/${t.id}/rogit`, { csrf: t.csrf, slot: '' })).res.status, 409, 'deja actif')
+
+  const u = await setup(['9100000003'], { activate: false, rogitInstalled: false })
+  assert.match((await u.c.call('GET', `/projects/${u.id}`)).text, /RoGit n'est pas installe sur le Host/)
+  assert.match(String((await json(await u.chatFor('Combat').lease())).error), /RoGit n'est pas installe/)
+})
+
+test('API : reserver publie la branche RoGit du chat (creee depuis main) ; rappeler rend la meme place', async () => {
   const t = await setup()
   const a = t.chatFor('Combat')
   const r = await a.lease()
   assert.equal(r.status, 200)
   const j = await json(r)
-  assert.deepEqual([j.placeId, j.universeId, j.source, j.status], ['9100000003', '3828411582', 'develop', 'published'])
+  assert.deepEqual([j.placeId, j.universeId, j.source, j.status, j.branch, j.branchCreated], ['9100000003', '3828411582', 'rogit', 'published', `chat-${a.chat.id}`, true])
   assert.equal(j.robloxUserId, '1001', "Studio s'ouvre avec le compte du projet")
-  assert.deepEqual(t.places.log, ['download 9100000002', 'publish 9100000003'])
-  assert.deepEqual(t.places.published.get('9100000003'), place('develop'))
+  assert.deepEqual(t.places.log, ['download 9100000002', 'publish 9100000003'], 'DEVELOP sert de base a l\'export')
+  assert.deepEqual(t.rg.log, [`branch ${t.repo} chat-${a.chat.id}`, `export ${t.repo} chat-${a.chat.id}`])
+  assert.equal(str(t.places.published.get('9100000003')), `<roblox!rogit ${t.repo} chat-${a.chat.id} <roblox!develop +ids`)
   assert.equal((await json(await a.lease())).status, 'already-leased')
   assert.equal(t.places.log.length, 2, 'rien n\'est republie')
 })
 
-test('API : Template.rbxl publie tel quel ; plus de place disponible ; fichier refuse ; publication qui attend que Studio soit vu ferme', async () => {
+test('API : plus de place disponible ; publication qui attend que Studio soit vu ferme', async () => {
   const t = await setup(['9100000003'])
   const a = t.chatFor('Decor')
   t.places.state.busy = 2 // Studio vient d'etre ferme : Roblox refuse deux fois, puis accepte
-  const j = await json(await a.lease(place('mon decor')))
-  assert.deepEqual([j.placeId, j.source, j.status], ['9100000003', 'template', 'published'])
-  assert.deepEqual(t.places.published.get('9100000003'), place('mon decor'))
-  assert.ok(!t.places.log.includes('download 9100000002'), 'DEVELOP n\'est pas telecharge')
+  const j = await json(await a.lease())
+  assert.deepEqual([j.placeId, j.source, j.status], ['9100000003', 'rogit', 'published'])
   const b = t.chatFor('Autre')
   const full = await b.lease()
   assert.equal(full.status, 409)
-  assert.match(String((await json(full)).error), /Aucune place de test disponible \(1 au total/)
-  assert.equal((await b.lease(Buffer.from('pas une place'))).status, 400)
+  const error = String((await json(full)).error)
+  assert.match(error, /Aucune place de test disponible \(1 au total.*NE REESSAIE PAS.*seul l'utilisateur/)
+  assert.ok(error.length < 390, "l'outil test_place coupe les erreurs a 400 caracteres")
 })
 
 test('API : une place ou Studio est encore ouvert est sautee : la place libre suivante est prise', async () => {
@@ -182,14 +216,18 @@ test('API : une publication toujours refusee ne garde pas la place', async () =>
   assert.equal(leaseOfChat(t.c.db, a.chat.id), undefined)
 })
 
-test('API : mise en test (publiee, reservee a ce chat), reprise au tour suivant, liberation', async () => {
+test('API : liberation = commit RoGit de la place ; mise en test (publiee), reprise au tour suivant, prochaine reservation depuis la branche', async () => {
   const t = await setup(['9100000003'])
   const a = t.chatFor('Combat')
   await a.lease()
   t.places.saved.set('9100000003', place('travail de l IA'))
   const r = await json(await a.post('place-release', { state: 'testing' }))
   assert.deepEqual([r.state, r.published, r.version], ['testing', true, '4'])
-  assert.deepEqual(t.places.published.get('9100000003'), place('travail de l IA'), 'la derniere sauvegarde est publiee')
+  assert.deepEqual((r.rogit as Record<string, unknown>).created, true)
+  assert.equal((r.rogit as Record<string, unknown>).text, '2 ajouts')
+  assert.ok(t.rg.log.includes(`commit ${t.repo} chat-${a.chat.id} <roblox!travail de l IA`), 'la derniere sauvegarde est commitee sur la branche du chat')
+  assert.deepEqual(t.places.published.get('9100000003'), place('travail de l IA'), 'la meme sauvegarde est publiee')
+  assert.equal(t.places.log.filter((l) => l === 'download 9100000003').length, 1, 'telechargee une seule fois')
   assert.equal(leaseOfChat(t.c.db, a.chat.id)!.state, 'testing')
 
   // fin du tour : la place reste en test ; un autre chat ne peut pas la prendre
@@ -201,23 +239,54 @@ test('API : mise en test (publiee, reservee a ce chat), reprise au tour suivant,
   assert.equal((await json(await a.lease())).status, 'resumed')
   assert.equal(t.places.log.length, before)
   assert.equal(leaseOfChat(t.c.db, a.chat.id)!.state, 'working')
-  assert.deepEqual(await json(await a.post('place-release')), { released: { label: 'Bench 1', placeId: '9100000003', slot: null }, state: 'available' })
+  const again = await json(await a.post('place-release'))
+  assert.deepEqual([again.state, (again.rogit as Record<string, unknown>).created], ['available', false], 'rien de nouveau a commiter')
   assert.deepEqual(await json(await a.post('place-release')), { released: null })
   assert.equal((await a.post('place-release', { state: 'garde' })).status, 400)
+
+  // la prochaine reservation repart de la branche du chat, pas de DEVELOP
+  await a.lease()
+  assert.equal(str(t.places.published.get('9100000003')), `<roblox!rogit ${t.repo} chat-${a.chat.id} <roblox!travail de l IA`)
 })
 
-test('API : etat 3D renvoye seulement pour un chat « Modifications 3D » ; jeton exige', async () => {
-  const t = await setup()
+test('API : commit RoGit impossible, la place reste au chat (rien ne l\'ecrase) ; jeton exige', async () => {
+  const t = await setup(['9100000003'])
   const a = t.chatFor('Combat')
-  assert.equal((await a.snapshot()).status, 404, 'pas encore de place')
   await a.lease()
-  assert.equal((await a.snapshot()).status, 204, 'code seul : rien a sauvegarder')
-  assert.deepEqual(await json(await a.post('place-3d')), { threeD: true })
-  t.places.saved.set('9100000003', place('decor modifie'))
-  const snap = await a.snapshot()
-  assert.equal(snap.status, 200)
-  assert.deepEqual(Buffer.from(await snap.arrayBuffer()), place('decor modifie'))
+  t.rg.state.commitFails = 'disque plein'
+  const r = await json(await a.post('place-release'))
+  assert.equal(r.state, 'kept')
+  assert.match(String(r.error), /Commit RoGit impossible : disque plein/)
+  assert.equal(leaseOfChat(t.c.db, a.chat.id)!.state, 'testing')
+  assert.equal(leaseOfChat(t.c.db, a.chat.id)!.uncommitted, 1, '« Merger dans main » ne doit pas rendre la place')
+  a.nextTurn()
+  assert.equal((await t.chatFor('Autre').lease()).status, 409, 'la place n\'est pas reprise par un autre chat')
   assert.equal((await t.c.app.request(`${ORIGIN}/api/worker/place-lease?jobId=1`, { method: 'POST', headers: { authorization: 'Bearer faux' } })).status, 403)
+})
+
+test('API RoGit : etat de la branche ; fusion de main refusee tant que la place est au chat ; conflits renvoyes ; resolutions transmises', async () => {
+  const t = await setup(['9100000003'])
+  const a = t.chatFor('Combat')
+  let st = await json(await a.post('rogit', { action: 'status' }))
+  assert.equal(st.exists, false)
+  await a.lease()
+  t.places.saved.set('9100000003', place('maison'))
+  const refused = await a.post('rogit', { action: 'merge' })
+  assert.equal(refused.status, 409)
+  assert.match(String((await json(refused)).error), /libere-la d'abord/)
+  await a.post('place-release')
+  // l'utilisateur committe DEVELOP sur main
+  t.rg.repos.get(t.repo)!.get('main')!.push({ hash: '9999abcdef', data: 'pont' })
+  st = await json(await a.post('rogit', { action: 'status' }))
+  assert.deepEqual([st.exists, st.behind, st.diffFromMain], [true, 1, '1 ajout'])
+  t.rg.state.merge = { status: 'conflicts', unknown: [], conflicts: [{ id: 'c-0123abcd', kind: 'property', path: 'Workspace/Mur', class: 'Part', field: 'Color', base: 1, ours: 2, theirs: 3 }] }
+  const c = await json(await a.post('rogit', { action: 'merge', resolutions: { 'c-0123abcd': { pick: 'theirs' }, 'pas-un-id': { pick: 'ours' }, 'c-11111111': { value: { Color3: [1, 0, 0] } } } }))
+  assert.equal(c.status, 'conflicts')
+  assert.ok(t.rg.log.includes(`merge ${t.repo} main->chat-${a.chat.id} {"c-0123abcd":{"pick":"theirs"},"c-11111111":{"value":{"Color3":[1,0,0]}}}`), 'identifiants invalides ecartes')
+  t.rg.state.merge = null
+  const m = await json(await a.post('rogit', { action: 'merge' }))
+  assert.deepEqual([m.status, m.text], ['merged', '1 ajout'])
+  assert.equal((await a.post('rogit', { action: 'autre' })).status, 400)
 })
 
 test('API : projet sans place de test', async () => {
@@ -228,17 +297,18 @@ test('API : projet sans place de test', async () => {
 })
 
 // --- pages --------------------------------------------------------------------------------------------------------------------------
-test('pages : etats des places, liberation d\'une place en test, pilule « Modifications 3D » du chat', async () => {
+test('pages : etats des places, liberation d\'une place en test (commitee avant)', async () => {
   const t = await setup()
   const a = t.chatFor('Combat')
   await a.lease()
   let page = (await t.c.call('GET', `/projects/${t.id}/experiences`)).text
-  assert.match(page, />Working<\/span> <a href="\/projects\/\d+\/chats\/\d+">Combat<\/a>/)
+  assert.match(page, />Working<\/span> <a href="\/projects\/\d+\/chats\/\d+">Combat<\/a> <span class="muted">· partie de sa branche RoGit chat-\d+/)
   assert.match(page, /<span class="chip">Available<\/span>/, 'la seconde place est disponible')
   assert.doesNotMatch(page, /\/lease\/release/, 'une place en travail ne se libere pas depuis la page')
 
   let chat = (await t.c.call('GET', `/projects/${t.id}/chats/${a.chat.id}`)).text
   assert.match(chat, /Place : Bench 1/)
+  assert.doesNotMatch(chat, /Modifications 3D/, 'plus de pilule 3D : toute place est commitee')
   await a.post('place-release', { state: 'testing' })
   page = (await t.c.call('GET', `/projects/${t.id}/experiences`)).text
   assert.match(page, />Testing<\/span>/)
@@ -251,16 +321,12 @@ test('pages : etats des places, liberation d\'une place en test, pilule « Modif
   assert.equal(chat.match(/class="place-test"/g)?.length, 1, 'une seule reponse a mis la place en test')
   assert.match(JSON.parse((await t.c.call('GET', `/projects/${t.id}/chats/${a.chat.id}/live`)).text).thread, /class="place-test"/, 'aussi dans le fil rafraichi')
 
-  // pilule 3D
-  assert.doesNotMatch(chat, /chip accent"[^>]*>Modifications 3D/)
-  assert.equal((await t.c.call('POST', `/projects/${t.id}/chats/${a.chat.id}/three-d`, { csrf: t.csrf, on: '1' })).res.status, 303)
-  chat = (await t.c.call('GET', `/projects/${t.id}/chats/${a.chat.id}`)).text
-  assert.match(chat, /chip accent"[^>]*>Modifications 3D/)
-  assert.match(chat, /Desactiver les modifications 3D/)
-
+  // l'utilisateur a retouche la place pendant son test : sa liberation commite ces retouches
+  t.places.saved.set('9100000003', place('retouche a la main'))
   const eid = (t.c.db.prepare('SELECT id FROM experiences WHERE place_id = 9100000003').get() as { id: number }).id
   assert.equal((await t.c.call('POST', `/projects/${t.id}/experiences/${eid}/lease/release`, { csrf: 'faux' })).res.status, 403)
   assert.equal((await t.c.call('POST', `/projects/${t.id}/experiences/${eid}/lease/release`, { csrf: t.csrf })).res.status, 303)
+  assert.ok(t.rg.log.includes(`commit ${t.repo} chat-${a.chat.id} <roblox!retouche a la main`))
   assert.equal(leaseOfChat(t.c.db, a.chat.id), undefined)
   assert.equal((await t.c.call('POST', `/projects/${t.id}/experiences/${eid}/lease/release`, { csrf: t.csrf })).res.status, 404)
 })

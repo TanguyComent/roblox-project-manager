@@ -1,5 +1,5 @@
 import { mkdirSync } from 'node:fs'
-import { resolve } from 'node:path'
+import { join, resolve } from 'node:path'
 
 const env = process.env
 
@@ -45,6 +45,13 @@ export const config = {
     maxModels: Number(env.MODELS_MAX_COUNT ?? 500),
     userQuota: Number(env.MODELS_QUOTA_MB ?? 1024) * 1048576,
   },
+  // RoGit (versionnage de la 3D des places, voir rogit.ts) : l'executable et le dossier de ses depots (un par emplacement de chaque projet).
+  rogit: {
+    bin: env.ROGIT_BIN || null,
+    workdir: resolve(env.ROGIT_WORKDIR ?? join(env.DATA_DIR ?? './data', 'rogit')),
+  },
+  // Lune (scripts Luau hors de Studio) : assemble le code construit par Rojo et la 3D de RoGit pour construire DEVELOP (voir place-build.ts).
+  lune: { bin: env.LUNE_BIN || 'lune' },
   get secureCookies() { return this.publicUrl.startsWith('https://') },
 }
 

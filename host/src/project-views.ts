@@ -173,11 +173,11 @@ function benchLease(b: BenchEntry | undefined, v: Viewer, projectId: number) {
   const l = b.lease
   if (!l) return { line: '<p class="lease muted small"><span class="chip">Available</span> Un agent peut la reserver.</p>', actions: '' }
   const chat = `<a href="/projects/${projectId}/chats/${l.chat_id}">${esc(l.chat_title)}</a>`
-  const from = `${l.source === 'template' ? 'Template.rbxl de sa branche' : 'DEVELOP'}${l.slot ? ` · emplacement ${esc(l.slot)}${l.target_place_id && l.target_place_id !== b.experience.place_id ? ` (place ${l.target_place_id})` : ''}` : ''}`
+  const from = `${l.source === 'rogit' ? `sa branche RoGit chat-${l.chat_id}` : l.source === 'template' ? 'Template.rbxl de sa branche' : 'DEVELOP'}${l.slot ? ` · emplacement ${esc(l.slot)}${l.target_place_id && l.target_place_id !== b.experience.place_id ? ` (place ${l.target_place_id})` : ''}` : ''}`
   const state = l.state === 'testing'
     ? `<span class="chip accent" title="L'IA a fini : la place est publiee pour que tu la testes. Seul ce chat peut la reprendre.">Testing</span>`
     : `<span class="chip" title="Une IA travaille sur cette place (Studio est ouvert sur son Worker)">Working</span>`
-  const line = `<p class="lease small">${state} ${chat}${l.three_d ? ' <span class="chip accent">Modifications 3D</span>' : ''} <span class="muted">· partie de ${from}</span></p>`
+  const line = `<p class="lease small">${state} ${chat} <span class="muted">· partie de ${from}</span></p>`
   const actions = l.state !== 'testing' ? '' : `<form method="post" action="/projects/${projectId}/experiences/${b.experience.id}/lease/release" class="inline" data-busy="Liberation…" data-publish-confirm="${esc(`Liberer « ${b.experience.label} » ? Elle redevient disponible pour n'importe quel agent : le chat « ${l.chat_title} » ne pourra plus y retourner.`)}">${csrfField(v.csrf)}<button class="ghost" type="submit">Liberer</button></form>`
   return { line, actions }
 }
@@ -254,16 +254,34 @@ function experienceSection(kind: ExperienceKind, items: Experience[], v: Viewer,
 }
 
 /** Emplacements du jeu (apercu du projet) : liste, etat de la tache git, ajout, retrait. */
-function slotsCard(p: Project, v: Viewer, slots: Slot[], error?: string) {
+/** RoGit (versionnage de la 3D) : installe sur le Host ? emplacements deja actives (null : le projet sans emplacements). */
+export interface RogitState { installed: boolean; active: (string | null)[] }
+
+/** Etat RoGit d'un emplacement, et le bouton qui l'active. */
+function rogitControl(p: Project, v: Viewer, r: RogitState, slot: string | null) {
+  if (!r.installed) return ''
+  if (r.active.includes(slot)) return '<span class="chip ok" title="La 3D de cet emplacement est versionnee par RoGit : chaque chat a sa branche, commitee a la liberation de sa place de test.">3D versionnee (RoGit)</span>'
+  const what = slot ? `l'emplacement « ${slot} »` : 'ce projet'
+  return `<form method="post" action="/projects/${p.id}/rogit" class="inline" data-busy="Activation…" data-publish-confirm="${esc(`Activer RoGit pour ${what} ? La place DEVELOP est telechargee, chaque objet 3D recoit un attribut RoGitId, puis elle est REPUBLIEE sur Roblox avec ces identifiants. Ferme d'abord tout Studio ouvert sur DEVELOP.`)}">${csrfField(v.csrf)}<input type="hidden" name="slot" value="${esc(slot ?? '')}"><button class="ghost" type="submit">Activer RoGit</button></form>`
+}
+
+/** Bouton « Construire DEVELOP » : le code de la branche principale + la 3D de RoGit main, publies sur DEVELOP (voir place-build.ts). */
+function buildControl(p: Project, v: Viewer, slot: string | null, label = 'Construire DEVELOP') {
+  if (!p.github_repo) return ''
+  const what = slot ? `de l'emplacement « ${slot} »` : 'du projet'
+  return `<form method="post" action="/projects/${p.id}/develop-build" class="inline" data-busy="Lancement…" data-publish-confirm="${esc(`Construire la place DEVELOP ${what} ? Un Worker compile le code de la branche principale, puis le Host l'assemble avec la 3D de RoGit main et PUBLIE le resultat sur DEVELOP. Ce qui a ete modifie a la main sur DEVELOP sans etre commite dans RoGit est ecrase. Ferme d'abord tout Studio ouvert sur DEVELOP.`)}">${csrfField(v.csrf)}<input type="hidden" name="slot" value="${esc(slot ?? '')}"><button class="ghost" type="submit" title="Code (branche principale) + 3D (RoGit main), publies sur DEVELOP">${esc(label)}</button></form>`
+}
+
+function slotsCard(p: Project, v: Viewer, slots: Slot[], rogit: RogitState, error?: string) {
   const state = (s: Slot) => s.status === 'creating' ? '<span class="chip">Creation dans le depot…</span>'
     : s.status === 'removing' ? '<span class="chip">Suppression du depot…</span>'
     : s.status === 'failed' ? '<span class="chip warn">Creation echouee</span>' : ''
   const rows = slots.map((s) => `
     <li class="slot">
-      <div class="row-main"><strong>${esc(s.name)}</strong><span class="muted small"><code>places/${esc(s.name)}</code> · port Rojo ${s.rojo_port}</span> ${state(s)}</div>
+      <div class="row-main"><strong>${esc(s.name)}</strong><span class="muted small"><code>places/${esc(s.name)}</code> · port Rojo ${s.rojo_port}</span> ${state(s)} ${s.status === 'ready' ? rogitControl(p, v, rogit, s.name) : ''}</div>
       ${s.error ? `<p class="small err-line">${esc(s.error)}</p>` : ''}
       <div class="exp-actions">${s.status === 'ready'
-        ? `<form method="post" action="/projects/${p.id}/slots/${s.id}/delete" class="inline" data-busy="Suppression…" data-publish-confirm="${esc(`Retirer l'emplacement « ${s.name} » ? Le dossier places/${s.name} sera supprime du depot (commit et push sur la branche principale).`)}">${csrfField(v.csrf)}<button class="ghost danger" type="submit">Retirer</button></form>`
+        ? `${buildControl(p, v, s.name)}<form method="post" action="/projects/${p.id}/slots/${s.id}/delete" class="inline" data-busy="Suppression…" data-publish-confirm="${esc(`Retirer l'emplacement « ${s.name} » ? Le dossier places/${s.name} sera supprime du depot (commit et push sur la branche principale).`)}">${csrfField(v.csrf)}<button class="ghost danger" type="submit">Retirer</button></form>`
         : s.status === 'failed' ? `<form method="post" action="/projects/${p.id}/slots/${s.id}/forget" class="inline">${csrfField(v.csrf)}<button class="ghost" type="submit">Oublier</button></form>` : ''}</div>
     </li>`).join('')
   const busy = slots.some((s) => s.status === 'creating' || s.status === 'removing')
@@ -272,7 +290,9 @@ function slotsCard(p: Project, v: Viewer, slots: Slot[], error?: string) {
   <h2>Emplacements du jeu</h2>
   <p class="muted">Les places du jeu (lobby, game, tutorial…). Ajouter un emplacement cree son dossier <code>places/&lt;nom&gt;</code> dans le depot avec le script du template, puis commite et pousse sur la branche principale.</p>
   ${alert(error)}
-  ${slots.length ? `<ul class="exps slots">${rows}</ul>` : '<p class="muted small empty-line">Aucun emplacement.</p>'}
+  ${slots.length ? `<ul class="exps slots">${rows}</ul>` : `<p class="muted small empty-line">Aucun emplacement : la place DEVELOP du projet sert de reference. ${rogitControl(p, v, rogit, null)} ${buildControl(p, v, null)}</p>`}
+  ${slots.filter((s) => s.status === 'ready').length > 1 ? `<p class="small">${buildControl(p, v, null, 'Construire DEVELOP pour tous les emplacements')}</p>` : ''}
+  ${rogit.installed ? '' : '<p class="muted small">RoGit n\'est pas installe sur le Host (<code>ROGIT_BIN</code>) : la 3D des places de test n\'est pas versionnee, et les agents ne peuvent pas en reserver.</p>'}
   ${p.github_repo ? `<form method="post" action="/projects/${p.id}/slots" class="add-exp inline-form" autocomplete="off">${csrfField(v.csrf)}
     <label>Nouvel emplacement <input type="text" name="name" maxlength="32" pattern="[A-Za-z][A-Za-z0-9_-]{0,31}" placeholder="lobby" required></label>
     <div class="actions"><button class="primary" type="submit">Ajouter</button></div>
@@ -280,7 +300,7 @@ function slotsCard(p: Project, v: Viewer, slots: Slot[], error?: string) {
 </section>`
 }
 
-export function projectPage(o: Viewer & { project: Project; accounts: AccountChoice[]; slots: Slot[]; error?: string; notice?: string; slotError?: string }) {
+export function projectPage(o: Viewer & { project: Project; accounts: AccountChoice[]; slots: Slot[]; rogit: RogitState; error?: string; notice?: string; slotError?: string }) {
   const p = o.project
   return appPage(p.name, o, 'projects', `
 <p class="crumbs"><a href="/projects">Projets</a> <span aria-hidden="true">/</span> ${esc(p.name)}</p>
@@ -308,7 +328,7 @@ ${projectTabs(p, 'overview')}
     </form>
   </details>
 </section>
-${slotsCard(p, o, o.slots, o.slotError)}
+${slotsCard(p, o, o.slots, o.rogit, o.slotError)}
 <section class="card danger-zone">
   <h2>Supprimer le projet</h2>
   <p class="muted">Retire le projet et ses experiences d'ici. Le depot GitHub et les experiences Roblox ne sont pas touches.</p>

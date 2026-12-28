@@ -5,6 +5,7 @@ import { aiHandlers } from './ai.ts'
 import { createStudioMcp, studioMcpCommand } from './studio-mcp.ts'
 import { libraryHandlers } from './library.ts'
 import { soundLibraryHandlers } from './sound-library.ts'
+import { placeBuildHandlers } from './place-build.ts'
 import { ToolServer } from './tools.ts'
 import { createGit, type RegistryView, type SweepResult } from './git.ts'
 import { detectCapabilities } from './capabilities.ts'
@@ -82,7 +83,7 @@ export function createAgent(o: { envPath?: string; version: string; info: Record
     workerName = null
     const gen = ++generation
     current = launch({
-      hostUrl: cfg.hostUrl, token: cfg.token, version: o.version, info: o.info, backoff: o.backoff, log, getCapabilities: announced, handlers: { ...gitInstance.handlers, ...aiInstance, ...accountHandlers({ claude: o.ai?.claude, codex: o.ai?.codex || undefined, onChange: () => current?.setCapabilities(announced()) }), ...libraryHandlers({ claude: o.ai?.claude, timeoutMs: o.ai?.timeoutMs, toolServer }), ...soundLibraryHandlers({ claude: o.ai?.claude, timeoutMs: o.ai?.timeoutMs, toolServer }) },
+      hostUrl: cfg.hostUrl, token: cfg.token, version: o.version, info: o.info, backoff: o.backoff, log, getCapabilities: announced, handlers: { ...gitInstance.handlers, ...aiInstance, ...accountHandlers({ claude: o.ai?.claude, codex: o.ai?.codex || undefined, onChange: () => current?.setCapabilities(announced()) }), ...placeBuildHandlers({ git: gitInstance }), ...libraryHandlers({ claude: o.ai?.claude, timeoutMs: o.ai?.timeoutMs, toolServer }), ...soundLibraryHandlers({ claude: o.ai?.claude, timeoutMs: o.ai?.timeoutMs, toolServer }) },
       onState: (s, d) => {
         if (gen !== generation) return // evenement d'une ancienne connexion
         state = s

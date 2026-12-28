@@ -34,6 +34,8 @@ import { soundLibraryRoutes } from './sound-library-routes.ts'
 import { vaultRoutes } from './vault-routes.ts'
 import { boardRoutes } from './board-routes.ts'
 import { leaseRoutes } from './lease-routes.ts'
+import { cliExec, createRogit, type Rogit } from './rogit.ts'
+import { luneSplice, type Splice } from './place-build.ts'
 import { previewRoutes } from './preview-routes.ts'
 import { workerRoutes } from './worker-routes.ts'
 import { WorkerHub } from './worker-hub.ts'
@@ -46,7 +48,7 @@ export type Env = { Variables: { auth: { session: Session; user: User; token: st
 
 // opts.githubFor : fabrique de client GitHub a partir du jeton d'un utilisateur (remplacable dans les tests).
 // opts.hub : concentrateur des Workers connectes (il doit etre rattache au serveur HTTP : hub.attach(server)).
-export function createApp(db: Db, opts: { githubFor?: GithubFactory; roblox?: RobloxClient; robloxFetch?: typeof fetch; hub?: WorkerHub; publishSleep?: (ms: number) => Promise<void>; meshy?: MeshyClient; meshyFetch?: typeof fetch; eleven?: ElevenLabsClient } = {}) {
+export function createApp(db: Db, opts: { githubFor?: GithubFactory; roblox?: RobloxClient; robloxFetch?: typeof fetch; hub?: WorkerHub; publishSleep?: (ms: number) => Promise<void>; rogit?: Rogit; splice?: Splice; meshy?: MeshyClient; meshyFetch?: typeof fetch; eleven?: ElevenLabsClient } = {}) {
   const app = new Hono<Env>()
   // Tentatives de connexion : par adresse IP (large) et par e-mail (strict, uniquement les echecs).
   const ipLimit = new RateLimiter(30, 15 * 60_000)
@@ -94,9 +96,10 @@ export function createApp(db: Db, opts: { githubFor?: GithubFactory; roblox?: Ro
   const generatedBody = bodyLimit({ maxSize: Math.ceil(MAX_PER_CALL * MAX_GENERATED_BYTES * 1.4) + 1048576, onError: (c) => c.json({ error: 'Images trop grosses.' }, 413) }) // jusqu'a 4 images en base64
   const importBody = bodyLimit({ maxSize: 1_300_000, onError: (c) => c.json({ error: 'Document trop gros.' }, 413) }) // 400 000 caracteres, en UTF-8
   const placeBody = bodyLimit({ maxSize: 150 * 1024 * 1024, onError: (c) => c.json({ error: 'Template.rbxl trop gros (150 Mo maximum).' }, 413) }) // un fichier de place, en binaire
+  const buildBody = bodyLimit({ maxSize: 200 * 1024 * 1024, onError: (c) => c.json({ error: 'Place du code trop grosse (140 Mo maximum).' }, 413) }) // un fichier de place en base64
   const drawingBody = bodyLimit({ maxSize: 8 * 1024 * 1024, onError: (c) => c.json({ error: 'Dessin trop charge : continue dans un nouveau dessin.' }, 413) })
   const uploadBody = bodyLimit({ maxSize: config.attach.maxFile + 64 * 1024, onError: (c) => c.json({ error: `Fichier trop gros (${Math.round(config.attach.maxFile / 1048576)} Mo maximum).` }, 413) })
-  app.use('*', (c, next) => (/^\/projects\/\d+\/chats\/\d+\/messages$/.test(c.req.path) ? chatBody(c, next) : /^\/projects\/\d+\/chats\/\d+\/attachments$/.test(c.req.path) ? uploadBody(c, next) : c.req.path === '/models/upload' ? modelBody(c, next) : c.req.path === '/api/worker/models' ? workerModelBody(c, next) : c.req.path === '/api/worker/models/animations' ? workerAnimBody(c, next) : c.req.path === '/api/worker/generated-images' && c.req.method === 'POST' ? generatedBody(c, next) : c.req.path === '/library/upload-zip' ? zipBody(c, next) : c.req.path === '/library/upload' ? libraryBody(c, next) : c.req.path === '/sounds/upload' ? soundBody(c, next) : c.req.path === '/sounds/upload-zip' ? soundZipBody(c, next) : c.req.path === '/api/worker/previews' ? previewBody(c, next) : c.req.path === '/api/worker/place-lease' ? placeBody(c, next) : /^\/projects\/\d+\/context\/import$/.test(c.req.path) ? importBody(c, next) : /^\/projects\/\d+\/boards\/\d+\/upload$/.test(c.req.path) ? uploadBody(c, next) : /^\/projects\/\d+\/boards\/\d+\/drawing$/.test(c.req.path) ? drawingBody(c, next) : /^\/projects\/\d+\/boards\/\d+\/(create|update|paste)$/.test(c.req.path) ? chatBody(c, next) : smallBody(c, next)))
+  app.use('*', (c, next) => (/^\/projects\/\d+\/chats\/\d+\/messages$/.test(c.req.path) ? chatBody(c, next) : /^\/projects\/\d+\/chats\/\d+\/attachments$/.test(c.req.path) ? uploadBody(c, next) : c.req.path === '/models/upload' ? modelBody(c, next) : c.req.path === '/api/worker/models' ? workerModelBody(c, next) : c.req.path === '/api/worker/models/animations' ? workerAnimBody(c, next) : c.req.path === '/api/worker/generated-images' && c.req.method === 'POST' ? generatedBody(c, next) : c.req.path === '/library/upload-zip' ? zipBody(c, next) : c.req.path === '/library/upload' ? libraryBody(c, next) : c.req.path === '/sounds/upload' ? soundBody(c, next) : c.req.path === '/sounds/upload-zip' ? soundZipBody(c, next) : c.req.path === '/api/worker/previews' ? previewBody(c, next) : c.req.path === '/api/worker/place-lease' ? placeBody(c, next) : c.req.path === '/api/worker/develop-build' ? buildBody(c, next) : /^\/projects\/\d+\/context\/import$/.test(c.req.path) ? importBody(c, next) : /^\/projects\/\d+\/boards\/\d+\/upload$/.test(c.req.path) ? uploadBody(c, next) : /^\/projects\/\d+\/boards\/\d+\/drawing$/.test(c.req.path) ? drawingBody(c, next) : /^\/projects\/\d+\/boards\/\d+\/(create|update|paste)$/.test(c.req.path) ? chatBody(c, next) : smallBody(c, next)))
 
   // --- controle d'origine : toute requete qui modifie l'etat doit venir de ce site ----------------------------------------------
   app.use('*', async (c, next) => {
@@ -203,10 +206,12 @@ export function createApp(db: Db, opts: { githubFor?: GithubFactory; roblox?: Ro
   githubRoutes(app, shared)
   robloxRoutes(app, shared)
   aiAccountRoutes(app, shared)
+  const rogit = opts.rogit ?? createRogit(config.rogit.bin ? cliExec(config.rogit.bin, config.rogit.workdir) : null, config.rogit.bin, config.rogit.workdir)
   const publishOpts = opts.publishSleep ? { sleep: opts.publishSleep } : undefined
-  projectRoutes(app, shared)
+  const splice = opts.splice ?? luneSplice(config.lune.bin)
+  projectRoutes(app, { ...shared, rogit, publishOpts })
   workerRoutes(app, { db, hub, html, form, csrfOk, requireFull: shared.requireFull })
-  chatRoutes(app, { db, hub, html, form, csrfOk, requireFull: shared.requireFull, githubFor })
+  chatRoutes(app, { db, hub, html, form, csrfOk, requireFull: shared.requireFull, githubFor, roblox, rogit })
   modelsRoutes(app, { db, roblox, html, form, csrfOk, requireFull: shared.requireFull })
   generatedRoutes(app, { db, form, csrfOk, requireFull: shared.requireFull })
   meshyRoutes(app, { db, hub, roblox, meshy: opts.meshy ?? createMeshyClient({ fetchImpl: opts.meshyFetch }), html, form, csrfOk, requireFull: shared.requireFull })
@@ -217,7 +222,7 @@ export function createApp(db: Db, opts: { githubFor?: GithubFactory; roblox?: Ro
   libraryRoutes(app, { db, hub, roblox, html, form, csrfOk, requireFull: shared.requireFull })
   previewRoutes(app, { db })
   attachmentRoutes(app, { db, roblox })
-  leaseRoutes(app, { db, roblox, publishOpts: opts.publishSleep ? { sleep: opts.publishSleep } : undefined })
+  leaseRoutes(app, { db, roblox, rogit, publishOpts, splice })
 
   // Connexion --------------------------------------------------------------------------------------------------------------------
   app.get('/login', (c) => {

@@ -80,7 +80,7 @@ export function chatTools(s: ChatToolsState): ToolDef[] {
     name: 'project',
     description: "Acces au projet (depot GitHub) de ce chat. action « read » : prepare une copie en LECTURE SEULE de la branche principale (tu y lis le code et l'UI existants ; ne la modifie jamais, elle est restauree apres ton tour). "
       + "action « open_branch » : cree la branche de travail de ce chat et son dossier, ou ouvre celle qui existe deja ; c'est la qu'on modifie le vrai projet (commit et push automatiques). A appeler SANS demander la permission des que l'utilisateur te demande de coder ou de modifier quelque chose dans le projet. "
-      + "action « sync_main » : fusionne la branche principale a jour DANS ta branche (jamais l'inverse). En cas de conflits, la fusion reste en cours : corrige chaque fichier liste (retire les marqueurs <<<<<<< ======= >>>>>>>), puis git -C \"<dossier>\" add -A et git -C \"<dossier>\" commit --no-edit. Une fusion laissee avec des conflits est annulee a la fin du tour.",
+      + "action « sync_main » : fusionne la branche principale a jour DANS ta branche (jamais l'inverse ; le code seulement : la 3D se fusionne avec test_place rogit_merge). En cas de conflits, la fusion reste en cours : corrige chaque fichier liste (retire les marqueurs <<<<<<< ======= >>>>>>>), puis git -C \"<dossier>\" add -A et git -C \"<dossier>\" commit --no-edit. Une fusion laissee avec des conflits est annulee a la fin du tour.",
     inputSchema: { type: 'object', properties: { action: { type: 'string', enum: ['read', 'open_branch', 'sync_main'] } }, required: ['action'] },
     async run(args): Promise<ToolResult> {
       if (!s.project) return text("Ce projet n'a pas de depot GitHub : tu ne disposes que de l'atelier.", true)

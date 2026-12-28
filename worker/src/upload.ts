@@ -225,7 +225,7 @@ export function hostBoardApi(hostUrl: string, token: string, jobId: number, fetc
   }
 }
 
-/** Places de test (outil test_place) : reservation (avec le Template.rbxl de la branche en corps binaire, ou rien), etat 3D, liberation. */
+/** Places de test (outil test_place) : reservation (le Host y publie la branche RoGit du chat), liberation (le Host la commite), 3D dans RoGit. */
 export function hostPlacesApi(hostUrl: string, token: string, jobId: number, fetchImpl: typeof fetch = fetch): import('./place-tools.ts').PlacesApi {
   const withJob = (path: string) => { const u = new URL(path, hostUrl); u.searchParams.set('jobId', String(jobId)); return u }
   const fail = async (res: Response) => {
@@ -233,26 +233,22 @@ export function hostPlacesApi(hostUrl: string, token: string, jobId: number, fet
     return new Error(typeof body.error === 'string' ? body.error : `refuse par le Host (${res.status})`)
   }
   return {
-    async lease(template, slot) {
-      // la publication sur Roblox peut prendre un moment (telechargement de DEVELOP, envoi, traitement)
+    async lease(slot) {
+      // la publication sur Roblox peut prendre un moment (telechargement de DEVELOP, export RoGit, envoi, traitement)
       const url = withJob('/api/worker/place-lease')
       if (slot) url.searchParams.set('slot', slot)
-      const res = await fetchImpl(url, {
-        method: 'POST', headers: { 'Content-Type': 'application/octet-stream', Authorization: `Bearer ${token}` }, body: template ? new Uint8Array(template) : new Uint8Array(0), signal: AbortSignal.timeout(600_000),
-      })
+      const res = await fetchImpl(url, { method: 'POST', headers: { Authorization: `Bearer ${token}` }, signal: AbortSignal.timeout(600_000) })
       if (!res.ok) throw await fail(res)
       return (await res.json()) as Record<string, unknown>
     },
-    async snapshot() {
-      const res = await fetchImpl(withJob('/api/worker/place-snapshot'), { headers: { Authorization: `Bearer ${token}` }, signal: AbortSignal.timeout(600_000) })
-      if (res.status === 204 || res.status === 404) return null // pas de modifications 3D, ou pas de place louee
-      if (!res.ok) throw await fail(res)
-      const slot = res.headers.get('x-slot')
-      return { data: Buffer.from(await res.arrayBuffer()), slot: slot && /^[A-Za-z][A-Za-z0-9_-]{0,31}$/.test(slot) ? slot : null }
-    },
-    // en test, le Host publie la place (et attend que Roblox voie Studio ferme) : jusqu'a quelques minutes
+    // le Host telecharge la place, la commite dans RoGit et, en test, la publie (en attendant que Roblox voie Studio ferme) : jusqu'a quelques minutes
     release: (state) => hostJson(new URL('/api/worker/place-release', hostUrl), token, { method: 'POST', body: { jobId, state }, timeoutMs: 600_000 }, fetchImpl),
-    async mark3d() { await hostJson(new URL('/api/worker/place-3d', hostUrl), token, { method: 'POST', body: { jobId }, timeoutMs: 30_000 }, fetchImpl) },
+    // le Host telecharge DEVELOP, exporte la 3D de RoGit, assemble, publie (en attendant qu'un Studio tout juste ferme soit vu comme tel) : quelques minutes
+    async developBuild(b) {
+      const r = await hostJson(new URL('/api/worker/develop-build', hostUrl), token, { method: 'POST', body: { jobId, slot: b.slot ?? '', commit: b.commit, branch: b.branch, projectJson: b.projectJson, code: b.code.toString('base64') }, timeoutMs: 900_000 }, fetchImpl)
+      return { ok: r.ok === true, message: typeof r.message === 'string' ? r.message : undefined, error: typeof r.error === 'string' ? r.error : undefined, version: typeof r.version === 'string' ? r.version : null }
+    },
+    rogit: (action, slot, resolutions) => hostJson(new URL('/api/worker/rogit', hostUrl), token, { method: 'POST', body: { jobId, action, slot: slot ?? '', ...(resolutions ? { resolutions } : {}) }, timeoutMs: 600_000 }, fetchImpl),
     async developPropose(p) {
       const r = await hostJson(new URL('/api/worker/develop-propose', hostUrl), token, { method: 'POST', body: { jobId, ...p }, timeoutMs: 30_000 }, fetchImpl)
       if (typeof r.id !== 'number') throw new Error('reponse inattendue du Host')

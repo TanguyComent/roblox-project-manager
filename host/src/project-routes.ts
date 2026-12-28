@@ -11,6 +11,9 @@ import {
 import { resolvePlace } from './place-choice.ts'
 import { publishLastSaved } from './place-publish.ts'
 import { listBenches, releaseTestingBench } from './place-leases.ts'
+import { activateRogit, commitTestingPlace, rogitIgnore, rogitRepos, rojoProjectPath, type RogitCtx } from './place-rogit.ts'
+import { repoName, type Rogit } from './rogit.ts'
+import { buildableSlots, buildPayload } from './place-build.ts'
 import { checkGroupAccess, getAccount, listAccounts, listAuthorizedGroups, listKnownPlaces, manageableGroups, ownerKey, usableKey, type RobloxAccount } from './roblox-accounts.ts'
 import type { RobloxClient } from './roblox.ts'
 import { SlotError, addSlot, forgetSlot, getSlot, listSlots, placeSlots, setPlaceSlot, setSlotJob, syncSlots } from './slots.ts'
@@ -26,6 +29,8 @@ interface Ctx {
   githubFor: GithubFactory
   roblox: RobloxClient
   hub: WorkerHub
+  rogit: Rogit
+  publishOpts?: RogitCtx['publishOpts']
   html: (c: Context, body: string, status?: Status) => Response
   form: (c: Context) => Promise<{ s: (k: string) => string }>
   csrfOk: (c: Context, given: string) => boolean
@@ -37,7 +42,7 @@ const GROUP_UNVERIFIED = "Projet cree. L'acces du compte au groupe n'a pas pu et
 const NOTICES: Record<string, string> = {
   slotadding: 'Emplacement enregistre : son dossier est en cours de creation dans le depot par un Worker.', slotremoving: "Suppression de l'emplacement en cours dans le depot.", slotforgotten: 'Emplacement oublie.', slotlinked: 'Association enregistree.',
   created: 'Projet cree.', updated: 'Projet mis a jour.', added: 'Experience ajoutee.', placechanged: 'Place mise a jour.', removed: 'Experience retiree.', deleted: 'Projet supprime.',
-  leasereleased: 'Place de test liberee : elle est de nouveau disponible.',
+  leasereleased: 'Place de test liberee (son etat est commite sur la branche RoGit du chat) : elle est de nouveau disponible.',
   publishing: "Publication envoyee a Roblox, encore en cours de traitement : verifie l'historique des versions de la place dans quelques instants.",
 }
 /** Message apres « Publish last saved » : ?n=published&p=<place>&v=<version> (valeurs verifiees : chiffres seulement). */
@@ -45,7 +50,7 @@ const publishedNotice = (place: string | undefined, version: string | undefined)
   `Derniere version sauvegardee publiee${/^\d{1,20}$/.test(place ?? '') ? ` sur la place ${place}` : ''}${/^\d{1,12}$/.test(version ?? '') ? ` (version ${version})` : ''}.`
 
 export function projectRoutes(app: Hono<Env>, ctx: Ctx) {
-  const { db, githubFor, roblox, hub, html, form, csrfOk, requireFull } = ctx
+  const { db, githubFor, roblox, hub, rogit, html, form, csrfOk, requireFull } = ctx
 
   // Garde commune : session complete + jeton CSRF (pour les POST) + projet appartenant a l'utilisateur.
   const guard = async (c: Context, opts: { post?: boolean; project?: boolean } = {}) => {
@@ -192,8 +197,11 @@ export function projectRoutes(app: Hono<Env>, ctx: Ctx) {
   const notice = (c: Context) => (c.req.query('n') === 'published' ? publishedNotice(c.req.query('p'), c.req.query('v')) : NOTICES[c.req.query('n') ?? ''])
   const detail = async (c: Context, a: Auth, project: Project, extra: { error?: string; slotError?: string; notice?: string } = {}, status: Status = 200) => {
     syncSlots(db, project.id)
+    const slots = listSlots(db, project.id)
+    const repos = await rogitRepos(rogit)
+    const rogitState = { installed: !!rogit.bin, active: [...(slots.length ? slots.map((s) => s.name) : [null])].filter((s) => repos.has(repoName(project.id, s))) }
     return html(c, projectPage({
-      ...viewer(a), project, accounts: await robloxChoices(a.user.id), slots: listSlots(db, project.id),
+      ...viewer(a), project, accounts: await robloxChoices(a.user.id), slots, rogit: rogitState,
       notice: extra.notice ?? notice(c), error: extra.error ?? takeWarning(project.id), slotError: extra.slotError,
     }), status)
   }
@@ -297,6 +305,52 @@ export function projectRoutes(app: Hono<Env>, ctx: Ctx) {
     return c.redirect(`/projects/${project!.id}?n=slotremoving#slots`, 303)
   })
 
+  // Activation de RoGit pour un emplacement (ou pour le projet sans emplacements) : voir activateRogit (DEVELOP republiee avec ses identifiants).
+  app.post('/projects/:id{[0-9]+}/rogit', async (c) => {
+    const g = await guard(c, { post: true, project: true })
+    if ('res' in g) return g.res
+    const { a, f, project } = g
+    syncSlots(db, project!.id)
+    const slots = listSlots(db, project!.id).filter((s) => s.status === 'ready')
+    const raw = f.s('slot').trim()
+    const slot = raw ? slots.find((s) => s.name === raw)?.name : null
+    if (slot === undefined || (!raw && slots.length)) return detail(c, a, project!, { slotError: 'Emplacement introuvable.' }, 404)
+    // le .rogitignore exclut ce que Rojo gere : lu dans le fichier projet de l'emplacement, sur la branche principale du depot GitHub
+    let rojo: { path: string; json: string } | null = null
+    if (project!.github_repo) {
+      const token = getToken(db, a.user.id)
+      if (!token) return detail(c, a, project!, { slotError: "Connecte ton compte GitHub (page Compte) : RoGit doit lire le fichier projet Rojo de l'emplacement pour exclure ce que Rojo gere." }, 409)
+      const path = rojoProjectPath(slot)
+      try {
+        const json = await githubFor(token).getFile(project!.github_repo, path)
+        if (json !== null) { JSON.parse(json); rojo = { path, json } }
+      } catch (e) {
+        const why = e instanceof GithubError ? e.message : e instanceof SyntaxError ? `${path} n'est pas du JSON valide` : 'GitHub ne repond pas'
+        return detail(c, a, project!, { slotError: `Lecture du fichier projet Rojo impossible (${why}) : rien n'a ete change.` }, 502)
+      }
+    }
+    const r = await activateRogit({ db, roblox, rogit, publishOpts: ctx.publishOpts }, a.user.id, project!, slot, rogitIgnore(rojo))
+    if (!r.ok) return detail(c, a, project!, { slotError: r.error }, 409)
+    return detail(c, a, project!, { notice: r.message })
+  })
+
+  // Construction de DEVELOP (code de la branche principale + 3D de RoGit main), pour un emplacement ou pour tous : une tache « place.build » sur un
+  // Worker (compilation + rojo build), qui renvoie le code au Host pour l'assemblage et la publication (voir place-build.ts).
+  app.post('/projects/:id{[0-9]+}/develop-build', async (c) => {
+    const g = await guard(c, { post: true, project: true })
+    if ('res' in g) return g.res
+    const { a, f, project } = g
+    if (!project!.github_repo) return detail(c, a, project!, { slotError: "Ce projet n'a pas de depot GitHub : pas de code a construire." }, 400)
+    syncSlots(db, project!.id)
+    const { slots, skipped } = buildableSlots(db, project!)
+    const raw = f.s('slot').trim()
+    const chosen = raw ? slots.filter((s) => s === raw) : slots
+    if (!chosen.length) return detail(c, a, project!, { slotError: raw ? `L'emplacement ${raw} n'a pas de place DEVELOP associee (onglet Experiences, experience Dev).` : "Aucune place DEVELOP a construire : ajoute l'experience Dev du projet (onglet Experiences) et associe ses places aux emplacements." }, 409)
+    const jobId = hub.enqueue(a.user.id, 'place.build', buildPayload(project!, chosen, 'Construction demandee depuis la page du projet'), { requires: ['git'] })
+    const what = chosen.map((s) => s ?? 'DEVELOP').join(', ')
+    return detail(c, a, project!, { notice: `Construction de DEVELOP lancee (${what}) : tache n°${jobId}, suivie sur la page des taches.${!raw && skipped.length ? ` Ignore(s), sans place DEVELOP associee : ${skipped.join(', ')}.` : ''}${hub.hasCapable(a.user.id, ['git']) ? '' : ' Aucun Worker avec git n\'est connecte : elle partira a sa connexion.'}` })
+  })
+
   // Une creation echouee : rien n'a ete pousse, on oublie simplement l'emplacement.
   app.post('/projects/:id{[0-9]+}/slots/:sid{[0-9]+}/forget', async (c) => {
     const g = await guard(c, { post: true, project: true })
@@ -390,7 +444,16 @@ export function projectRoutes(app: Hono<Env>, ctx: Ctx) {
     const g = await guard(c, { post: true, project: true })
     if ('res' in g) return g.res
     const { a, project } = g
-    if (!releaseTestingBench(db, project!.id, Number(c.req.param('eid')))) return expPage(c, a, project!, { experienceError: "Cette place n'est pas en test." }, 404)
+    const eid = Number(c.req.param('eid'))
+    // ce que l'utilisateur a pu changer a la main pendant son test est commite sur la branche RoGit du chat avant que la place ne soit rendue
+    const bench = listBenches(db, project!.id).find((x) => x.experience.id === eid)
+    const l = bench?.lease
+    if (l) {
+      try { await commitTestingPlace({ db, roblox, rogit }, a.user.id, project!, { ...l, experience: bench.experience }, l.chat_title) } catch (e) {
+        return expPage(c, a, project!, { experienceError: `La place n'est pas liberee : commit RoGit de son etat impossible (${e instanceof Error ? e.message : 'erreur'}).` }, 502)
+      }
+    }
+    if (!releaseTestingBench(db, project!.id, eid)) return expPage(c, a, project!, { experienceError: "Cette place n'est pas en test." }, 404)
     return c.redirect(`/projects/${project!.id}/experiences?n=leasereleased`, 303)
   })
 

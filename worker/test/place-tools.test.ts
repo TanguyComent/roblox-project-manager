@@ -1,27 +1,32 @@
 import assert from 'node:assert/strict'
-import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
+import { mkdtempSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
-import { TEMPLATE_FILE, placeTools, type PlacesApi } from '../src/place-tools.ts'
+import { placeTools, type PlacesApi } from '../src/place-tools.ts'
 import { createStudio, studioUrl, type Studio } from '../src/studio.ts'
 import { describeCheck, developCheckCode, parseCheck } from '../src/develop.ts'
 
-const place = (tag: string) => Buffer.concat([Buffer.from('<roblox!'), Buffer.from(tag)])
-const LEASED = { placeId: '9100000003', universeId: '3828411582', label: 'Bench 1', source: 'develop', status: 'published' }
+const LEASED = { placeId: '9100000003', universeId: '3828411582', label: 'Bench 1', source: 'rogit', status: 'published', branch: 'chat-5', branchCreated: true }
 
-function setup(o: { open?: boolean; snapshot?: Buffer | null; snapshotSlot?: string; leaseStatus?: string; publishFails?: boolean; studioFails?: boolean; alsoOpen?: number; orphans?: number; stuck?: number; sync?: { bridge: string; serveFails?: boolean; compileErrors?: string[]; serverVersion?: string }; develop?: { check?: string[]; save?: string; applyRefused?: string; openFails?: string } } = {}) {
+function setup(o: { open?: boolean; commit?: 'created' | 'same' | 'fails'; merge?: Record<string, unknown>; leaseStatus?: string; branchCreated?: boolean; publishFails?: boolean; studioFails?: boolean; alsoOpen?: number; orphans?: number; stuck?: number; sync?: { bridge: string; serveFails?: boolean; compileErrors?: string[]; serverVersion?: string }; develop?: { check?: string[]; save?: string; applyRefused?: string; openFails?: string } } = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'rpm-places-'))
   const calls: string[] = []
-  const sent: (Buffer | null)[] = []
+  const sent: unknown[] = []
   const api: PlacesApi = {
-    async lease(t, slot) { calls.push(slot ? `lease ${slot}` : 'lease'); sent.push(t); return { ...LEASED, source: t ? 'template' : 'develop', status: o.leaseStatus ?? 'published' } },
-    async snapshot() { calls.push('snapshot'); return o.snapshot ? { data: o.snapshot, slot: o.snapshotSlot ?? null } : null },
+    async lease(slot) { calls.push(slot ? `lease ${slot}` : 'lease'); return { ...LEASED, branchCreated: o.branchCreated ?? true, status: o.leaseStatus ?? 'published' } },
     async release(state) {
       calls.push(`release ${state}`)
-      return { released: { label: 'Bench 1', placeId: '9100000003' }, state, ...(state === 'testing' ? (o.publishFails ? { published: false, error: 'Server is busy' } : { published: true, version: '12' }) : {}) }
+      const released = { label: 'Bench 1', placeId: '9100000003' }
+      if (o.commit === 'fails') return { released, state: 'kept', published: false, rogit: { error: 'disque plein' }, error: 'Commit RoGit impossible : disque plein' }
+      const rogit = { branch: 'chat-5', commit: 'abcdef0123456789', created: o.commit !== 'same', text: '2 ajouts' }
+      return { released, state, rogit, ...(state === 'testing' ? (o.publishFails ? { published: false, error: 'Server is busy' } : { published: true, version: '12' }) : {}) }
     },
-    async mark3d() { calls.push('mark3d') },
+    async rogit(action, slot, resolutions) {
+      calls.push(`rogit ${action}${slot ? ` ${slot}` : ''}`); sent.push(resolutions ?? null)
+      if (action === 'status') return { repo: 'p1-lobby', branch: 'chat-5', exists: true, behind: 1, behindCommits: [{ commit: '1234567890', message: 'Pont' }], commits: [], diffFromMain: '3 ajouts' }
+      return o.merge ?? { status: 'merged', branch: 'chat-5', commit: 'fedcba9876543210', text: '1 ajout' }
+    },
     async developPropose(p) { calls.push(`propose ${p.title} ${p.slot ?? '-'}`); return { id: 7 } },
     async developApply(id) {
       calls.push(`apply ${id}`)
@@ -66,21 +71,18 @@ function setup(o: { open?: boolean; snapshot?: Buffer | null; snapshotSlot?: str
   return { dir, calls, sent, run, places }
 }
 
-test('lease : DEVELOP ou Template.rbxl de la branche, Studio ouvert sur la place (une seule fois)', async () => {
+test('lease : branche RoGit du chat (creee depuis main ou existante), Studio ouvert sur la place (une seule fois)', async () => {
   const t = setup()
   const r = await t.run({ action: 'lease' })
-  assert.equal(t.sent[0], null)
-  assert.match(r.text, /« Bench 1 » reservee, partie de la place DEVELOP/)
+  assert.match(r.text, /« Bench 1 » reservee, partie de ta nouvelle branche RoGit chat-5, creee depuis main/)
+  assert.match(r.text, /La liberation commite la 3D de la place/)
   assert.match(r.text, /Studio est ouvert et PRET sur cette place/)
   assert.equal(t.places.instance(), 'inst-1')
   assert.deepEqual(t.calls, ['lease', 'studio open 9100000003 3828411582'])
   await t.run({ action: 'lease' })
   assert.equal(t.calls.filter((c) => c.startsWith('studio open')).length, 1, 'deja ouvert pendant ce tour')
 
-  const u = setup()
-  writeFileSync(join(u.dir, TEMPLATE_FILE), place('decor'))
-  assert.match((await u.run({ action: 'lease' })).text, /partie de ton Template\.rbxl/)
-  assert.deepEqual(u.sent[0], place('decor'))
+  assert.match((await setup({ branchCreated: false }).run({ action: 'lease' })).text, /partie de ta branche RoGit chat-5 \(ta 3D, telle que commitee/)
   assert.match((await setup({ leaseStatus: 'resumed' }).run({ action: 'lease' })).text, /Tu reprends ta place en test/)
 })
 
@@ -88,32 +90,30 @@ test('release : Studio ferme d\'office, puis place rendue ou mise en test (publi
   const t = setup()
   await t.run({ action: 'lease' })
   const r = await t.run({ action: 'release' })
-  assert.deepEqual(t.calls.slice(2), ['save inst-1', 'snapshot', 'studio close 9100000003', 'release available'], 'sauvegarde d office, avant tout')
-  assert.match(r.text, /liberee : elle est de nouveau disponible\.\nPlace sauvegardee \(version 31\)\.\nStudio ferme/)
+  assert.deepEqual(t.calls.slice(2), ['save inst-1', 'studio close 9100000003', 'release available'], 'sauvegarde d office, avant tout')
+  assert.match(r.text, /liberee : elle est de nouveau disponible\.\nPlace sauvegardee \(version 31\)\.\nStudio ferme[\s\S]*3D commitee dans RoGit sur ta branche chat-5 \(commit abcdef01 : 2 ajouts\)/)
 
   const u = setup()
   await u.run({ action: 'lease' })
   const r2 = await u.run({ action: 'release', test: true })
-  assert.deepEqual(u.calls.slice(2), ['save inst-1', 'snapshot', 'studio close 9100000003', 'release testing'])
+  assert.deepEqual(u.calls.slice(2), ['save inst-1', 'studio close 9100000003', 'release testing'])
   assert.match(r2.text, /mise en TEST : sa derniere sauvegarde est publiee \(version 12\)/)
   const v = setup({ publishFails: true })
   await v.run({ action: 'lease' })
   assert.match((await v.run({ action: 'release', test: true })).text, /publication a echoue : Server is busy/)
 })
 
-test('release d\'un chat 3D : Template.rbxl ecrit ; sans branche ouverte, rien n\'est ferme ni libere', async () => {
-  const t = setup({ snapshot: place('etat 3D') })
+test('release : rien de nouveau a commiter ; commit RoGit impossible, la place reste au chat', async () => {
+  const t = setup({ commit: 'same' })
   await t.run({ action: 'lease' })
-  const r = await t.run({ action: 'release' })
-  assert.deepEqual(readFileSync(join(t.dir, TEMPLATE_FILE)), place('etat 3D'))
-  assert.match(r.text, /Etat 3D de la place ecrit dans .*Template\.rbxl/)
+  assert.match((await t.run({ action: 'release' })).text, /RoGit : rien de nouveau a commiter sur chat-5/)
 
-  const u = setup({ open: false, snapshot: place('etat 3D') })
+  const u = setup({ commit: 'fails' })
   await u.run({ action: 'lease' })
-  const r2 = await u.run({ action: 'release' })
-  assert.equal(r2.error, true)
-  assert.match(r2.text, /open_branch/)
-  assert.deepEqual(u.calls.slice(2), ['save inst-1', 'snapshot'], 'Studio reste ouvert, la place reste en travail')
+  const r = await u.run({ action: 'release' })
+  assert.equal(r.error, true)
+  assert.match(r.text, /Commit RoGit impossible : disque plein\. Studio est ferme ; la place de test .* RESTE A TOI/)
+  assert.equal(u.places.instance(), null, 'Studio est ferme')
 })
 
 test('fin de tour : une place encore en travail est liberee ; rien a faire sinon', async () => {
@@ -122,14 +122,14 @@ test('fin de tour : une place encore en travail est liberee ; rien a faire sinon
   assert.deepEqual(t.calls, [])
   await t.run({ action: 'lease' })
   await t.places.finish()
-  assert.deepEqual(t.calls.slice(2), ['save inst-1', 'snapshot', 'studio close 9100000003', 'release available'])
+  assert.deepEqual(t.calls.slice(2), ['save inst-1', 'studio close 9100000003', 'release available'])
   await t.places.finish()
-  assert.equal(t.calls.length, 6, 'deja liberee')
+  assert.equal(t.calls.length, 5, 'deja liberee')
   // fin de tour : une sauvegarde impossible n'empeche pas la liberation (la place ne doit pas rester en travail)
   const busy = setup({ develop: { save: 'Busy' } })
   await busy.run({ action: 'lease' })
   await busy.places.finish()
-  assert.deepEqual(busy.calls.slice(2), ['save inst-1', 'snapshot', 'studio close 9100000003', 'release available'])
+  assert.deepEqual(busy.calls.slice(2), ['save inst-1', 'studio close 9100000003', 'release available'])
 
   const u = setup()
   await u.run({ action: 'lease' })
@@ -138,10 +138,21 @@ test('fin de tour : une place encore en travail est liberee ; rien a faire sinon
   assert.equal(u.calls.filter((c) => c.startsWith('release')).length, 1, 'une place en test n\'est pas rendue en fin de tour')
 })
 
-test('mark_3d et action inconnue', async () => {
+test('rogit_status et rogit_merge : etat de la branche, fusion, conflits rendus a l\'IA ; action inconnue', async () => {
   const t = setup()
-  assert.match((await t.run({ action: 'mark_3d' })).text, /Modifications 3D/)
-  assert.deepEqual(t.calls, ['mark3d'])
+  const st = await t.run({ action: 'rogit_status', place: 'lobby' })
+  assert.match(st.text, /Branche RoGit chat-5 \(depot p1-lobby\)[\s\S]*Difference avec main : 3 ajouts[\s\S]*main \(DEVELOP\) a 1 commit\(s\)[\s\S]*- 12345678 Pont/)
+  const m = await t.run({ action: 'rogit_merge', place: 'lobby', resolutions: { 'c-0123abcd': { pick: 'theirs' } } })
+  assert.match(m.text, /DEVELOP \(main\) fusionne dans ta branche chat-5 : commit fedcba98 \(1 ajout\)/)
+  assert.deepEqual(t.calls, ['rogit status lobby', 'rogit merge lobby'])
+  assert.deepEqual(t.sent[1], { 'c-0123abcd': { pick: 'theirs' } })
+
+  const c = setup({ merge: { status: 'conflicts', unknown: ['c-ffffffff'], conflicts: [{ id: 'c-0123abcd', kind: 'property', path: 'Workspace/Maison/Mur', class: 'Part', field: 'Color', base: { Color3: [1, 0, 0] }, ours: { Color3: [0, 1, 0] }, theirs: { Color3: [0, 0, 1] } }] } })
+  const r = await c.run({ action: 'rogit_merge' })
+  assert.equal(r.error, true)
+  assert.match(r.text, /Fusion ANNULEE \(rien n'a change\) : 1 conflit\(s\)[\s\S]*Resolutions ignorees \(aucun conflit de ce nom\) : c-ffffffff[\s\S]*- c-0123abcd \[property\] Workspace\/Maison\/Mur \(Part\) · Color : base=\{"Color3":\[1,0,0\]\} · ours \(ta branche\)=\{"Color3":\[0,1,0\]\} · theirs \(DEVELOP\)=\{"Color3":\[0,0,1\]\}/)
+  assert.match((await setup({ merge: { status: 'up-to-date', branch: 'chat-5', commit: 'x' } }).run({ action: 'rogit_merge' })).text, /deja tout ce que DEVELOP/)
+  assert.equal((await t.run({ action: 'rogit_merge', place: '../x' })).error, true)
   assert.equal((await t.run({ action: 'autre' })).error, true)
 })
 
@@ -173,7 +184,7 @@ test('sync : lease ouvre la branche si besoin, lance rojo serve et connecte Stud
   assert.deepEqual(t.calls, ['lease', 'studio open 9100000003 3828411582', 'open branch', 'serve branche', 'luau inst-1 connect 34999'])
   assert.match(r.text, /Rojo est CONNECTE : le code de ta branche \(default\.project\.json\)/)
   await t.run({ action: 'release' })
-  assert.deepEqual(t.calls.slice(5), ['save inst-1', 'snapshot', 'studio close 9100000003', 'serve stop', 'release available'])
+  assert.deepEqual(t.calls.slice(5), ['save inst-1', 'studio close 9100000003', 'serve stop', 'release available'])
 })
 
 test('sync : echecs signales sans annuler la reservation ; action sync pour relancer', async () => {
@@ -193,19 +204,15 @@ test('sync : echecs signales sans annuler la reservation ; action sync pour rela
 })
 
 
-test('emplacement : compilation de places/<emplacement> puis rojo serve de son projet ; Template.rbxl dans son dossier', async () => {
-  const t = setup({ snapshot: place('etat 3D lobby'), snapshotSlot: 'lobby', sync: { bridge: CONNECTED } })
-  const { mkdirSync, existsSync } = await import('node:fs')
+test('emplacement : compilation de places/<emplacement> puis rojo serve de son projet', async () => {
+  const t = setup({ sync: { bridge: CONNECTED } })
+  const { mkdirSync } = await import('node:fs')
   mkdirSync(join(t.dir, 'places', 'lobby'), { recursive: true })
-  writeFileSync(join(t.dir, 'places', 'lobby', TEMPLATE_FILE), place('decor lobby'))
   const r = await t.run({ action: 'lease', place: 'lobby' })
-  assert.deepEqual(t.sent[0], place('decor lobby'), 'le Template.rbxl de l\'emplacement')
   assert.deepEqual(t.calls, ['lease lobby', 'studio open 9100000003 3828411582', 'compile lobby', 'serve branche places/lobby/lobby.project.json', 'luau inst-1 connect 34999'])
   assert.match(r.text, /Rojo est CONNECTE : le code de ta branche \(places\/lobby\/lobby\.project\.json\)[\s\S]*Compilation sans erreur/)
   await t.run({ action: 'release' })
-  assert.deepEqual(t.calls.slice(5), ['save inst-1', 'snapshot', 'studio close 9100000003', 'compile stop', 'serve stop', 'release available'])
-  assert.deepEqual(readFileSync(join(t.dir, 'places', 'lobby', TEMPLATE_FILE)), place('etat 3D lobby'))
-  assert.ok(!existsSync(join(t.dir, TEMPLATE_FILE)), 'rien a la racine')
+  assert.deepEqual(t.calls.slice(5), ['save inst-1', 'studio close 9100000003', 'compile stop', 'serve stop', 'release available'])
 })
 
 test('emplacement : erreurs de compilation remontees ; dossier absent de la branche ; nom refuse', async () => {
@@ -224,11 +231,11 @@ test("release : Studio toujours ouvert apres la fermeture, rien n'est publie ni 
   const r = await t.run({ action: 'release', test: true })
   assert.equal(r.error, true)
   assert.match(r.text, /Studio est TOUJOURS OUVERT sur la place 9100000003.* La place n'est PAS liberee/)
-  assert.deepEqual(t.calls.slice(2), ['save inst-1', 'snapshot', 'studio close 9100000003'], "ni publication, ni liberation")
+  assert.deepEqual(t.calls.slice(2), ['save inst-1', 'studio close 9100000003'], "ni publication, ni liberation")
   assert.equal(t.places.instance(), 'inst-1', 'la place reste en travail')
   const again = await t.run({ action: 'release', test: true })
   assert.equal(again.error, false)
-  assert.deepEqual(t.calls.slice(5), ['save inst-1', 'snapshot', 'studio close 9100000003', 'release testing'])
+  assert.deepEqual(t.calls.slice(4), ['save inst-1', 'studio close 9100000003', 'release testing'])
 })
 
 test("release : sauvegarde impossible (mode Play, Studio occupe...), rien n'est ferme, publie ni libere", async () => {
@@ -270,62 +277,6 @@ test('sync : versions de Rojo differentes (serveur de la branche / plugin), dit 
   assert.match(r.text, /rojo = "rojo-rbx\/rojo@7\.7\.1"/)
   const u = setup({ sync: { bridge: JSON.stringify({ status: 'Error', port: '34999', error: 'refused' }) } })
   assert.match((await u.run({ action: 'lease' })).text, /Sync Rojo NON connecte \(etat Error : refused\).*Reessaie/)
-})
-
-test('develop_propose : repete sur la place de test (enveloppe de verification) puis propose ; refuse sans place ou si le script deborde la 3D', async () => {
-  const none = setup()
-  const r0 = await none.run({ action: 'develop_propose', title: 'Pont', script: 'x()' })
-  assert.ok(r0.error)
-  assert.match(r0.text, /reserve-la/)
-  assert.deepEqual(none.calls, [])
-
-  const t = setup()
-  await t.run({ action: 'lease' })
-  const r = await t.run({ action: 'develop_propose', title: '  Pont   sur la riviere ', script: 'local p = Instance.new("Part")' })
-  assert.equal(r.error, false)
-  assert.match(r.text, /Changement DEVELOP n°7 PROPOSE/)
-  assert.deepEqual(t.calls.slice(2), ['luau inst-1 develop', 'propose Pont sur la riviere -'])
-
-  const bad = setup({ develop: { check: ['{"ok":false,"violations":["script ajoute : Workspace.Porte.Script"],"changed":1,"ms":3}'] } })
-  await bad.run({ action: 'lease' })
-  const rb = await bad.run({ action: 'develop_propose', title: 'Porte', script: 'x()' })
-  assert.ok(rb.error)
-  assert.match(rb.text, /ne fait pas que de la 3D :\n- script ajoute : Workspace\.Porte\.Script/)
-  assert.ok(!bad.calls.some((c) => c.startsWith('propose')), "rien n'est envoye au Host")
-})
-
-test('develop_apply : DEVELOP ouvert en exclusif, script valide execute, sauvegarde, Studio ferme, compte rendu', async () => {
-  const t = setup()
-  const r = await t.run({ action: 'develop_apply', patch: 7 })
-  assert.equal(r.error, false, r.text)
-  assert.match(r.text, /APPLIQUE sur DEVELOP, place 9100000001/)
-  assert.match(r.text, /version 31/)
-  assert.deepEqual(t.calls, ['apply 7', 'studio open 9100000001 3828411582 exclusive', 'luau inst-1 develop', 'save inst-1', 'studio close 9100000001', 'done 7 ok v31'])
-  assert.equal(t.places.instance(), null, "l'IA n'a jamais la main sur DEVELOP")
-})
-
-test('develop_apply : script qui echoue ou deborde -> ferme SANS sauvegarder ; DEVELOP deja ouvert -> rien lance, reste valide', async () => {
-  const bad = setup({ develop: { check: ['{"ok":false,"error":"Workspace.Pont is not a valid member","violations":[],"changed":0,"ms":1}'] } })
-  const r = await bad.run({ action: 'develop_apply', patch: 7 })
-  assert.ok(r.error)
-  assert.match(r.text, /DEVELOP n'a PAS ete modifie/)
-  assert.ok(!bad.calls.some((c) => c.startsWith('save')))
-  assert.deepEqual(bad.calls.slice(-2), ['studio close 9100000001', 'done 7 failed'])
-
-  const busy = setup({ develop: { openFails: 'la place 9100000001 est deja ouverte dans un autre Studio' } })
-  const rb = await busy.run({ action: 'develop_apply', patch: 7 })
-  assert.ok(rb.error)
-  assert.match(rb.text, /reste valide/)
-  assert.deepEqual(busy.calls, ['apply 7', 'studio open 9100000001 3828411582 exclusive', 'done 7 retry'])
-
-  const unsaved = setup({ develop: { save: 'NeedsUserAction' } })
-  assert.match((await unsaved.run({ action: 'develop_apply', patch: 7 })).text, /SAUVEGARDE de DEVELOP a echoue \(NeedsUserAction/)
-  assert.deepEqual(unsaved.calls.slice(-2), ['studio close 9100000001', 'done 7 failed'])
-
-  const refused = setup({ develop: { applyRefused: "n'est pas encore valide par l'utilisateur" } })
-  const rr = await refused.run({ action: 'develop_apply', patch: 7 })
-  assert.ok(rr.error)
-  assert.deepEqual(refused.calls, ['apply 7'], "sans validation, Studio ne s'ouvre meme pas")
 })
 
 test('enveloppe Luau : le script est insere dans une fonction protegee ; lecture du compte rendu', () => {

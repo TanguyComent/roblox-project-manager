@@ -6,6 +6,9 @@ import type { PlaceOperation, RobloxClient } from '../src/roblox.ts'
 import { FIRST_ROJO_PORT, listSlots, placeForSlot, slotNameProblem } from '../src/slots.ts'
 import { createWorker, markJobRunning } from '../src/workers.ts'
 import { fakeRoblox } from './fake-roblox.ts'
+import { fakeRogit } from './fake-rogit.ts'
+import { fakeGithub } from './fake-github.ts'
+import { saveConnection } from '../src/github-connection.ts'
 import { ORIGIN, client, csrfOf, registerAndEnable } from './helpers.ts'
 import { connectRoblox } from './roblox-helpers.ts'
 
@@ -22,7 +25,14 @@ async function setup() {
     async getPlaceOperation(): Promise<PlaceOperation> { return { done: true, version: '2', published: true, error: null } },
     async listUniversePlaces(u) { return u === UNIVERSE ? [1, 2, 3, 4, 5].map((n) => ({ placeId: `910000000${n}`, name: n === 1 ? 'Steal Treasure' : `Salle ${n}` })) : [] },
   }
-  const c = client({ roblox: { ...rb.client, ...places }, publishSleep: async () => {} })
+  const rg = fakeRogit()
+  // fichier projet Rojo de l'emplacement lobby (game n'en a pas)
+  const lobbyProject = JSON.stringify({ name: 'lobby', tree: { $className: 'DataModel',
+    ReplicatedStorage: { $className: 'ReplicatedStorage', Shared: { $className: 'Folder', $path: 'out/shared' }, rbxts_include: { $path: 'include', node_modules: { $className: 'Folder' } } },
+    StarterPlayer: { $className: 'StarterPlayer', StarterPlayerScripts: { $className: 'StarterPlayerScripts', Client: { $className: 'Folder', $path: 'out/client' } } },
+    Workspace: { $className: 'Workspace', $properties: { Gravity: 100 } } } })
+  const gh = fakeGithub({ repos: [{ full_name: 'acme/steal-treasure', default_branch: 'main', branches: ['main'] }], files: { 'acme/steal-treasure:places/lobby/lobby.project.json': lobbyProject } })
+  const c = client({ roblox: { ...rb.client, ...places }, publishSleep: async () => {}, rogit: rg.rogit, githubFor: gh.githubFor })
   await registerAndEnable(c)
   const csrf = csrfOf((await c.call('GET', '/projects')).text)
   await connectRoblox(c)
@@ -31,9 +41,10 @@ async function setup() {
   const id = Number(/\/projects\/(\d+)/.exec(created.res.headers.get('location')!)![1])
   c.db.prepare("UPDATE projects SET github_repo = 'acme/steal-treasure' WHERE id = ?").run(id)
   const userId = (c.db.prepare('SELECT id FROM users').get() as { id: number }).id
+  saveConnection(c.db, userId, 'acme', 'ghp_slots_token')
   const jobs = () => c.db.prepare("SELECT id, kind, payload_json, status FROM jobs WHERE kind = 'git.slot' ORDER BY id").all() as { id: number; kind: string; payload_json: string; status: string }[]
   const finish = (jobId: number, ok: boolean, error = 'push refuse') => c.db.prepare('UPDATE jobs SET status = ?, error = ? WHERE id = ?').run(ok ? 'succeeded' : 'failed', ok ? null : error, jobId)
-  return { c, csrf, id, userId, log, jobs, finish }
+  return { c, csrf, id, userId, log, rg, jobs, finish }
 }
 
 test("noms d'emplacements : ceux du dossier places/<nom>, sans ceux du template", () => {
@@ -136,7 +147,7 @@ test('onglet Experiences : places de chaque univers, association a un emplacemen
   assert.equal((await t.c.call('POST', `/projects/${t.id}/experiences/${dev}/places/9100000002`, { csrf: 'faux', slot: '' })).res.status, 403)
 })
 
-test("reservation par emplacement : place DEVELOP de l'emplacement publiee sur la place du banc associee (sinon sa place de depart)", async () => {
+test("reservation par emplacement : depot RoGit de l'emplacement (active a part), exporte sur la base de DEVELOP de l'emplacement, publie sur la place du banc associee", async () => {
   const t = await withSlots(['lobby', 'game'])
   await t.addExp('dev', '9100000001')
   await t.addExp('bench', '9100000003')
@@ -151,30 +162,46 @@ test("reservation par emplacement : place DEVELOP de l'emplacement publiee sur l
   const job = t.c.hub.enqueue(t.userId, 'ai.chat', { chatId: chat.id }, { requires: [] })
   addExchange(t.c.db, chat.id, 'go', job)
   markJobRunning(t.c.db, job, w.id)
-  const lease = (slot?: string) => t.c.app.request(`${ORIGIN}/api/worker/place-lease?jobId=${job}${slot ? `&slot=${slot}` : ''}`, { method: 'POST', headers: { authorization: `Bearer ${w.token}`, 'content-type': 'application/octet-stream' }, body: new Uint8Array(0) })
+  const lease = (slot?: string) => t.c.app.request(`${ORIGIN}/api/worker/place-lease?jobId=${job}${slot ? `&slot=${slot}` : ''}`, { method: 'POST', headers: { authorization: `Bearer ${w.token}` } })
   const json = async (r: Response) => (await r.json()) as Record<string, unknown>
 
   const none = await lease()
   assert.equal(none.status, 400)
-  assert.match(String((await json(none)).error), /Precise l'emplacement a tester \(place\) : game, lobby/)
+  assert.match(String((await json(none)).error), /Precise l'emplacement \(place\) : game, lobby/)
   assert.match(String((await json(await lease('tutorial'))).error), /Emplacement inconnu : « tutorial »/)
-  const noDev = await lease('game')
-  assert.equal(noDev.status, 409)
-  assert.match(String((await json(noDev)).error), /Aucune place DEVELOP n'est associee a l'emplacement game/)
+  const off = await lease('lobby')
+  assert.equal(off.status, 409)
+  assert.match(String((await json(off)).error), /La 3D de l'emplacement lobby n'est pas encore versionnee/)
+  // activation par emplacement, depuis la page du projet : chaque emplacement a son propre depot
+  let page = (await t.c.call('GET', `/projects/${t.id}`)).text
+  assert.equal(page.match(/>Activer RoGit</g)?.length, 2, 'un bouton par emplacement')
+  const noDev = await t.c.call('POST', `/projects/${t.id}/rogit`, { csrf: t.csrf, slot: 'game' })
+  assert.match(noDev.text, /Aucune place DEVELOP n&#39;est associee a l&#39;emplacement game/)
+  const act = await t.c.call('POST', `/projects/${t.id}/rogit`, { csrf: t.csrf, slot: 'lobby' })
+  assert.equal(act.res.status, 200)
+  assert.match(act.text, /3 dossier\(s\) gere\(s\) par Rojo exclu\(s\) du versionnage \(ReplicatedStorage\/Shared, ReplicatedStorage\/rbxts_include, StarterPlayer\/StarterPlayerScripts\/Client\)/)
+  // .rogitignore ecrit avant le premier commit : regles par defaut + une exclusion par noeud Rojo avec $path
+  const ign = t.rg.ignores.get(`p${t.id}-lobby`)!
+  assert.ok(t.rg.log.indexOf(`ignore p${t.id}-lobby`) < t.rg.log.indexOf(`init p${t.id}-lobby`))
+  for (const rule of ['class:LuaSourceContainer', 'Workspace/Camera', 'ReplicatedStorage/Shared/**', 'ReplicatedStorage/rbxts_include/**', 'StarterPlayer/StarterPlayerScripts/Client/**']) assert.ok(ign.split('\n').includes(rule), rule)
+  assert.ok(!/^Workspace\/\*\*|^StarterPlayer\/StarterPlayerScripts\/\*\*/m.test(ign), 'les noeuds sans $path ne sont pas exclus')
+  page = (await t.c.call('GET', `/projects/${t.id}`)).text
+  assert.equal(page.match(/>Activer RoGit</g)?.length, 1, 'lobby est actif, game ne l\'est pas')
+  assert.match(page, /3D versionnee \(RoGit\)/)
+  t.log.length = 0
 
   const r = await json(await lease('lobby'))
-  assert.deepEqual([r.placeId, r.slot, r.label, r.source], ['9100000004', 'lobby', 'Bench 1', 'develop'])
-  assert.deepEqual(t.log, ['download 9100000002', 'publish 9100000004'], 'DEVELOP lobby -> banc lobby')
+  assert.deepEqual([r.placeId, r.slot, r.label, r.source, r.branch], ['9100000004', 'lobby', 'Bench 1', 'rogit', `chat-${chat.id}`])
+  assert.deepEqual(t.log, ['download 9100000002', 'publish 9100000004'], 'DEVELOP lobby (base) -> branche RoGit -> banc lobby')
+  assert.ok(t.rg.log.includes(`export p${t.id}-lobby chat-${chat.id}`), 'le depot de l\'emplacement')
   assert.deepEqual([leaseOfChat(t.c.db, chat.id)!.slot, leaseOfChat(t.c.db, chat.id)!.target_place_id], ['lobby', 9100000004])
   assert.equal((await lease('game')).status, 409, 'une place a la fois par chat')
 
-  // l'etat 3D et la mise en test visent la place de l'emplacement
-  t.c.db.prepare('UPDATE chats SET three_d = 1 WHERE id = ?').run(chat.id)
-  const snap = await t.c.app.request(`${ORIGIN}/api/worker/place-snapshot?jobId=${job}`, { headers: { authorization: `Bearer ${w.token}` } })
-  assert.deepEqual([snap.headers.get('x-place-id'), snap.headers.get('x-slot')], ['9100000004', 'lobby'])
-  const page = (await t.c.call('GET', `/projects/${t.id}/experiences`)).text
+  // le commit et la mise en test visent la place de l'emplacement
+  page = (await t.c.call('GET', `/projects/${t.id}/experiences`)).text
   assert.match(page, /emplacement lobby \(place 9100000004\)/)
   const rel = await json(await t.c.app.request(`${ORIGIN}/api/worker/place-release`, { method: 'POST', headers: { authorization: `Bearer ${w.token}`, 'content-type': 'application/json' }, body: JSON.stringify({ jobId: job, state: 'testing' }) }))
   assert.deepEqual(rel.released, { label: 'Bench 1', placeId: '9100000004', slot: 'lobby' })
   assert.deepEqual(t.log.slice(-2), ['download 9100000004', 'publish 9100000004'])
+  assert.ok(t.rg.log.some((l) => l.startsWith(`commit p${t.id}-lobby chat-${chat.id} `)))
 })

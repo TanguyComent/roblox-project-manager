@@ -53,7 +53,7 @@
     try {
       const r = await fetch(url, { method: 'POST', body: new URLSearchParams({ csrf, ...params }), headers: { Accept: 'application/json' }, credentials: 'same-origin' })
       const j = await r.json().catch(() => ({}))
-      return r.ok ? { ok: true, j } : { ok: false, error: j.error || 'Action impossible.' }
+      return r.ok ? { ok: true, j } : { ok: false, error: j.error || 'Action impossible.', j }
     } catch { return { ok: false, error: 'Connexion impossible : reessaie.' } }
   }
 
@@ -970,7 +970,9 @@
 
   // --- « Merger dans main » : apercu (commits, fichiers, blocages), case « Squash » cochee par defaut, puis fusion par GitHub ---
   const SYNC_PROMPT = "Synchronise ta branche avec la branche principale (outil project, action sync_main), resous les conflits eventuels, verifie que tout compile toujours, puis commite."
+  const SYNC_3D_PROMPT = "Recupere la 3D de DEVELOP dans ta branche RoGit : pour chaque emplacement concerne, test_place(action=\"rogit_status\") puis test_place(action=\"rogit_merge\") (main -> ta branche), sans place de test reservee pour cet emplacement, et resous les conflits eventuels."
   let mergeDlg = null
+  let mergeSeq = 0 // l'apercu demande en dernier : la reponse d'un apercu precedent (autre chat) est ignoree
   const mergeDialog = () => {
     if (mergeDlg) return mergeDlg
     mergeDlg = mk('dialog', 'merge-modal')
@@ -988,10 +990,11 @@
     const pane = panes.get(leaf.uid)
     if (!pane) return
     const chatBase = pane.el.dataset.base
+    const seq = ++mergeSeq
     const dlg = mergeDialog()
     const box = dlg.querySelector('.modal-content')
     box.textContent = ''
-    box.append(mk('h2', '', 'Merger dans main'), mk('p', 'muted', 'Lecture de la branche sur GitHub…'))
+    box.append(mk('h2', '', 'Merger dans main'), mk('p', 'muted', 'Lecture du code (GitHub) et de la 3D (RoGit)…'))
     box.firstChild.id = 'merge-title'
     if (!dlg.open) dlg.showModal()
     let p
@@ -999,80 +1002,131 @@
       const r = await fetch(chatBase + '/merge', { headers: { Accept: 'application/json' }, credentials: 'same-origin', cache: 'no-store' })
       p = await r.json()
       if (!r.ok) throw new Error(p.error || '')
-    } catch (e) { box.lastChild.textContent = 'Apercu impossible' + (e && e.message ? ' : ' + e.message : '.'); return }
+      if (seq !== mergeSeq) return
+    } catch (e) { if (seq !== mergeSeq) return; box.lastChild.textContent = 'Apercu impossible' + (e && e.message ? ' : ' + e.message : '.'); return }
     renderMerge(leaf, pane, chatBase, box, p)
   }
   function renderMerge(leaf, pane, chatBase, box, p) {
     const base = p.base || 'main'
+    const t3 = p.threeD || { active: false, slots: [], blockers: [], behindBlocker: false, branch: '' }
+    const has3d = t3.slots.length > 0
     box.textContent = ''
     const h = mk('h2', '', 'Merger dans ' + base)
     h.id = 'merge-title'
     box.append(h)
-    const lead = mk('p', 'muted')
-    lead.append(mk('code', '', p.branch), document.createTextNode(` → ${base} : ${p.ahead} commit${p.ahead > 1 ? 's' : ''}, ${p.files.length} fichier${p.files.length > 1 ? 's' : ''}`))
-    box.append(lead)
-    for (const b of p.blockers) { const a = mk('p', 'alert error', b); a.setAttribute('role', 'alert'); box.append(a) }
-    for (const w of p.warnings) box.append(mk('p', 'alert warn', w))
-    if (p.commits.length) {
-      const d = mk('details', 'merge-list')
-      d.open = p.commits.length <= 8
-      d.append(mk('summary', '', `Commits (${p.commits.length})`))
-      const ul = mk('ul')
-      for (const c of p.commits) { const li = mk('li'); li.append(mk('code', '', c.sha.slice(0, 7)), document.createTextNode(' ' + c.message.split('\n')[0])); ul.append(li) }
-      d.append(ul)
-      box.append(d)
+    if (p.place) box.append(mk('p', p.place.uncommitted ? 'alert warn' : 'muted small', p.place.uncommitted ? `La derniere 3D de la place de test « ${p.place.label} » n'a pas pu etre commitee dans RoGit : la place restera au chat apres la fusion.` : `La place de test « ${p.place.label} » sera liberee apres la fusion. La 3D fusionnee est celle de RoGit : ce qui a ete change a la main sur la place n'en fait pas partie.`))
+    // une case par partie : cochee s'il y a quelque chose a fusionner, sinon decochee et grisee
+    const part = (title, available, emptyNote) => {
+      const sec = mk('section', 'merge-part' + (available ? '' : ' empty'))
+      const label = mk('label', 'merge-check')
+      const box_ = mk('input')
+      box_.type = 'checkbox'
+      box_.checked = available
+      box_.disabled = !available
+      label.append(box_, mk('strong', '', title))
+      sec.append(label)
+      if (!available) sec.append(mk('p', 'muted small', emptyNote))
+      return { sec, input: box_ }
     }
-    if (p.files.length) {
+    const list = (title, items, open, render) => {
       const d = mk('details', 'merge-list')
-      d.open = p.files.length <= 12
-      d.append(mk('summary', '', `Fichiers (${p.files.length})`))
+      d.open = open
+      d.append(mk('summary', '', `${title} (${items.length})`))
       const ul = mk('ul')
-      const tag = { added: 'ajoute', removed: 'supprime', modified: 'modifie', renamed: 'renomme' }
-      for (const f of p.files) {
-        const li = mk('li')
-        li.append(mk('code', '', f.name), mk('span', 'muted small', ` ${tag[f.status] || f.status} · +${f.additions} −${f.deletions}`))
-        ul.append(li)
+      for (const it of items) { const li = mk('li'); render(li, it); ul.append(li) }
+      d.append(ul)
+      return d
+    }
+
+    // --- code (branche git, pull request GitHub) ---
+    const codeNote = p.codeChanges ? '' : (p.blockers[0] || `La branche n'apporte aucun changement de code a ${base}.`)
+    const code = part('Merge code changes', !!p.codeChanges, codeNote)
+    const codeBlock = mk('div', 'merge-detail')
+    if (p.codeChanges) {
+      const lead = mk('p', 'muted')
+      lead.append(mk('code', '', p.branch), document.createTextNode(` → ${base} : ${p.ahead} commit${p.ahead > 1 ? 's' : ''}, ${p.files.length} fichier${p.files.length > 1 ? 's' : ''}`))
+      codeBlock.append(lead)
+      for (const w of p.warnings) codeBlock.append(mk('p', 'alert warn', w))
+      if (p.commits.length) codeBlock.append(list('Commits', p.commits, p.commits.length <= 8, (li, c) => li.append(mk('code', '', c.sha.slice(0, 7)), document.createTextNode(' ' + c.message.split('\n')[0]))))
+      if (p.files.length) {
+        const tag = { added: 'ajoute', removed: 'supprime', modified: 'modifie', renamed: 'renomme' }
+        codeBlock.append(list('Fichiers', p.files, p.files.length <= 12, (li, f) => li.append(mk('code', '', f.name), mk('span', 'muted small', ` ${tag[f.status] || f.status} · +${f.additions} −${f.deletions}`))))
       }
-      d.append(ul)
-      box.append(d)
+      const label = mk('label', 'merge-squash')
+      const squash = mk('input')
+      squash.type = 'checkbox'
+      squash.checked = true
+      label.append(squash, mk('span', '', 'Squash'), mk('span', 'muted small', ' (un seul commit dans ' + base + ' ; decoche pour garder chaque commit de la branche)'))
+      codeBlock.append(label)
+      code.squash = squash
+      code.sec.append(codeBlock)
     }
+    box.append(code.sec)
+
+    // --- 3D (branche RoGit du chat -> main, par emplacement) ---
+    const note3d = !t3.active ? "RoGit n'est actif pour aucun emplacement de ce projet (page du projet)." : t3.blockers[0] && !has3d ? t3.blockers[0] : "La branche RoGit du chat n'apporte aucune 3D a DEVELOP."
+    const d3 = part('Merge 3D changes', has3d, note3d)
+    if (has3d) {
+      const blk = mk('div', 'merge-detail')
+      for (const s of t3.slots) {
+        const lead = mk('p', 'muted')
+        lead.append(mk('code', '', t3.branch), document.createTextNode(` → main${s.slot ? ' (' + s.slot + ')' : ''} : ${s.ahead} commit${s.ahead > 1 ? 's' : ''}, ${s.diff}`))
+        blk.append(lead)
+        if (s.commits.length) blk.append(list('Commits RoGit' + (s.slot ? ' · ' + s.slot : ''), s.commits, s.commits.length <= 6, (li, c) => li.append(mk('code', '', c.commit.slice(0, 8)), document.createTextNode(' ' + c.message.split('\n')[0]))))
+      }
+      d3.sec.append(blk)
+    }
+    box.append(d3.sec)
+
+    const alerts = mk('div', 'merge-alerts')
     const err = mk('p', 'alert error')
     err.hidden = true
     err.setAttribute('role', 'alert')
-    const actions = mk('div', 'merge-actions')
-    const label = mk('label', 'merge-squash')
-    const squash = mk('input')
-    squash.type = 'checkbox'
-    squash.checked = true
-    label.append(squash, mk('span', '', 'Squash'), mk('span', 'muted small', ' (un seul commit dans ' + base + ' ; decoche pour garder chaque commit de la branche)'))
     const go = mk('button', 'primary', 'Merger dans ' + base)
     go.type = 'button'
-    go.disabled = p.blockers.length > 0 || !p.headSha
     const cancel = mk('button', 'ghost', 'Annuler')
     cancel.type = 'button'
     cancel.addEventListener('click', () => mergeDlg.close())
+    const sync = mk('button', '', "Demander a l'IA de se synchroniser")
+    sync.type = 'button'
     const buttons = mk('div', 'merge-buttons')
-    if (p.behindBlocker) {
-      const sync = mk('button', '', "Demander a l'IA de se synchroniser")
-      sync.type = 'button'
-      sync.addEventListener('click', async () => {
-        sync.disabled = true
-        const sel = (n) => { const x = pane.el.querySelector(`.composer select[name="${n}"]`); return x ? x.value : '' }
-        const r = await postParams(chatBase + '/messages', { prompt: SYNC_PROMPT, model: sel('model'), effort: sel('effort') })
-        if (!r.ok) { err.textContent = r.error; err.hidden = false; sync.disabled = false; return }
-        mergeDlg.close()
-        pane.poll()
-      })
-      buttons.append(sync)
+    buttons.append(sync, cancel, go)
+    const actions = mk('div', 'merge-actions')
+    actions.append(buttons)
+    box.append(alerts, err, actions)
+
+    // blocages des parties cochees seulement ; le bouton de synchronisation demande a l'IA ce qui manque (code et/ou 3D)
+    const refresh = () => {
+      alerts.textContent = ''
+      const blockers = [...(code.input.checked ? p.blockers : []), ...(d3.input.checked ? t3.blockers : [])]
+      for (const b of blockers) { const a = mk('p', 'alert error', b); a.setAttribute('role', 'alert'); alerts.append(a) }
+      if (code.squash) code.squash.disabled = !code.input.checked
+      go.disabled = blockers.length > 0 || (!code.input.checked && !d3.input.checked) || (code.input.checked && !p.headSha)
+      sync.hidden = !((code.input.checked && p.behindBlocker) || (d3.input.checked && t3.behindBlocker))
     }
-    buttons.append(cancel, go)
-    actions.append(label, buttons)
-    box.append(err, actions)
+    code.input.addEventListener('change', refresh)
+    d3.input.addEventListener('change', refresh)
+    refresh()
+
+    sync.addEventListener('click', async () => {
+      sync.disabled = true
+      const parts = []
+      if (code.input.checked && p.behindBlocker) parts.push(SYNC_PROMPT)
+      if (d3.input.checked && t3.behindBlocker) parts.push(SYNC_3D_PROMPT)
+      const sel = (n) => { const x = pane.el.querySelector(`.composer select[name="${n}"]`); return x ? x.value : '' }
+      const r = await postParams(chatBase + '/messages', { prompt: parts.join('\n'), provider: sel('provider'), model: sel('model'), effort: sel('effort') })
+      if (!r.ok) { err.textContent = r.error; err.hidden = false; sync.disabled = false; return }
+      mergeDlg.close()
+      pane.poll()
+    })
+
     go.addEventListener('click', async () => {
       go.disabled = true
       go.textContent = 'Fusion en cours…'
       err.hidden = true
-      const r = await postParams(chatBase + '/merge', { sha: p.headSha, squash: squash.checked ? '1' : '0' })
+      const params = { code: code.input.checked ? '1' : '0', threeD: d3.input.checked ? '1' : '0' }
+      if (code.input.checked) Object.assign(params, { sha: p.headSha, squash: code.squash && code.squash.checked ? '1' : '0' })
+      const r = await postParams(chatBase + '/merge', params)
       if (!r.ok) {
         err.textContent = r.error
         err.hidden = false
@@ -1081,16 +1135,31 @@
         return
       }
       box.textContent = ''
-      const done = mk('h2', '', 'Branche fusionnee')
+      const done = mk('h2', '', 'Fusion terminee')
       done.id = 'merge-title'
-      const ok = mk('p', 'alert ok')
-      const link = mk('a', '', 'PR #' + r.j.pr.number)
-      link.href = r.j.pr.url
-      link.target = '_blank'
-      link.rel = 'noopener'
-      ok.append(document.createTextNode(`${r.j.branch} est dans ${base} (${r.j.method === 'squash' ? 'squash' : 'merge commit'}) : `), link)
-      box.append(done, ok)
-      if (r.j.method === 'squash') box.append(mk('p', 'muted small', "La prochaine modification demandee a l'IA partira d'une nouvelle branche, a jour avec " + base + '.'))
+      box.append(done)
+      if (r.j.code) {
+        const ok = mk('p', 'alert ok')
+        const link = mk('a', '', 'PR #' + r.j.pr.number)
+        link.href = r.j.pr.url
+        link.target = '_blank'
+        link.rel = 'noopener'
+        ok.append(document.createTextNode(`Code : ${r.j.branch} est dans ${base} (${r.j.method === 'squash' ? 'squash' : 'merge commit'}) : `), link)
+        box.append(ok)
+      }
+      if (r.j.threeD) for (const s of r.j.threeD.slots) box.append(mk('p', 'alert ok', `3D${s.slot ? ' de ' + s.slot : ''} : fusionnee dans main RoGit (commit ${s.commit.slice(0, 8)} · ${s.text}).`))
+      if (r.j.threeDError) { const a = mk('p', 'alert error', 'Le code est fusionne, mais pas la 3D : ' + r.j.threeDError); a.setAttribute('role', 'alert'); box.append(a) }
+      if (r.j.place) {
+        box.append(mk('p', 'muted small', `Place de test « ${r.j.place.label} » ${r.j.place.released ? 'liberee' : 'gardee par le chat'}.`))
+      }
+      if (r.j.build) {
+        const b = mk('p', 'muted small', `Construction de DEVELOP lancee (${r.j.build.slots.join(', ')}) : le code de ${base} et la 3D de RoGit main seront publies sur DEVELOP. `)
+        const jl = mk('a', '', 'Tache n°' + r.j.build.jobId)
+        jl.href = '/jobs/' + r.j.build.jobId
+        b.append(jl)
+        box.append(b)
+      }
+      if (r.j.code && r.j.method === 'squash') box.append(mk('p', 'muted small', "La prochaine modification demandee a l'IA partira d'une nouvelle branche, a jour avec " + base + '.'))
       pane.poll()
       refreshSidebar()
     })
@@ -1152,7 +1221,6 @@
     if (d) d.removeAttribute('open')
     if (act === 'delete') { leaf.chat = null; await mountLeaf(leaf); markSidebar(); syncUrl(); save() }
     else if (act === 'rename') pane.setTitle(r.j.title)
-    else if (act === 'three-d') await mountLeaf(leaf) // la pilule et le menu changent : le volet est recharge
     else if (act === 'mode-choice') await mountLeaf(leaf) // le mode (pastille, liste du composeur) change et la reponse est lancee
     else if (act === 'develop') {
       // changement DEVELOP valide : on demande aussitot a l'IA de l'appliquer (si elle est occupee, l'utilisateur le lui redemandera)

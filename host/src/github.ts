@@ -22,6 +22,8 @@ export interface GithubClient {
   createFromTemplate(o: CreateFromTemplateOptions): Promise<CreatedRepo>
   /** Cherche pourquoi une creation depuis un template renvoie 404 (template invisible ? pas marque template ? droit de creation ?). */
   diagnoseTemplate(template: string, owner?: string): Promise<string | null>
+  /** Contenu texte d'un fichier du depot (branche par defaut sans `ref`) ; null s'il n'existe pas. */
+  getFile(fullName: string, path: string, ref?: string): Promise<string | null>
   /** Ce que `head` apporte par rapport a `base` (commits et fichiers), et son retard. */
   compare(fullName: string, base: string, head: string): Promise<Comparison>
   /** Pull request ouverte de `head` vers `base`, ou une nouvelle. */
@@ -121,6 +123,16 @@ export function createGithubClient(token: string, fetchImpl: Fetch = fetch, slee
 
     listBranches,
     getDefaultBranch,
+
+    async getFile(fullName, path, ref) {
+      checkRepo(fullName)
+      if (ref !== undefined && !BRANCH.test(ref)) throw new GithubError('Nom de branche invalide.', 400)
+      const res = await call(`/repos/${fullName}/contents/${enc(path)}${ref ? `?ref=${encodeURIComponent(ref)}` : ''}`)
+      if (res.status === 404) return null
+      const j = await json<{ type?: string; encoding?: string; content?: string }>(res)
+      if (j.type !== 'file' || j.encoding !== 'base64' || typeof j.content !== 'string') return null
+      return Buffer.from(j.content, 'base64').toString('utf8')
+    },
 
     async compare(fullName, base, head) {
       checkRepo(fullName)

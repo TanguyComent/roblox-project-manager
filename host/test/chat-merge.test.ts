@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { createChat, getChat, nextBranch } from '../src/chats.ts'
 import { saveConnection } from '../src/github-connection.ts'
-import { createProject } from '../src/projects.ts'
+import { addExperience, createProject } from '../src/projects.ts'
 import { fakeGithub } from './fake-github.ts'
 import { client, csrfOf, registerAndEnable } from './helpers.ts'
 
@@ -130,4 +130,21 @@ test('les routes de fusion exigent le jeton CSRF', async () => {
   const r = await t.c.call('POST', `${t.url}/merge`, { sha: SHA, squash: '1' }, { accept: 'application/json' })
   assert.equal(r.res.status, 403)
   assert.equal(t.gh.pulls.length, 0)
+})
+
+test('apres la fusion : construction de DEVELOP lancee (code + 3D) si le projet a une place DEVELOP, sinon rien', async () => {
+  const branch = 'ai/chat-1-inventaire'
+  let t = await setup({ compare: ahead(branch) })
+  let r = await t.merge({ sha: SHA, squash: '1' })
+  assert.equal(r.status, 200)
+  assert.equal(r.j.build, null, 'pas de place DEVELOP : rien a construire')
+
+  t = await setup({ compare: ahead(branch) })
+  addExperience(t.c.db, t.project.id, { kind: 'dev', universeId: 1, placeId: 9100000002 })
+  r = await t.merge({ sha: SHA, squash: '1' })
+  assert.equal(r.status, 200)
+  assert.deepEqual(r.j.build.slots, ['DEVELOP'])
+  const job = t.c.db.prepare('SELECT kind, payload_json FROM jobs WHERE id = ?').get(r.j.build.jobId) as { kind: string; payload_json: string }
+  assert.equal(job.kind, 'place.build')
+  assert.deepEqual(JSON.parse(job.payload_json), { projectId: t.project.id, project: t.project.slug, url: 'https://github.com/acme/jeu.git', slots: [''], reason: 'Apres la fusion de la PR #1' })
 })

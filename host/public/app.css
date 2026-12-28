@@ -843,6 +843,7 @@ button.icon:hover { color: var(--text); }
 
 /* --- « Merger dans main » : bouton du volet et fenetre d'apercu --- */
 .merge-btn { display: inline-flex; align-items: center; gap: 6px; white-space: nowrap; }
+.merge-btn[hidden] { display: none; }
 .merge-btn svg { width: 15px; height: 15px; }
 .chip.ok { color: #b6f2da; border-color: rgba(79, 209, 160, .4); background: rgba(79, 209, 160, .09); text-decoration: none; }
 .alert.warn { color: #ffe1a8; background: rgba(255, 196, 87, .08); border-color: rgba(255, 196, 87, .35); }
@@ -857,7 +858,17 @@ button.icon:hover { color: var(--text); }
 .merge-list li { margin: 2px 0; overflow-wrap: anywhere; }
 .merge-actions { display: flex; flex-wrap: wrap; gap: 12px; align-items: center; justify-content: space-between; margin-top: 18px; }
 .merge-squash { display: inline-flex; align-items: center; gap: 6px; cursor: pointer; }
+.merge-squash { margin-top: 10px; }
+.merge-part { margin-top: 14px; padding: 12px 14px; border: 1px solid var(--line2); border-radius: 12px; }
+.merge-part.empty { opacity: .6; }
+.merge-check { display: inline-flex; align-items: center; gap: 8px; cursor: pointer; }
+.merge-part.empty .merge-check { cursor: not-allowed; }
+.merge-part > p { margin: 6px 0 0; }
+.merge-detail { margin-top: 8px; }
+.merge-detail > p { margin: 6px 0 0; }
+.merge-alerts:not(:empty) { margin-top: 12px; }
 .merge-buttons { display: flex; gap: 8px; margin-left: auto; }
+.merge-buttons [hidden] { display: none; }
 
 /* selecteur de la bibliotheque (composeur du chat) */
 .libpick-dialog { width: min(720px, 94vw); max-height: 80vh; padding: 0; color: var(--text); background: var(--surface); border: 1px solid var(--line2); border-radius: 14px; box-shadow: 0 20px 60px rgba(0, 0, 0, .5); }

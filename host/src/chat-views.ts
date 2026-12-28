@@ -298,7 +298,8 @@ export interface ChatPageData {
   /** IA et modeles proposes (aiCatalog). */
   catalog: ProviderInfo[]
   project: Project; chats: Chat[]; folders: ChatFolder[]; chat: Chat | null; files: Map<number, Attachment[]>; staged: Attachment[]; messages: ChatMessage[]; events: Map<number, JobEvent[]>; previews: Map<number, PreviewRow[]>; models: Map<number, ModelRow[]>; generated: Map<number, GeneratedRow[]>; sounds: Map<number, SoundRow[]>; placeTests?: Map<number, PlaceTest>; patches?: Map<number, DevelopPatch[]>
-  hasProjectRepo: boolean; noWorker: boolean; noWorkerAccount?: string | null; accountsHtml?: string; pending: boolean; error?: string
+  /** Bouton « Merger dans main » visible : du code ou de la 3D a fusionner. */
+  canMerge: boolean; noWorker: boolean; noWorkerAccount?: string | null; accountsHtml?: string; pending: boolean; error?: string
   /** Place de test louee par le chat affiche. */
   lease?: { label: string; placeId: number; state: 'working' | 'testing' } | null
 }
@@ -319,7 +320,7 @@ export function chatMetaHtml(o: { project: Project; chat: Chat; messages: ChatMe
   const modeChip = `<span class="chip${c.agent_mode === 'orchestrateur' ? ' accent' : ''} chat-mode" title="${esc(AGENT_MODES.find((x) => x.value === c.agent_mode)!.hint)}">${modeLabel(c.agent_mode)}</span>`
   return `${modeChip}${ctxChip}<span class="chip chat-cost" title="Cout estime cumule des reponses de ce chat (estimation du CLI Claude Code, Codex n'en donne pas ; sur abonnement, ce sont tes limites d'usage qui sont consommees)"${chatCostLabel(o.messages) ? '' : ' hidden'}>${esc(chatCostLabel(o.messages))}</span>${c.branch_open
             ? `<span class="chip" title="Branche de travail du projet, ouverte par l'IA">${I.branch}${esc(c.branch)}</span>`
-            : '<span class="chip accent" title="Dossier libre de ce chat : l\'IA y discute et y imagine des interfaces. Aucune branche, rien n\'est pousse sur GitHub tant que le projet n\'est pas modifie.">Atelier</span>'}${c.merged_pr && c.merged_url ? `<a class="chip ok" href="${esc(c.merged_url)}" target="_blank" rel="noopener" title="Derniere fusion dans la branche principale (${c.merged_method === 'squash' ? "squash : la prochaine modification repartira d'une nouvelle branche" : 'merge commit'})">Merge · PR #${c.merged_pr}</a>` : ''}${c.three_d ? `<span class="chip accent" title="Modifications 3D : quand l'IA libere sa place de test, l'etat de la place est sauvegarde dans Template.rbxl sur sa branche (sa prochaine place repartira de cet etat au lieu de DEVELOP).">Modifications 3D</span>` : ''}${o.lease ? `<a class="chip${o.lease.state === 'testing' ? ' accent' : ''}" href="/projects/${p.id}" title="${o.lease.state === 'testing' ? "Place de test a tester : l'IA a fini ses modifications (place " + o.lease.placeId + ')' : "Place de test sur laquelle l'IA travaille (place " + o.lease.placeId + ')'}">${o.lease.state === 'testing' ? 'A tester' : 'Place'} : ${esc(o.lease.label)}</a>` : ''}${c.worker_name ? `<span class="chip" title="Worker qui detient ce chat">${I.worker}${esc(c.worker_name)}</span>` : ''}`
+            : '<span class="chip accent" title="Dossier libre de ce chat : l\'IA y discute et y imagine des interfaces. Aucune branche, rien n\'est pousse sur GitHub tant que le projet n\'est pas modifie.">Atelier</span>'}${c.merged_pr && c.merged_url ? `<a class="chip ok" href="${esc(c.merged_url)}" target="_blank" rel="noopener" title="Derniere fusion dans la branche principale (${c.merged_method === 'squash' ? "squash : la prochaine modification repartira d'une nouvelle branche" : 'merge commit'})">Merge · PR #${c.merged_pr}</a>` : ''}${o.lease ? `<a class="chip${o.lease.state === 'testing' ? ' accent' : ''}" href="/projects/${p.id}" title="${o.lease.state === 'testing' ? "Place de test a tester : l'IA a fini ses modifications (place " + o.lease.placeId + ')' : "Place de test sur laquelle l'IA travaille (place " + o.lease.placeId + ')'}">${o.lease.state === 'testing' ? 'A tester' : 'Place'} : ${esc(o.lease.label)}</a>` : ''}${c.worker_name ? `<span class="chip" title="Worker qui detient ce chat">${I.worker}${esc(c.worker_name)}</span>` : ''}`
 }
 
 /**
@@ -356,7 +357,7 @@ export function chatPaneHtml(o: ChatPageData & { csrf: string }) {
         ${switchBar}
         <div class="tools">
           <button class="ghost toggle-list" type="button" data-toggle-list>Chats</button>
-          ${o.hasProjectRepo ? `<button class="ghost merge-btn" type="button" data-merge title="Fusionner la branche de ce chat dans la branche principale (apercu avant validation)"${c.branch_open ? '' : ' hidden'}>${I.branch}Merger dans main</button>` : ''}
+          <button class="ghost merge-btn" type="button" data-merge title="Fusionner le code et/ou la 3D de ce chat dans la branche principale et DEVELOP (apercu avant validation)"${o.canMerge ? '' : ' hidden'}>${I.branch}Merger dans main</button>
           <details class="pane-menu"><summary aria-label="Options du chat">⋯</summary>
             <div class="menu">
               <form method="post" action="${base}/rename" data-act="rename">${csrfField(o.csrf)}
@@ -367,11 +368,6 @@ export function chatPaneHtml(o: ChatPageData & { csrf: string }) {
               <form method="post" action="${base}/move" data-act="move">${csrfField(o.csrf)}
                 <label>Dossier <select name="folder" data-folders>${folderOptions}</select></label>
                 <button type="submit">Deplacer</button>
-              </form>
-              <hr>
-              <form method="post" action="${base}/three-d" data-act="three-d">${csrfField(o.csrf)}<input type="hidden" name="on" value="${c.three_d ? '0' : '1'}">
-                <p class="muted small">${c.three_d ? "Modifications 3D actives : a la liberation de sa place de test, l'IA en sauvegarde l'etat dans Template.rbxl sur sa branche." : "Active-le si ce chat modifie l'environnement 3D : a la liberation de sa place de test, l'IA en sauvegardera l'etat dans Template.rbxl sur sa branche."}</p>
-                <button type="submit">${c.three_d ? 'Desactiver les modifications 3D' : 'Activer les modifications 3D'}</button>
               </form>
               <hr>
               <p class="muted small">Supprime le chat de ce site.${c.branch_open ? ` La branche <code>${esc(c.branch)}</code> reste sur GitHub.` : " Son atelier est supprime du Worker au prochain nettoyage."}</p>

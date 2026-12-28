@@ -313,6 +313,30 @@ test('la protection « en cours d\'utilisation » s\'imbrique (git.prepare dans 
   assert.deepEqual((await g.sweep(0)).removed.sort(), ['p', 'p/b'], 'une fois la tache finie, le nettoyage a de nouveau la main')
 })
 
+test('copie de reference verrouillee (construction de DEVELOP) : main a jour et sa revision ; aucune autre operation du projet pendant `fn`', async () => {
+  const bare = remote()
+  const { g } = setup()
+  const c = ctx({})
+  const order: string[] = []
+  let release!: () => void
+  const held = new Promise<void>((r) => { release = r })
+  const build = g.withReference('jeu', bare, c, async (r) => {
+    order.push(`build ${r.defaultBranch} ${r.commit.length}`)
+    assert.equal(readFileSync(join(r.path, 'a.txt'), 'utf8'), 'un')
+    await held
+    order.push('build fini')
+    return r.commit
+  })
+  await new Promise((r) => setTimeout(r, 300)) // la construction tient le verrou
+  const other = g.reference('jeu', bare, c).then(() => { order.push('reference') })
+  await new Promise((r) => setTimeout(r, 300))
+  assert.deepEqual(order, ['build main 40'], 'la copie de reference attend la fin de la construction')
+  release()
+  assert.match(await build, /^[0-9a-f]{40}$/)
+  await other
+  assert.deepEqual(order, ['build main 40', 'build fini', 'reference'])
+})
+
 test('copie de reference : branche principale a jour, remise a zero, dossier reserve d\'avance accepte', async () => {
   const bare = remote()
   const { ws, g } = setup()
@@ -431,4 +455,46 @@ test('syncMain : conflit laisse en cours ; finishMerge commite s\'il est resolu,
   assert.equal(git(dir, 'rev-list', '--count', 'HEAD..origin/main'), '0', 'main est contenue dans la branche')
   assert.equal(git(dir, 'status', '--porcelain'), '')
   assert.deepEqual(await g.finishMerge('jeu', 'ai/y', { signal: new AbortController().signal, event: () => {} }), { state: 'none', files: [] })
+})
+
+test('copie de reference sur une autre branche (publication du balancing) : le temps de `fn`, puis retour sur main ; branche absente refusee', async () => {
+  const bare = remote()
+  const { g } = setup()
+  const c = ctx({})
+  const other = join(tmp(), 'autre')
+  git(bare, 'clone', '-q', '.', other)
+  git(other, 'checkout', '-q', '-b', 'balancing')
+  commit(other, 'a.txt', 'regle')
+  git(other, 'push', '-q', bare, 'balancing')
+  const read = (r: { path: string; defaultBranch: string }) => Promise.resolve(`${r.defaultBranch} ${readFileSync(join(r.path, 'a.txt'), 'utf8')}`)
+  assert.equal(await g.withReference('jeu', bare, c, read, null, 'balancing'), 'main regle')
+  assert.equal(readFileSync(join(g.projectPaths('jeu', 'x').repo, 'a.txt'), 'utf8'), 'un', 'les agents retrouvent la branche principale')
+  await assert.rejects(g.withReference('jeu', bare, c, () => Promise.reject(new Error('compilation')), null, 'balancing'), /compilation/)
+  assert.equal(readFileSync(join(g.projectPaths('jeu', 'x').repo, 'a.txt'), 'utf8'), 'un', 'meme apres un echec')
+  await assert.rejects(g.withReference('jeu', bare, c, read, null, 'absente'), /La branche « absente » n'existe pas dans le depot/)
+  await assert.rejects(g.withReference('jeu', bare, c, read, null, '--force'), /Nom de branche invalide/)
+})
+
+test('conflits du balancing : la branche du chat part de balancing, la branche principale y est fusionnee, le resultat contient les deux', async () => {
+  const bare = remote()
+  const { g, h, wt } = setup()
+  const c = ctx({})
+  const other = join(tmp(), 'autre')
+  git(bare, 'clone', '-q', '.', other)
+  git(other, 'checkout', '-q', '-b', 'balancing')
+  commit(other, 'a.txt', 'regle')
+  git(other, 'push', '-q', bare, 'balancing')
+  git(other, 'checkout', '-q', 'main')
+  commit(other, 'a.txt', 'structure')
+  git(other, 'push', '-q', bare, 'main')
+  const p = { project: 'jeu', url: bare, branch: 'ai/chat-1', base: 'balancing' }
+  await h['git.prepare']({ ...c, payload: p })
+  const dir = wt('jeu', 'ai/chat-1')
+  assert.equal(readFileSync(join(dir, 'a.txt'), 'utf8'), 'regle')
+  const r = await h['git.syncMain']({ ...c, payload: p }) as { conflicts: string[] }
+  assert.deepEqual(r.conflicts, ['a.txt'])
+  commit(dir, 'a.txt', 'structure reglee')
+  await h['git.push']({ ...c, payload: p })
+  for (const b of ['balancing', 'main']) assert.equal(git(bare, 'rev-list', '--count', `ai/chat-1..${b}`), '0', `contient tout ${b}`)
+  assert.ok(g)
 })

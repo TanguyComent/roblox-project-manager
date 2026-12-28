@@ -16,6 +16,10 @@ import {
 } from './attachments.ts'
 import { config } from './config.ts'
 import { mergeChat, mergePreview } from './chat-merge.ts'
+import { hasPending3d, mergeChat3d, preview3d } from './chat-merge-3d.ts'
+import type { RobloxClient } from './roblox.ts'
+import { describeSummary, type Rogit } from './rogit.ts'
+import { buildableSlots, buildPayload } from './place-build.ts'
 import { uiTemplateOf } from './github-connection.ts'
 import type { GithubFactory } from './github.ts'
 import type { Db } from './db.ts'
@@ -28,7 +32,7 @@ import { getImage, listImages, readImage } from './library.ts'
 import { matchesModel } from './models-views.ts'
 import { byRecent } from './library-views.ts'
 import { deletePreviewsOfJobs, previewsForJobs } from './previews.ts'
-import { leaseOfChat, placeTestsForJobs, setThreeD } from './place-leases.ts'
+import { leaseOfChat, placeTestsForJobs, releaseTestingOfChat } from './place-leases.ts'
 import { applyPrompt, decidePatch, patchesForJobs, revokePatch } from './develop-patches.ts'
 import { getProject, type Project } from './projects.ts'
 import { messagePage } from './views.ts'
@@ -46,6 +50,8 @@ interface Ctx {
   csrfOk: (c: Context, given: string) => boolean
   requireFull: (c: Context) => Auth | Response
   githubFor: GithubFactory
+  roblox: RobloxClient
+  rogit: Rogit
 }
 
 /** Outils qu'un Worker doit avoir pour repondre : git (dossier de la branche) et le CLI de l'IA du chat (Claude Code ou Codex). */
@@ -56,7 +62,11 @@ const asciiName = (n: string) => n.replace(/[^\x20-\x7e]/g, '_').replace(/["\\]/
 const wantsJson =(c: Context) => (c.req.header('accept') ?? '').includes('application/json')
 
 export function chatRoutes(app: Hono<Env>, ctx: Ctx) {
-  const { db, hub, html, form, csrfOk, requireFull, githubFor } = ctx
+  const { db, hub, html, form, csrfOk, requireFull, githubFor, roblox, rogit } = ctx
+  /**
+   * Bouton « Merger dans main » : du code (branche git ouverte) ou de la 3D (commits RoGit pas encore dans main) a fusionner.
+   */
+  const canMerge = (project: Project, chat: Chat | null | undefined) => !!chat && ((!!project.github_repo && chat.branch_open) || hasPending3d(db, chat.id))
 
   // Garde commune : session complete, jeton CSRF (POST), projet de l'utilisateur et, si l'adresse en contient un, chat de ce projet.
   const guard = async (c: Context, opts: { post?: boolean; chat?: boolean; raw?: boolean } = {}) => {
@@ -110,7 +120,7 @@ export function chatRoutes(app: Hono<Env>, ctx: Ctx) {
     const noWorkerAccount = account && account.id !== null ? account.label : null
     const accountsHtml = chat ? chatAccountsHtml(db, a.user.id, chat) : ''
     const lease = chat ? leaseOfChat(db, chat.id) : undefined
-    return { chats, folders: listFolders(db, project.id), chat, lease: lease ? { label: lease.experience.label, placeId: lease.experience.place_id, state: lease.state } : null, messages, files, staged, events, models, generated, sounds, placeTests, patches, previews, pending, noWorker, noWorkerAccount, accountsHtml, catalog: aiCatalog(db, a.user.id), hasProjectRepo: !!project.github_repo }
+    return { chats, folders: listFolders(db, project.id), chat, lease: lease ? { label: lease.experience.label, placeId: lease.experience.place_id, state: lease.state } : null, messages, files, staged, events, models, generated, sounds, placeTests, patches, previews, pending, noWorker, noWorkerAccount, accountsHtml, catalog: aiCatalog(db, a.user.id), canMerge: canMerge(project, chat) }
   }
 
   const renderPage = (c: Context, a: Auth, project: Project, activeId: number | null, error?: string, status: Status = 200) => {
@@ -245,7 +255,7 @@ export function chatRoutes(app: Hono<Env>, ctx: Ctx) {
       cost: chatCostLabel(s.messages),
       // l'IA peut ouvrir sa branche (ou une fusion la refermer) pendant que le volet est affiche : pastilles et bouton « Merger dans main » suivent
       meta: s.chat ? chatMetaHtml({ project: g.project, chat: s.chat, messages: s.messages, lease: s.lease }) : '',
-      canMerge: !!g.project.github_repo && !!s.chat?.branch_open,
+      canMerge: canMerge(g.project, s.chat),
     })
   })
 
@@ -484,15 +494,6 @@ export function chatRoutes(app: Hono<Env>, ctx: Ctx) {
     return wantsJson(c) ? c.json({ ok: true }) : c.redirect(`/projects/${g.project.id}/chats/${g.chat!.id}`, 303)
   })
 
-  // Pilule « Modifications 3D » : l'agent sauvegardera l'etat de sa place de test dans Template.rbxl (sur sa branche) en la liberant.
-  app.post('/projects/:id{[0-9]+}/chats/:cid{[0-9]+}/three-d', async (c) => {
-    const g = await guard(c, { post: true, chat: true })
-    if ('res' in g) return g.res
-    const on = g.f.s('on') === '1'
-    setThreeD(db, g.project.id, g.chat!.id, on)
-    return wantsJson(c) ? c.json({ ok: true, threeD: on }) : c.redirect(`/projects/${g.project.id}/chats/${g.chat!.id}`, 303)
-  })
-
   // Changement 3D de DEVELOP propose par l'IA : seul l'utilisateur l'autorise (valider), le refuse, ou retire son accord avant l'application.
   // Valider renvoie le message a envoyer a l'IA pour qu'elle l'applique tout de suite (voir public/chat.js).
   app.post('/projects/:id{[0-9]+}/chats/:cid{[0-9]+}/develop/:pid{[0-9]+}', async (c) => {
@@ -511,24 +512,62 @@ export function chatRoutes(app: Hono<Env>, ctx: Ctx) {
     return wantsJson(c) ? c.json({ ok: true, prompt }) : c.redirect(`/projects/${g.project.id}/chats/${g.chat!.id}`, 303)
   })
 
-  // --- « Merger dans main » : apercu (commits, fichiers, blocages), puis PR creee ou reutilisee et fusionnee avec le jeton GitHub de l'utilisateur ---
+  // --- « Merger dans main » : le CODE (PR creee ou reutilisee et fusionnee avec le jeton GitHub de l'utilisateur) et/ou la 3D (branche RoGit du chat
+  // fusionnee dans main, voir chat-merge-3d.ts) ; deux cases, cochees quand il y a quelque chose a fusionner. Apercu d'abord, puis fusion.
+  // La 3D fusionnee est celle de RoGit, commitee quand l'IA libere sa place : RoGit fait foi, la place de test n'est ni relue ni commitee ici. Elle est
+  // seulement liberee apres une fusion reussie. ---
+  /** Place que le chat a en test, rendue par une fusion reussie ; `uncommitted` : sa 3D n'a pas pu etre commitee, elle reste au chat. */
+  const placeInTest = (chatId: number): { label: string; uncommitted: boolean } | null => { const l = leaseOfChat(db, chatId); return l?.state === 'testing' ? { label: l.experience.label, uncommitted: !!l.uncommitted } : null }
+
   app.get('/projects/:id{[0-9]+}/chats/:cid{[0-9]+}/merge', async (c) => {
     const g = await guard(c, { chat: true })
     if ('res' in g) return g.res
     syncChat(db, g.a.user.id, g.chat!.id)
-    const { gh: _gh, ...preview } = await mergePreview(db, githubFor, g.a.user.id, g.project, getChat(db, g.project.id, g.chat!.id)!)
+    const chat = getChat(db, g.project.id, g.chat!.id)!
+    const [{ gh: _gh, ...preview }, threeD] = await Promise.all([mergePreview(db, githubFor, g.a.user.id, g.project, chat), preview3d(db, rogit, g.project, chat)])
     c.header('Cache-Control', 'no-store')
-    return c.json(preview)
+    return c.json({ ...preview, codeChanges: preview.ahead > 0 && !!preview.headSha, threeD, place: placeInTest(chat.id) })
   })
 
   app.post('/projects/:id{[0-9]+}/chats/:cid{[0-9]+}/merge', async (c) => {
     const g = await guard(c, { post: true, chat: true })
     if ('res' in g) return g.res
+    // code : case cochee par defaut (anciens formulaires) ; 3D : seulement si demandee
+    const wantCode = g.f.s('code') !== '0'
+    const want3d = g.f.s('threeD') === '1'
+    if (!wantCode && !want3d) return c.json({ error: 'Coche ce qu\'il faut fusionner : le code, la 3D, ou les deux.' }, 400)
     const sha = g.f.s('sha')
-    if (!/^[0-9a-f]{40}$/.test(sha)) return c.json({ error: "Apercu manquant : rouvre-le avant de fusionner." }, 400)
+    if (wantCode && !/^[0-9a-f]{40}$/.test(sha)) return c.json({ error: "Apercu manquant : rouvre-le avant de fusionner." }, 400)
     syncChat(db, g.a.user.id, g.chat!.id)
-    const r = await mergeChat(db, githubFor, g.a.user.id, g.project, getChat(db, g.project.id, g.chat!.id)!, { method: g.f.s('squash') === '1' ? 'squash' : 'merge', expectedSha: sha })
-    return r.ok ? c.json(r) : c.json({ error: r.error, pr: r.pr ?? null }, r.status)
+    const chat = getChat(db, g.project.id, g.chat!.id)!
+    // la 3D est verifiee AVANT de fusionner le code : un blocage 3D ne doit pas laisser le code fusionne seul
+    if (want3d) {
+      const p3 = await preview3d(db, rogit, g.project, chat)
+      if (p3.blockers.length || !p3.slots.length) return c.json({ error: p3.blockers[0] ?? "La branche du chat n'apporte aucune 3D a DEVELOP." }, 409)
+    }
+    let code: Extract<Awaited<ReturnType<typeof mergeChat>>, { ok: true }> | null = null
+    if (wantCode) {
+      const r = await mergeChat(db, githubFor, g.a.user.id, g.project, chat, { method: g.f.s('squash') === '1' ? 'squash' : 'merge', expectedSha: sha })
+      if (!r.ok) return c.json({ error: r.error, pr: r.pr ?? null }, r.status)
+      code = r
+    }
+    let threeD: { slots: { slot: string | null; commit: string; text: string }[] } | null = null
+    let threeDError: string | null = null
+    if (want3d) {
+      const r3 = await mergeChat3d(db, rogit, g.project, chat)
+      if (r3.ok) threeD = { slots: r3.slots }
+      else if (!code) return c.json({ error: r3.error }, r3.status)
+      else threeDError = r3.error
+    }
+    // tout ce qui etait demande est fusionne : la place en test est rendue (sa 3D est sur la branche RoGit du chat)
+    const place = placeInTest(chat.id)
+    const released = !!place && !threeDError && releaseTestingOfChat(db, chat.id)
+    // ce qui a ete fusionne doit arriver dans DEVELOP : construction (code de la branche principale + 3D de RoGit main) de chaque emplacement
+    const { slots } = buildableSlots(db, g.project)
+    const build = g.project.github_repo && slots.length && (code || threeD)
+      ? { jobId: hub.enqueue(g.a.user.id, 'place.build', buildPayload(g.project, slots, code ? `Apres la fusion de la PR #${code.pr.number}${threeD ? ' et de la 3D' : ''}` : `Apres la fusion de la 3D du chat « ${chat.title.slice(0, 60)} »`), { requires: ['git'] }), slots: slots.map((s) => s ?? 'DEVELOP') }
+      : null
+    return c.json({ ok: true, ...(code ?? {}), code: !!code, threeD, threeDError, place: place && { ...place, released }, build })
   })
 
   app.post('/projects/:id{[0-9]+}/chats/:cid{[0-9]+}/rename', async (c) => {
