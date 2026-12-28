@@ -26,6 +26,20 @@ export interface GithubClient {
   getFile(fullName: string, path: string, ref?: string): Promise<string | null>
   /** Ce que `head` apporte par rapport a `base` (commits et fichiers), et son retard. */
   compare(fullName: string, base: string, head: string): Promise<Comparison>
+  /** Dernier commit d'une branche ; null si elle n'existe pas. */
+  branchHead(fullName: string, branch: string): Promise<string | null>
+  createBranch(fullName: string, branch: string, sha: string): Promise<void>
+  /** Tous les fichiers d'un commit, avec l'empreinte de leur contenu. */
+  listTree(fullName: string, commit: string): Promise<{ path: string; sha: string }[]>
+  readBlob(fullName: string, sha: string): Promise<string>
+  /** Un commit qui remplace des fichiers, pose sur `branch` seulement si elle est toujours a `parent` (jamais force ; 422 sinon). Renvoie le commit. */
+  commitFiles(fullName: string, o: { branch: string; parent: string; message: string; files: { path: string; content: string }[] }): Promise<string>
+  /** Fusionne `head` dans la branche `base` (vraie fusion, faite par GitHub). null : `base` contient deja tout ; 409 : conflits, rien n'a change. */
+  mergeBranch(fullName: string, o: { base: string; head: string; message: string }): Promise<string | null>
+  /** Avance `branch` jusqu'a `sha`, seulement si elle y mene (jamais force ; 422 sinon). */
+  forwardBranch(fullName: string, branch: string, sha: string): Promise<void>
+  /** Commit de fusion pose sur `branch` (toujours a `into`, 422 sinon) dont le contenu est exactement celui de `from`. */
+  commitMerge(fullName: string, o: { branch: string; into: string; from: string; message: string }): Promise<string>
   /** Pull request ouverte de `head` vers `base`, ou une nouvelle. */
   ensurePullRequest(fullName: string, o: { head: string; base: string; title: string; body: string }): Promise<PullRequest & { created: boolean }>
   /** Fusionne la PR, seulement si sa tete est toujours `sha` (GitHub repond 409 sinon) ; 405 : non fusionnable (protection, conflit, methode refusee). */
@@ -88,6 +102,7 @@ export function createGithubClient(token: string, fetchImpl: Fetch = fetch, slee
     })
   const json = async <T>(res: Response): Promise<T> => { if (!res.ok) throw await failure(res); return (await res.json()) as T }
   const checkRepo = (fullName: string) => { if (!FULL_NAME.test(fullName)) throw new GithubError('Depot invalide (attendu : proprietaire/depot).', 400) }
+  const checkSha = (sha: string) => { if (!/^[0-9a-f]{40}$/.test(sha)) throw new GithubError('Commit invalide.', 400) }
 
   const listBranches = async (fullName: string) => {
     checkRepo(fullName)
@@ -102,6 +117,13 @@ export function createGithubClient(token: string, fetchImpl: Fetch = fetch, slee
   const getDefaultBranch = async (fullName: string) => {
     checkRepo(fullName)
     return (await json<{ default_branch: string }>(await call(`/repos/${fullName}`))).default_branch
+  }
+
+  const forwardBranch = async (fullName: string, branch: string, sha: string) => {
+    checkRepo(fullName)
+    if (!BRANCH.test(branch)) throw new GithubError('Nom de branche invalide.', 400)
+    checkSha(sha)
+    await json(await call(`/repos/${fullName}/git/refs/heads/${enc(branch)}`, { method: 'PATCH', body: JSON.stringify({ sha, force: false }) }))
   }
 
   return {
@@ -148,6 +170,67 @@ export function createGithubClient(token: string, fetchImpl: Fetch = fetch, slee
         commits: r.commits.map((c) => ({ sha: c.sha, message: c.commit.message })),
         files: (r.files ?? []).map((f) => ({ name: f.filename, status: f.status, additions: f.additions, deletions: f.deletions })),
       }
+    },
+
+    async branchHead(fullName, branch) {
+      checkRepo(fullName)
+      if (!BRANCH.test(branch)) throw new GithubError('Nom de branche invalide.', 400)
+      const res = await call(`/repos/${fullName}/git/ref/heads/${enc(branch)}`)
+      if (res.status === 404) { await getDefaultBranch(fullName); return null } // 404 aussi quand le depot est inaccessible : cet appel leve alors l'erreur
+      return (await json<{ object: { sha: string } }>(res)).object.sha
+    },
+
+    async createBranch(fullName, branch, sha) {
+      checkRepo(fullName)
+      if (!BRANCH.test(branch)) throw new GithubError('Nom de branche invalide.', 400)
+      await json(await call(`/repos/${fullName}/git/refs`, { method: 'POST', body: JSON.stringify({ ref: `refs/heads/${branch}`, sha }) }))
+    },
+
+    async listTree(fullName, commit) {
+      checkRepo(fullName)
+      checkSha(commit)
+      const r = await json<{ tree: { path: string; type: string; sha: string }[]; truncated?: boolean }>(await call(`/repos/${fullName}/git/trees/${commit}?recursive=1`))
+      if (r.truncated) throw new GithubError('le depot contient trop de fichiers pour etre liste', 413)
+      return r.tree.filter((f) => f.type === 'blob').map((f) => ({ path: f.path, sha: f.sha }))
+    },
+
+    async readBlob(fullName, sha) {
+      checkRepo(fullName)
+      checkSha(sha)
+      return Buffer.from((await json<{ content: string }>(await call(`/repos/${fullName}/git/blobs/${sha}`))).content, 'base64').toString('utf8')
+    },
+
+    async commitFiles(fullName, { branch, parent, message, files }) {
+      checkRepo(fullName)
+      if (!BRANCH.test(branch)) throw new GithubError('Nom de branche invalide.', 400)
+      checkSha(parent)
+      const git = `/repos/${fullName}/git`
+      const post = async <T>(path: string, body: unknown) => json<T>(await call(`${git}/${path}`, { method: 'POST', body: JSON.stringify(body) }))
+      const base = (await json<{ tree: { sha: string } }>(await call(`${git}/commits/${parent}`))).tree.sha
+      const tree = await post<{ sha: string }>('trees', { base_tree: base, tree: files.map((f) => ({ path: f.path, mode: '100644', type: 'blob', content: f.content })) })
+      const commit = await post<{ sha: string }>('commits', { message, tree: tree.sha, parents: [parent] })
+      await forwardBranch(fullName, branch, commit.sha)
+      return commit.sha
+    },
+
+    async mergeBranch(fullName, { base, head, message }) {
+      checkRepo(fullName)
+      if (!BRANCH.test(base) || !BRANCH.test(head)) throw new GithubError('Nom de branche invalide.', 400)
+      const res = await call(`/repos/${fullName}/merges`, { method: 'POST', body: JSON.stringify({ base, head, commit_message: message }) })
+      return res.status === 204 ? null : (await json<{ sha: string }>(res)).sha
+    },
+
+    forwardBranch,
+
+    async commitMerge(fullName, { branch, into, from, message }) {
+      checkRepo(fullName)
+      checkSha(into)
+      checkSha(from)
+      const git = `/repos/${fullName}/git`
+      const tree = (await json<{ tree: { sha: string } }>(await call(`${git}/commits/${from}`))).tree.sha
+      const commit = await json<{ sha: string }>(await call(`${git}/commits`, { method: 'POST', body: JSON.stringify({ message, tree, parents: [into, from] }) }))
+      await forwardBranch(fullName, branch, commit.sha)
+      return commit.sha
     },
 
     async ensurePullRequest(fullName, { head, base, title, body }) {

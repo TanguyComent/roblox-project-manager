@@ -4,6 +4,7 @@
 // Rien de tout cela n'existe au debut d'un chat : l'atelier (dossier libre) suffit pour discuter ou imaginer une interface ; le projet n'est clone que
 // si l'IA en a besoin, et la branche n'est creee que quand elle doit vraiment modifier le projet.
 import { join } from 'node:path'
+import { BALANCING_GUIDE } from './balancing-context.ts'
 import type { Git } from './git.ts'
 import { JobCancelled, type JobContext } from './jobs.ts'
 import { VIEWPORTS, fileProblem, renderStory, type UiRoot } from './preview.ts'
@@ -80,10 +81,12 @@ export function chatTools(s: ChatToolsState): ToolDef[] {
     name: 'project',
     description: "Acces au projet (depot GitHub) de ce chat. action « read » : prepare une copie en LECTURE SEULE de la branche principale (tu y lis le code et l'UI existants ; ne la modifie jamais, elle est restauree apres ton tour). "
       + "action « open_branch » : cree la branche de travail de ce chat et son dossier, ou ouvre celle qui existe deja ; c'est la qu'on modifie le vrai projet (commit et push automatiques). A appeler SANS demander la permission des que l'utilisateur te demande de coder ou de modifier quelque chose dans le projet. "
-      + "action « sync_main » : fusionne la branche principale a jour DANS ta branche (jamais l'inverse ; le code seulement : la 3D se fusionne avec test_place rogit_merge). En cas de conflits, la fusion reste en cours : corrige chaque fichier liste (retire les marqueurs <<<<<<< ======= >>>>>>>), puis git -C \"<dossier>\" add -A et git -C \"<dossier>\" commit --no-edit. Une fusion laissee avec des conflits est annulee a la fin du tour.",
-    inputSchema: { type: 'object', properties: { action: { type: 'string', enum: ['read', 'open_branch', 'sync_main'] } }, required: ['action'] },
+      + "action « sync_main » : fusionne la branche principale a jour DANS ta branche (jamais l'inverse ; le code seulement : la 3D se fusionne avec test_place rogit_merge). En cas de conflits, la fusion reste en cours : corrige chaque fichier liste (retire les marqueurs <<<<<<< ======= >>>>>>>), puis git -C \"<dossier>\" add -A et git -C \"<dossier>\" commit --no-edit. Une fusion laissee avec des conflits est annulee a la fin du tour. "
+      + "action « balancing » : les conventions des fichiers de balancing (*.data.ts, *.variables.ts, *.formulas.ts, commentaires ///), a lire avant de toucher aux valeurs du jeu.",
+    inputSchema: { type: 'object', properties: { action: { type: 'string', enum: ['read', 'open_branch', 'sync_main', 'balancing'] } }, required: ['action'] },
     async run(args): Promise<ToolResult> {
       if (!s.project) return text("Ce projet n'a pas de depot GitHub : tu ne disposes que de l'atelier.", true)
+      if (args.action === 'balancing') return text(BALANCING_GUIDE)
       const { slug, url, branch, base } = s.project
       if (args.action === 'read') {
         const ref = await s.git.reference(slug, url, s.ctx, s.token ?? null)
@@ -97,7 +100,7 @@ export function chatTools(s: ChatToolsState): ToolDef[] {
         s.referenceReady = true // (le clone principal existe maintenant)
         if (first) s.startHead = (await s.git.exec(slug, branch, ['rev-parse', 'HEAD'], s.ctx)).trim()
         const paths = s.git.projectPaths(slug, branch)
-        return text(`Branche de travail « ${branch} » ${prep.created ? 'creee' : 'ouverte'} : ${paths.worktree}\nModifie les fichiers du projet DANS ce dossier (chemins absolus). Les commits et le push sont faits automatiquement a la fin ; pour commiter toi-meme : git -C "${paths.worktree}" add -A puis git -C "${paths.worktree}" commit -m "...". Ne fais jamais de git push.`)
+        return text(`Branche de travail « ${branch} » ${prep.created ? 'creee' : 'ouverte'} : ${paths.worktree}\nModifie les fichiers du projet DANS ce dossier (chemins absolus). Les commits et le push sont faits automatiquement a la fin ; pour commiter toi-meme : git -C "${paths.worktree}" add -A puis git -C "${paths.worktree}" commit -m "...". Ne fais jamais de git push.${first ? `\n\n${BALANCING_GUIDE}` : ''}`)
       }
       if (args.action === 'sync_main') {
         if (!s.branchOpen) return text("La branche de travail n'est pas ouverte : appelle d'abord project avec l'action « open_branch ».", true)
@@ -111,7 +114,7 @@ export function chatTools(s: ChatToolsState): ToolDef[] {
         if (r.upToDate) return text(`Ta branche contient deja tout le travail de la branche principale « ${r.base} » : rien a fusionner.`)
         return text(`Branche principale « ${r.base} » fusionnee dans ta branche (${r.behind ?? '?'} commit(s) recupere(s)), sans conflit. Verifie que le projet compile toujours.`)
       }
-      return text('Action inconnue : « read », « open_branch » ou « sync_main ».', true)
+      return text('Action inconnue : « read », « open_branch », « sync_main » ou « balancing ».', true)
     },
   }
 

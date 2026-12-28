@@ -38,6 +38,7 @@ export async function mergePreview(db: Db, githubFor: GithubFactory, userId: num
   const p: MergePreview = { repo: project.github_repo, base: null, branch: chat.branch, ahead: 0, behind: 0, headSha: null, commits: [], files: [], warnings: [], blockers: [], behindBlocker: false }
   if (!project.github_repo) { p.blockers.push("Ce projet n'a pas de depot GitHub."); return { ...p, gh: null } }
   if (!chat.branch_open) { p.blockers.push(chat.merged_pr ? `La branche a deja ete fusionnee (PR #${chat.merged_pr}) ; aucune nouvelle modification depuis.` : "L'IA n'a pas encore ouvert de branche : rien a fusionner."); return { ...p, gh: null } }
+  if (chat.base_branch) { p.blockers.push(`Ce chat travaille pour la branche ${chat.base_branch} : applique son resultat depuis l'onglet Balancing.`); return { ...p, gh: null } }
   const token = getToken(db, userId)
   if (!token) { p.blockers.push('Connecte ton compte GitHub (page Compte) pour fusionner.'); return { ...p, gh: null } }
   const gh = githubFor(token)

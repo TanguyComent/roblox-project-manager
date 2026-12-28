@@ -19,6 +19,9 @@ export interface BenchEntry { experience: Experience; lease: (Lease & { chat_tit
 /** Condition SQL : le chat du bail `l` a une reponse en cours (sinon un bail « working » est perime). */
 const CHAT_BUSY = `EXISTS (SELECT 1 FROM chat_messages m JOIN jobs j ON j.id = m.job_id WHERE m.chat_id = l.chat_id AND j.status IN ('queued', 'running'))`
 
+/** Condition SQL : le tableur de balancing est en train de publier sur l'experience `e` (balancing-publish.ts) : aucun agent ne la prend entre-temps. */
+const PUBLISHING = `EXISTS (SELECT 1 FROM jobs j WHERE j.kind = 'place.build' AND j.status IN ('queued', 'running') AND json_extract(j.payload_json, '$.target.experienceId') = e.id)`
+
 /** Supprime les baux « working » perimes du projet (le tour de leur chat s'est termine sans liberer la place). */
 function dropStale(db: Db, projectId: number) {
   db.prepare(`DELETE FROM place_leases AS l WHERE l.state = 'working' AND NOT ${CHAT_BUSY} AND l.experience_id IN (SELECT id FROM experiences WHERE project_id = ?)`).run(projectId)
@@ -52,7 +55,7 @@ export function reserveBench(db: Db, projectId: number, chatId: number, source: 
   try {
     dropStale(db, projectId)
     const ids = skip.filter(Number.isInteger)
-    const free = db.prepare(`SELECT e.* FROM experiences e WHERE e.project_id = ? AND e.kind = 'bench' AND NOT EXISTS (SELECT 1 FROM place_leases l WHERE l.experience_id = e.id)${ids.length ? ` AND e.id NOT IN (${ids.join(',')})` : ''} ORDER BY e.id LIMIT 1`).get(projectId) as unknown as Experience | undefined
+    const free = db.prepare(`SELECT e.* FROM experiences e WHERE e.project_id = ? AND e.kind = 'bench' AND NOT EXISTS (SELECT 1 FROM place_leases l WHERE l.experience_id = e.id) AND NOT ${PUBLISHING}${ids.length ? ` AND e.id NOT IN (${ids.join(',')})` : ''} ORDER BY e.id LIMIT 1`).get(projectId) as unknown as Experience | undefined
     if (free) db.prepare("INSERT INTO place_leases (experience_id, chat_id, state, source, leased_at, updated_at) VALUES (?, ?, 'working', ?, ?, ?)").run(free.id, chatId, source, now, now)
     db.exec('COMMIT')
     return free ?? null

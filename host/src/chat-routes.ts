@@ -66,7 +66,7 @@ export function chatRoutes(app: Hono<Env>, ctx: Ctx) {
   /**
    * Bouton « Merger dans main » : du code (branche git ouverte) ou de la 3D (commits RoGit pas encore dans main) a fusionner.
    */
-  const canMerge = (project: Project, chat: Chat | null | undefined) => !!chat && ((!!project.github_repo && chat.branch_open) || hasPending3d(db, chat.id))
+  const canMerge = (project: Project, chat: Chat | null | undefined) => !!chat && ((!!project.github_repo && chat.branch_open && !chat.base_branch) || hasPending3d(db, chat.id))
 
   // Garde commune : session complete, jeton CSRF (POST), projet de l'utilisateur et, si l'adresse en contient un, chat de ce projet.
   const guard = async (c: Context, opts: { post?: boolean; chat?: boolean; raw?: boolean } = {}) => {
@@ -313,7 +313,7 @@ export function chatRoutes(app: Hono<Env>, ctx: Ctx) {
       chatId: current.id, prompt, sessionId, nameChat: wantsAiTitle(db, current.id), contextHash: ctxState.context_hash, contextAge: ctxState.context_age, provider: current.provider, model: current.model, effort: current.effort, push: true,
       mode: current.agent_mode, checkMode, contextTokens: switched ? null : current.context_tokens,
       relayNote: sessionId ? null : switched ? handoverNote(db, current, prompt) || null : current.relay_note,
-      project: project.github_repo ? { slug: project.slug, url: `https://github.com/${project.github_repo}.git`, branch: current.branch, base: null, open: current.branch_open } : null,
+      project: project.github_repo ? { slug: project.slug, url: `https://github.com/${project.github_repo}.git`, branch: current.branch, base: current.base_branch, open: current.branch_open } : null,
       attachments: all.map((x) => ({ id: x.id, name: x.name, kind: x.kind, mime: x.mime, size: x.size, sha256: x.sha256, current: ids.has(x.id), ...refOf(a.user.id, x) })),
       ...(accounts ? { accounts } : {}),
       atelier: template ? { url: `https://github.com/${template.repo}.git`, base: template.branch } : null,
@@ -594,4 +594,14 @@ export function chatRoutes(app: Hono<Env>, ctx: Ctx) {
     if (wantsJson(c)) return c.json({ ok: true })
     return c.redirect(`/projects/${g.project.id}/chats`, 303)
   })
+
+  /** Nouveau chat dont le premier message est deja ecrit, lance tout de suite ; `base` : la branche dont part la sienne. */
+  const startChat = (a: Auth, project: Project, o: { title: string; prompt: string; base: string }): number => {
+    const chat = createChatIn(db, project.id, o.title, null)
+    db.prepare('UPDATE chats SET base_branch = ? WHERE id = ?').run(o.base, chat.id)
+    addExchange(db, chat.id, o.prompt, launch(a, project, chat.id, o.prompt, [], false))
+    return chat.id
+  }
+  return { startChat }
 }
+export type StartChat = ReturnType<typeof chatRoutes>['startChat']

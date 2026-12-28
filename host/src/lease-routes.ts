@@ -8,7 +8,7 @@
 //   POST /api/worker/develop-apply   appliquer un changement VALIDE : verrou court de DEVELOP, et de quoi l'ouvrir (le script vient d'ici)
 //   POST /api/worker/develop-done    compte rendu de l'application (verrou rendu)
 //   POST /api/worker/develop-build   construction de DEVELOP (tache « place.build ») : le code construit par Rojo, assemble avec la 3D de RoGit main
-//                                    puis publie sur DEVELOP (voir place-build.ts)
+//                                    puis publie sur DEVELOP (voir place-build.ts), ou sur la place choisie depuis le tableur (balancing-publish.ts)
 // Le Worker ouvre et ferme Studio lui-meme (sur sa machine) ; la cle Roblox reste sur le Host : seuls des fichiers de place transitent.
 import type { Context, Hono } from 'hono'
 import type { Env } from './app.ts'
@@ -24,6 +24,7 @@ import { getAccount } from './roblox-accounts.ts'
 import type { RobloxClient } from './roblox.ts'
 import { findWorkerByToken } from './workers.ts'
 import { buildDevelop, type Splice } from './place-build.ts'
+import { destOf } from './balancing-publish.ts'
 
 interface Ctx { db: Db; roblox: RobloxClient; rogit: Rogit; splice: Splice; publishOpts?: Parameters<typeof publishWhenFree>[4] }
 
@@ -296,7 +297,11 @@ export function leaseRoutes(app: Hono<Env>, ctx: Ctx) {
     if (!Array.isArray(payload.slots) || !payload.slots.includes(slot ?? '')) return c.json({ error: `Emplacement non demande par cette tache : ${slot ?? '(aucun)'}.` }, 400)
     if (typeof b.code !== 'string' || !b.code || typeof b.projectJson !== 'string') return c.json({ error: 'Champs « code » (base64) et « projectJson » requis.' }, 400)
     const commit = typeof b.commit === 'string' && /^[0-9a-f]{4,40}$/i.test(b.commit) ? b.commit : null
-    const r = await buildDevelop(ctx, worker.user_id, project, slot, { code: Buffer.from(b.code, 'base64'), projectJson: b.projectJson, commit })
+    // une tache qui vise une autre branche et une autre place : tout vient de la tache ; un Worker trop ancien aurait construit la branche principale
+    const dest = payload.target === undefined ? undefined : destOf(db, project, slot, payload)
+    if (dest && 'error' in dest) return c.json({ ok: false, error: dest.error }, 409)
+    if (dest && b.branch !== dest.branch) return c.json({ ok: false, error: `Ce Worker n'a pas construit la branche ${dest.branch} : redemarre-le pour qu'il prenne la derniere version.` }, 409)
+    const r = await buildDevelop(ctx, worker.user_id, project, slot, { code: Buffer.from(b.code, 'base64'), projectJson: b.projectJson, commit }, dest)
     return r.ok ? c.json(r) : c.json(r, 409)
   })
 

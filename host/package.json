@@ -15,6 +15,7 @@
     "reset-password": "node --env-file-if-exists=.env --disable-warning=ExperimentalWarning src/reset-password.ts"
   },
   "dependencies": {
+    "@babel/parser": "^7.29.21",
     "@hono/node-server": "^2.1.11",
     "hono": "^4.13.22",
     "qrcode": "^1.5.4",

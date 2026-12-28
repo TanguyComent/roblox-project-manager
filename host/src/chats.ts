@@ -20,6 +20,8 @@ export interface Chat {
   folder_id: number | null
   /** La branche de travail du projet a-t-elle ete ouverte ? Tant que non, le chat n'a que son atelier (aucune branche, aucun depot). */
   branch_open: boolean
+  /** Branche dont part celle du chat (null : la principale). Son travail retourne alors dans cette branche-la, jamais dans la principale (balancing-sync.ts). */
+  base_branch: string | null
   /** Derniere fusion de la branche dans la branche principale (PR GitHub), null si jamais. */
   merged_pr: number | null; merged_url: string | null; merged_method: string | null; merged_at: number | null
   /** Mode de l'agent : executant (il fait tout lui-meme) ou orchestrateur (il delegue les grosses etapes a des sous-agents). */
@@ -151,7 +153,7 @@ export function nextMode(chat: Pick<Chat, 'agent_mode' | 'work_count'>, wanted: 
 export const setAgentMode = (db: Db, chatId: number, mode: AgentMode) => db.prepare('UPDATE chats SET agent_mode = ? WHERE id = ?').run(mode, chatId)
 
 const CHAT_SELECT = `SELECT c.id, c.project_id, c.title, c.branch, c.session_id, c.worker_id, w.name AS worker_name, c.created_at, c.updated_at,
-  c.model, c.effort, c.seen_message_id, c.branch_open, c.folder_id, c.merged_pr, c.merged_url, c.merged_method, c.merged_at,
+  c.model, c.effort, c.seen_message_id, c.branch_open, c.base_branch, c.folder_id, c.merged_pr, c.merged_url, c.merged_method, c.merged_at,
   c.provider, c.session_provider, c.session_account, c.agent_mode, c.context_tokens, c.relay_note, c.relay_count,
   (SELECT COUNT(*) FROM chat_messages m WHERE m.chat_id = c.id) AS message_count,
   (SELECT COUNT(*) FROM chat_messages m WHERE m.chat_id = c.id AND m.role = 'assistant' AND (m.details_json IS NULL OR m.details_json NOT LIKE '{"modeCheck"%')) AS work_count,
