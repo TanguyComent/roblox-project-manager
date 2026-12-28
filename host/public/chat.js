@@ -78,6 +78,34 @@
   // Remplacer tout le HTML rechargerait les <iframe> (l'etat d'un apercu interactif serait perdu a chaque mise a jour) : on ne touche qu'aux messages qui
   // ont change. Deplacer un <iframe> dans la page le recharge aussi : les messages inchanges restent donc exactement ou ils sont.
   const sameHtml = (a, b) => a.outerHTML.replace(/ open=""/g, '') === b.outerHTML.replace(/ open=""/g, '')
+  // Un message qui change est RETOUCHE sur place, jamais remplace : la ligne grise sous une reponse (« il y a 5 min ») change chaque minute, et remplacer tout
+  // le message rechargeait ses pages integrees, qui reprenaient leur hauteur de depart : la vue sautait.
+  const first = (el) => el.classList[0] || ''
+  const alike = (a, b) => {
+    if (a.nodeType !== b.nodeType || a.nodeName !== b.nodeName) return false
+    if (!(a instanceof Element)) return true
+    if (first(a) !== first(b) || a.id !== b.id || (a.dataset.k || '') !== (b.dataset.k || '')) return false
+    if (a.nodeName === 'IFRAME' || a.nodeName === 'IMG') return a.getAttribute('src') === b.getAttribute('src')
+    if (a.nodeName === 'AUDIO') return a.dataset.soundPlayer === b.dataset.soundPlayer
+    return true
+  }
+  const morph = (a, b) => {
+    if (!(a instanceof Element)) { if (a.nodeValue !== b.nodeValue) a.nodeValue = b.nodeValue; return }
+    if (a.nodeName === 'IFRAME' || a.nodeName === 'AUDIO') return // meme source : l'apercu garde son etat et sa hauteur, le son continue
+    // (« open » compris : restoreDetails remet ensuite le choix de l'utilisateur)
+    for (const { name } of Array.from(a.attributes)) if (!b.hasAttribute(name)) a.removeAttribute(name)
+    for (const { name, value } of Array.from(b.attributes)) if (a.getAttribute(name) !== value) a.setAttribute(name, value)
+    const next = Array.from(b.childNodes)
+    let cur = a.firstChild
+    next.forEach((n, i) => {
+      if (cur && alike(cur, n)) { const c = cur; cur = cur.nextSibling; morph(c, n); return }
+      // un element ajoute AVANT celui-ci (une etape avant « L'IA travaille… ») s'insere ; sinon il prend sa place
+      const old = cur
+      a.insertBefore(n, old)
+      if (old && !next.slice(i + 1).some((x) => alike(old, x))) { cur = old.nextSibling; old.remove() }
+    })
+    while (cur) { const c = cur; cur = cur.nextSibling; c.remove() }
+  }
   const patchThread = (container, html) => {
     const tmp = document.createElement('div')
     tmp.innerHTML = html
@@ -93,6 +121,7 @@
       const o = old.get(k)
       let node
       if (o && sameHtml(o, el)) { node = o; old.delete(k) }
+      else if (o && alike(o, el)) { morph(o, el); node = o; old.delete(k) }
       else if (o) { o.replaceWith(el); old.delete(k); node = el }
       else { node = el; if (prev) prev.after(node); else cur.prepend(node) }
       prev = node
@@ -115,41 +144,72 @@
     let timer = 0
     let inflight = false
     let destroyed = false
-    let stuck = true // on suit le bas du fil, sauf si l'utilisateur est remonte lire plus haut
-    let touching = false // doigt pose sur le fil (mobile) : on ne deplace jamais le fil sous le doigt
 
     // --- defilement ---
-    const nearBottom = () => !messages || messages.scrollHeight - messages.scrollTop - messages.clientHeight < 90
-    const toBottom = () => { if (messages && !touching) messages.scrollTop = messages.scrollHeight }
-    // Position de lecture : le premier message visible et son ecart au haut du fil. Une mise a jour REMPLACE le message qui change (souvent celui qu'on lit,
-    // en cours d'ecriture) : le navigateur perd alors son point d'ancrage et le fil sautait (surtout sur mobile). On remet ce message a sa place apres coup.
-    const readingAnchor = () => {
-      if (!messages) return null
+    // Le fil est ancre EN BAS par le navigateur (column-reverse, voir .messages dans app.css) : scrollTop vaut 0 tout en bas et devient negatif en remontant.
+    // En bas, rien n'ecrit donc jamais la position : la page s'affiche directement en bas et y reste, quoi qui grandisse, sur tous les navigateurs.
+    // Le script n'intervient que si l'on est remonte lire plus haut : ce qu'on lit reste en place quand la suite du fil change de taille.
+    let anchor = null // l'element garde en place et son ecart au haut du fil ; null : on est en bas
+    let placed = 0 // derniere position connue ou ecrite par le script : un defilement qui n'y change rien ne vient pas de l'utilisateur
+    let touching = false
+    let scrolledAt = 0 // dernier defilement : jamais de mise a jour sous le doigt ni pendant l'elan (iPad), sauf en bas
+    let waiting = null // mise a jour recue pendant un geste, appliquee juste apres
+    let waitTimer = 0
+    const atBottom = () => !messages || messages.scrollTop >= -4
+    const toBottom = () => { if (messages) { messages.scrollTop = 0; placed = messages.scrollTop; anchor = null } }
+    const offsetOf = (n) => n.getBoundingClientRect().top - messages.getBoundingClientRect().top
+    const readAnchor = () => {
+      if (!messages || !messages.clientHeight) return // volet cache : on garde la position connue
+      anchor = null
+      placed = messages.scrollTop
+      if (atBottom()) return
       const top = messages.getBoundingClientRect().top
       for (const m of messages.querySelectorAll('.thread > [id]')) {
-        const r = m.getBoundingClientRect()
-        if (r.bottom > top + 1) return { id: m.id, offset: r.top - top }
+        const b = m.getBoundingClientRect()
+        if (b.bottom > top + 1) { anchor = { id: m.id, offset: b.top - top }; return }
       }
-      return null
     }
-    const keepAnchor = (a) => {
-      if (!a || !messages) return
-      const m = document.getElementById(a.id)
-      if (!m || !messages.contains(m)) return
-      const delta = (m.getBoundingClientRect().top - messages.getBoundingClientRect().top) - a.offset
-      if (Math.abs(delta) >= 1) messages.scrollTop += delta
+    const keepAnchor = () => {
+      if (!anchor || !messages || !messages.clientHeight) return
+      const n = anchor.node || document.getElementById(anchor.id)
+      if (!n || !messages.contains(n)) return
+      // L'ecart vise reste celui du dernier geste de l'utilisateur, jamais relu ici : Safari arrondit la position, et repartir de la valeur arrondie faisait
+      // remonter le texte d'un pixel a chaque mise a jour.
+      const delta = Math.round(offsetOf(n) - anchor.offset)
+      if (delta) { messages.scrollTop += delta; placed = messages.scrollTop }
     }
     let ro = null
+    let observed = null
+    const observeThread = () => { // le .thread observe ; il n'est remplace que si patchThread doit tout reecrire
+      const t = messages && ro ? messages.querySelector('.thread') : null
+      if (t === observed) return
+      if (observed) ro.unobserve(observed)
+      observed = t
+      if (t) ro.observe(t)
+    }
     if (messages) {
-      messages.addEventListener('scroll', () => { stuck = nearBottom() }, { passive: true })
-      messages.addEventListener('touchstart', () => { touching = true }, { passive: true })
-      const release = () => { touching = false; stuck = nearBottom() }
+      messages.addEventListener('scroll', () => {
+        if (messages.scrollTop === placed) return
+        scrolledAt = Date.now()
+        readAnchor()
+      }, { passive: true })
+      const release = () => { touching = false }
+      messages.addEventListener('touchstart', (e) => {
+        touching = true
+        // la fin du toucher arrive sur l'element touche, meme s'il a ete retire du fil entre-temps : on l'ecoute donc aussi sur lui
+        if (e.target instanceof EventTarget) for (const t of ['touchend', 'touchcancel']) e.target.addEventListener(t, release, { passive: true, once: true })
+      }, { passive: true })
       messages.addEventListener('touchend', release, { passive: true })
       messages.addEventListener('touchcancel', release, { passive: true })
-      toBottom()
-      window.requestAnimationFrame(toBottom)
-      // un volet qui change de taille (division, separation tiree, clavier du telephone) garde le bas du fil visible
-      if (typeof ResizeObserver === 'function') { ro = new ResizeObserver(() => { if (stuck) toBottom() }); ro.observe(messages) }
+      // deplier ou replier un encadre : son titre reste sous le doigt, meme tout en bas du fil
+      messages.addEventListener('click', (e) => {
+        const n = e.target instanceof Element ? e.target.closest('summary') : null
+        if (!n) return
+        anchor = { node: n, offset: offsetOf(n) }
+        window.setTimeout(readAnchor, 300)
+      })
+      // le contenu (image, page integree) ou le volet (clavier, separation tiree) change de taille : appele avant l'affichage, donc sans saut visible
+      if (typeof ResizeObserver === 'function') { ro = new ResizeObserver(keepAnchor); ro.observe(messages); observeThread() }
     }
 
     const showError = (msg) => {
@@ -177,19 +237,27 @@
     if (composer) for (const x of composer.querySelectorAll('textarea, button.send')) if (x.disabled && el.dataset.pending !== 'true') x.dataset.locked = '1'
 
     let lastMeta = null
-    const apply = (j) => {
-      if (messages && j.thread !== lastThread) {
-        const follow = stuck && !touching
-        const anchor = follow ? null : readingAnchor()
-        patchThread(messages, j.thread)
-        lastThread = j.thread
-        restoreDetails(messages)
-        if (follow) toBottom()
-        else keepAnchor(anchor)
+    const showThread = (html) => {
+      window.clearTimeout(waitTimer)
+      waiting = null
+      if (!messages || destroyed || html === lastThread) return
+      if (!atBottom() && (touching || Date.now() - scrolledAt < 250)) {
+        waiting = html
+        waitTimer = window.setTimeout(() => { if (waiting !== null) showThread(waiting) }, 250)
+        return
       }
+      if (messages.scrollTop !== placed || (anchor && anchor.node)) readAnchor()
+      patchThread(messages, html)
+      observeThread()
+      lastThread = html
+      restoreDetails(messages)
+      keepAnchor()
+    }
+    const apply = (j) => {
+      showThread(j.thread)
       const wasPending = el.dataset.pending === 'true'
       setPending(j.pending)
-      if (wasPending && !j.pending && textarea && !textarea.disabled && leaf.uid === focusUid && document.activeElement === document.body) textarea.focus()
+      if (wasPending && !j.pending && textarea && !textarea.disabled && leaf.uid === focusUid && document.activeElement === document.body) textarea.focus({ preventScroll: true })
       const metaEl = el.querySelector('.chat-head .meta')
       if (metaEl && typeof j.meta === 'string' && j.meta && j.meta !== lastMeta) { metaEl.innerHTML = j.meta; lastMeta = j.meta }
       const costEl = el.querySelector('.chat-cost')
@@ -404,7 +472,6 @@
           if (!r.ok) { showError(j.error || 'Envoi impossible.'); return }
           if (!stopping && textarea) { textarea.value = ''; grow() }
           if (!stopping && staged) { staged.textContent = ''; syncIds() }
-          stuck = true
           toBottom()
           poll()
         } catch { showError('Connexion impossible : reessaie.') }
@@ -424,8 +491,8 @@
 
     return {
       el, leaf, poll, showError, setTitle,
-      focusInput: () => { if (textarea && !textarea.disabled) textarea.focus() },
-      destroy: () => { destroyed = true; window.clearTimeout(timer); if (ro) ro.disconnect() },
+      focusInput: () => { if (textarea && !textarea.disabled) textarea.focus({ preventScroll: true }) },
+      destroy: () => { destroyed = true; window.clearTimeout(timer); window.clearTimeout(waitTimer); if (ro) ro.disconnect() },
     }
   }
 

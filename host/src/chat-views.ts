@@ -384,7 +384,7 @@ export function chatPaneHtml(o: ChatPageData & { csrf: string }) {
           ${csrfField(o.csrf)}
           <input type="hidden" name="attachments" value="${o.staged.map((a) => a.id).join(',')}">
           <div class="attach-staged">${stagedHtml(o.staged, base)}</div>
-          <textarea name="prompt" rows="1" maxlength="${MAX_PROMPT}" aria-label="Message" placeholder="Pose une question, decris une interface a imaginer, ou demande une modification du projet…"${o.pending ? ' disabled' : ''}></textarea>
+          <textarea name="prompt" rows="1" maxlength="${MAX_PROMPT}" aria-label="Message" title="Entree pour envoyer · Maj+Entree : nouvelle ligne" placeholder="Pose une question, decris une interface a imaginer, ou demande une modification du projet…"${o.pending ? ' disabled' : ''}></textarea>
           <div class="composer-bar">
             <input type="file" class="file-input" multiple hidden>
             <button class="attach ghost" type="button" aria-label="Joindre des fichiers" title="Joindre des fichiers (ou glisser-deposer, ou coller une image)">${I.clip}</button>
@@ -393,7 +393,6 @@ export function chatPaneHtml(o: ChatPageData & { csrf: string }) {
             ${select('effort', 'Effort de reflexion', EFFORTS, c.effort)}
             ${modeSelect(c)}
             <span class="spacer"></span>
-            <span class="hintline">Entree pour envoyer · Maj+Entree : nouvelle ligne</span>
             <button class="send primary" type="submit" aria-label="Envoyer"${o.pending ? ' disabled' : ''}>${I.send}</button>
             <button class="stop danger" type="submit" formaction="${base}/cancel" formnovalidate>Arreter</button>
           </div>
