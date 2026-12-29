@@ -2,6 +2,7 @@
 import { DEFAULT_ENV_PATH, readConfig, readWorkspace, workspaceProblem, writeConfig, writeWorkspace } from './config.ts'
 import { accountCapabilities, accountHandlers } from './ai-account.ts'
 import { aiHandlers } from './ai.ts'
+import { sweepCompilers } from './compile.ts'
 import { createStudioMcp, studioMcpCommand } from './studio-mcp.ts'
 import { libraryHandlers } from './library.ts'
 import { soundLibraryHandlers } from './sound-library.ts'
@@ -39,6 +40,8 @@ export interface Agent {
   rescan(): Promise<void>
   /** Nettoie les dossiers de travail inutilises (voir git.ts) et journalise le resultat. */
   cleanup(): Promise<SweepResult | null>
+  /** Au lancement du Worker : arrete les compilateurs laisses par un Worker precedent (voir compile.ts). */
+  cleanupCompilers(): Promise<void>
   setWorkspace(dir: string): { ok: true } | { ok: false; error: string }
 }
 
@@ -119,6 +122,14 @@ export function createAgent(o: { envPath?: string; version: string; info: Record
         for (const k of r.kept) log(`nettoyage : ${k.item} conserve (${k.reason})`)
         return r
       } catch (e) { log(`nettoyage impossible : ${e instanceof Error ? e.message : String(e)}`); return null }
+    },
+    async cleanupCompilers() {
+      const ws = readWorkspace(envPath)
+      if (!ws) return
+      try {
+        const n = await sweepCompilers(ws, Date.now() - process.uptime() * 1000)
+        if (n) log(`nettoyage : ${n} compilateur(s) oublie(s) par un lancement precedent arrete(s)`)
+      } catch (e) { log(`nettoyage des compilateurs impossible : ${e instanceof Error ? e.message : String(e)}`) }
     },
     setWorkspace(dir) {
       const value = dir.trim()

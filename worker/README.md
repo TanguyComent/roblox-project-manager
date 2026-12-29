@@ -42,6 +42,9 @@ Les taches travaillent **toujours sur une branche dediee** : la branche principa
 projet quand il n'a plus aucun dossier et reste inutilise. Un dossier n'est supprime que s'il n'a **aucune modification en cours et que son travail est deja pousse** ;
 sinon il est conserve (et signale dans le journal). Il est recree a la demande.
 
+**Compilateurs** : le `rbxtsc -w` lance pour une place de test est arrete a sa liberation. Il est retrouve par sa ligne de commande (dossier de la branche, emplacement), car le sh
+de Git coupe son lien avec npm et `taskkill /T` ne le voit pas. Au demarrage, le Worker arrete aussi ceux qu'un lancement precedent a laisses dans ses dossiers de branches.
+
 Securite : aucun shell, chaque argument est valide (noms de projet et de branche, URL https/ssh sans identifiants), rien hors de l'espace de travail (liens symboliques compris).
 Authentification : par defaut celle de la machine (gestionnaire d'identifiants git, cles ssh) ; le Host peut aussi fournir un `token` GitHub dans la tache : transmis par variables
 d'environnement (jamais en argument ni dans `.git/config`), limite a github.com, et masque dans les journaux.
