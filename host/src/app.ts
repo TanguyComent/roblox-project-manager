@@ -34,6 +34,9 @@ import { soundLibraryRoutes } from './sound-library-routes.ts'
 import { workerChatRoutes } from './worker-chat.ts'
 import { boardRoutes } from './board-routes.ts'
 import { balancingRoutes } from './balancing-routes.ts'
+import { artRoutes } from './art-routes.ts'
+import { MAX_ART_BYTES } from './art.ts'
+import { createCharts, type Charts } from './roblox-charts.ts'
 import { leaseRoutes } from './lease-routes.ts'
 import { cliExec, createRogit, type Rogit } from './rogit.ts'
 import { luneSplice, type Splice } from './place-build.ts'
@@ -49,7 +52,7 @@ export type Env = { Variables: { auth: { session: Session; user: User; token: st
 
 // opts.githubFor : fabrique de client GitHub a partir du jeton d'un utilisateur (remplacable dans les tests).
 // opts.hub : concentrateur des Workers connectes (il doit etre rattache au serveur HTTP : hub.attach(server)).
-export function createApp(db: Db, opts: { githubFor?: GithubFactory; roblox?: RobloxClient; robloxFetch?: typeof fetch; hub?: WorkerHub; publishSleep?: (ms: number) => Promise<void>; rogit?: Rogit; splice?: Splice; meshy?: MeshyClient; meshyFetch?: typeof fetch; eleven?: ElevenLabsClient } = {}) {
+export function createApp(db: Db, opts: { githubFor?: GithubFactory; roblox?: RobloxClient; robloxFetch?: typeof fetch; charts?: Charts; hub?: WorkerHub; publishSleep?: (ms: number) => Promise<void>; rogit?: Rogit; splice?: Splice; meshy?: MeshyClient; meshyFetch?: typeof fetch; eleven?: ElevenLabsClient } = {}) {
   const app = new Hono<Env>()
   // Tentatives de connexion : par adresse IP (large) et par e-mail (strict, uniquement les echecs).
   const ipLimit = new RateLimiter(30, 15 * 60_000)
@@ -72,7 +75,7 @@ export function createApp(db: Db, opts: { githubFor?: GithubFactory; roblox?: Ro
   // --- en-tetes de securite -------------------------------------------------------------------------------------------------
   app.use('*', async (c, next) => {
     await next()
-    if (/^\/(projects\/\d+\/chats\/\d+\/attachments|library|models|generated)\/[0-9a-f]{32}(\/(file|thumb|embed|fbx|animations\/[0-9a-f]{32}\/file))?$/.test(c.req.path) && c.res.headers.has('Content-Security-Policy')) return // fichier joint : politique propre (sandbox), voir chat-routes.ts
+    if (/^\/(projects\/\d+\/chats\/\d+\/attachments|projects\/\d+\/art\/(files|elements\/[a-z]+)|library|models|generated)\/[0-9a-f]{32}(\/(file|thumb|embed|fbx|animations\/[0-9a-f]{32}\/file))?$/.test(c.req.path) && c.res.headers.has('Content-Security-Policy')) return // fichier joint : politique propre (sandbox), voir chat-routes.ts
     if (c.req.path.startsWith('/preview/')) return // les apercus d'interface portent leur propre politique (voir preview-routes.ts)
     if (/^\/projects\/\d+\/chats\/\d+\/messages\/\d+\/pages\/\d+$/.test(c.req.path) && c.res.headers.has('Content-Security-Policy')) return // page ```rpm-page : politique propre (sandbox), voir chat-routes.ts
     c.header('Content-Security-Policy', "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; media-src 'self'; connect-src 'self'; frame-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'")
@@ -99,8 +102,9 @@ export function createApp(db: Db, opts: { githubFor?: GithubFactory; roblox?: Ro
   const buildBody = bodyLimit({ maxSize: 200 * 1024 * 1024, onError: (c) => c.json({ error: 'Place du code trop grosse (140 Mo maximum).' }, 413) }) // un fichier de place en base64
   const drawingBody = bodyLimit({ maxSize: 8 * 1024 * 1024, onError: (c) => c.json({ error: 'Dessin trop charge : continue dans un nouveau dessin.' }, 413) })
   const sheetBody = bodyLimit({ maxSize: 1024 * 1024, onError: (c) => c.json({ error: "Trop de modifications d'un coup : enregistre en plusieurs fois." }, 413) })
+  const artBody = bodyLimit({ maxSize: MAX_ART_BYTES + 64 * 1024, onError: (c) => c.json({ error: `Image trop grosse (${MAX_ART_BYTES / 1048576} Mo maximum).` }, 413) })
   const uploadBody = bodyLimit({ maxSize: config.attach.maxFile + 64 * 1024, onError: (c) => c.json({ error: `Fichier trop gros (${Math.round(config.attach.maxFile / 1048576)} Mo maximum).` }, 413) })
-  app.use('*', (c, next) => (/^\/projects\/\d+\/chats\/\d+\/messages$/.test(c.req.path) ? chatBody(c, next) : /^\/projects\/\d+\/chats\/\d+\/attachments$/.test(c.req.path) ? uploadBody(c, next) : c.req.path === '/models/upload' ? modelBody(c, next) : c.req.path === '/api/worker/models' ? workerModelBody(c, next) : c.req.path === '/api/worker/models/animations' ? workerAnimBody(c, next) : c.req.path === '/api/worker/generated-images' && c.req.method === 'POST' ? generatedBody(c, next) : c.req.path === '/library/upload-zip' ? zipBody(c, next) : c.req.path === '/library/upload' ? libraryBody(c, next) : c.req.path === '/sounds/upload' ? soundBody(c, next) : c.req.path === '/sounds/upload-zip' ? soundZipBody(c, next) : c.req.path === '/api/worker/previews' ? previewBody(c, next) : c.req.path === '/api/worker/place-lease' ? placeBody(c, next) : c.req.path === '/api/worker/develop-build' ? buildBody(c, next) : /^\/projects\/\d+\/balancing\/save$/.test(c.req.path) ? sheetBody(c, next) : /^\/projects\/\d+\/boards\/\d+\/upload$/.test(c.req.path) ? uploadBody(c, next) : /^\/projects\/\d+\/boards\/\d+\/drawing$/.test(c.req.path) ? drawingBody(c, next) : /^\/projects\/\d+\/boards\/\d+\/(create|update|paste)$/.test(c.req.path) ? chatBody(c, next) : smallBody(c, next)))
+  app.use('*', (c, next) => (/^\/projects\/\d+\/chats\/\d+\/messages$/.test(c.req.path) ? chatBody(c, next) : /^\/projects\/\d+\/chats\/\d+\/attachments$/.test(c.req.path) ? uploadBody(c, next) : c.req.path === '/models/upload' ? modelBody(c, next) : c.req.path === '/api/worker/models' ? workerModelBody(c, next) : c.req.path === '/api/worker/models/animations' ? workerAnimBody(c, next) : c.req.path === '/api/worker/generated-images' && c.req.method === 'POST' ? generatedBody(c, next) : c.req.path === '/library/upload-zip' ? zipBody(c, next) : c.req.path === '/library/upload' ? libraryBody(c, next) : c.req.path === '/sounds/upload' ? soundBody(c, next) : c.req.path === '/sounds/upload-zip' ? soundZipBody(c, next) : c.req.path === '/api/worker/previews' ? previewBody(c, next) : c.req.path === '/api/worker/place-lease' ? placeBody(c, next) : c.req.path === '/api/worker/develop-build' ? buildBody(c, next) : c.req.path === '/api/worker/art-image' || /^\/projects\/\d+\/art\/assets\/upload$/.test(c.req.path) ? artBody(c, next) : /^\/projects\/\d+\/balancing\/save$/.test(c.req.path) ? sheetBody(c, next) : /^\/projects\/\d+\/boards\/\d+\/upload$/.test(c.req.path) ? uploadBody(c, next) : /^\/projects\/\d+\/boards\/\d+\/drawing$/.test(c.req.path) ? drawingBody(c, next) : /^\/projects\/\d+\/boards\/\d+\/(create|update|paste)$/.test(c.req.path) ? chatBody(c, next) : smallBody(c, next)))
 
   // --- controle d'origine : toute requete qui modifie l'etat doit venir de ce site ----------------------------------------------
   app.use('*', async (c, next) => {
@@ -171,6 +175,7 @@ export function createApp(db: Db, opts: { githubFor?: GithubFactory; roblox?: Ro
   app.get('/static/models.js', asset('models.js', 'text/javascript'))
   app.get('/static/board-draw.js', asset('board-draw.js', 'text/javascript'))
   app.get('/static/boards.js', asset('boards.js', 'text/javascript'))
+  app.get('/static/art.js', asset('art.js', 'text/javascript'))
   app.get('/static/balancing.js', asset('balancing.js', 'text/javascript'))
   app.get('/static/balancing-core.js', asset('balancing-core.js', 'text/javascript'))
   app.get('/static/image-modal.js', asset('image-modal.js', 'text/javascript'))
@@ -221,6 +226,7 @@ export function createApp(db: Db, opts: { githubFor?: GithubFactory; roblox?: Ro
   workerChatRoutes(app, { db })
   boardRoutes(app, { db, html, csrfOk, requireFull: shared.requireFull })
   balancingRoutes(app, { db, hub, startChat, html, csrfOk, githubFor, requireFull: shared.requireFull })
+  artRoutes(app, { db, hub, charts: opts.charts ?? createCharts(db, { fetchImpl: opts.robloxFetch }), html, csrfOk, requireFull: shared.requireFull })
   soundLibraryRoutes(app, { db, hub, roblox, html, form, csrfOk, requireFull: shared.requireFull })
   libraryRoutes(app, { db, hub, roblox, html, form, csrfOk, requireFull: shared.requireFull })
   previewRoutes(app, { db })

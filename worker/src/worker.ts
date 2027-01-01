@@ -2,7 +2,7 @@
 import { defaultHandlers, JobCancelled, type JobHandler } from './jobs.ts'
 import { downloadAttachment } from './attachments.ts'
 import { downloadLibraryImage, publishLibrary, searchLibrary } from './library.ts'
-import { hostAiAccountApi, hostBoardApi, hostChatTitleApi, hostImageApi, hostMeshyApi, hostModelSink, hostModelsApi, hostPlacesApi, hostSoundApi, uploadPreview } from './upload.ts'
+import { hostAiAccountApi, hostArtApi, hostBoardApi, hostChatTitleApi, hostImageApi, hostMeshyApi, hostModelSink, hostModelsApi, hostPlacesApi, hostSoundApi, uploadPreview } from './upload.ts'
 import { CLOSE, PROTOCOL_VERSION, WORKER_WS_PATH, type Capability, type HostMessage, type WorkerMessage } from './protocol.ts'
 
 export type WorkerState = 'connecting' | 'connected' | 'waiting' | 'stopped' | 'rejected'
@@ -81,6 +81,7 @@ export function startWorker(opts: WorkerOptions): RunningWorker {
         soundApi: hostSoundApi(opts.hostUrl, opts.token, jobId),
         placesApi: hostPlacesApi(opts.hostUrl, opts.token, jobId),
         chatTitleApi: hostChatTitleApi(opts.hostUrl, opts.token, jobId),
+        artApi: hostArtApi(opts.hostUrl, opts.token, jobId),
         aiAccountApi: hostAiAccountApi(opts.hostUrl, opts.token, jobId),
         hide: (s) => { if (s.length >= 8) secrets.push(s) },
         publishLibrary: (ids) => publishLibrary(opts.hostUrl, opts.token, ids),

@@ -161,6 +161,27 @@ modifiees changent. Tout passe par l'API GitHub avec le jeton du compte (`src/ba
   pendant la publication, aucun agent ne peut la reserver. Release : il faut taper le nom du projet. La place doit etre fermee dans Studio. Un Worker qui n'a pas
   construit la branche demandee (version trop ancienne) est refuse.
 
+### Thumbnails / Icons : l'atelier de visuels
+
+Onglet « Thumbnails / Icons » d'un projet : des icones ou des thumbnails **en masse**, toutes differentes, pour tester des publicites. Un **lot** = un type, un genre Roblox
+(ou un mot libre) et une quantite de 1 a 50. `src/art.ts` le fait avancer, page ouverte ou non :
+
+1. **Collecte** (Host, `src/roblox-charts.ts`) : les meilleurs jeux du genre, ceux qui montent d'abord, et leurs images. Classements et recherche publics de Roblox, **non documentes** : si l'un tombe,
+   les autres sources suffisent, et on peut donner des liens de jeux. Les genres, vite limites par Roblox, sont gardes en base (`roblox_games`). Les jeux du projet sont exclus.
+2. **Analyse** (Worker, `art.plan`, Claude) : lit le Contexte et le code du jeu, regarde les images du genre, en tire 3 a 5 *core fantasies* et 6 a 12 *patterns*, puis ecrit un brief par image.
+3. **Generation** (Worker, `art.render`, Codex) : deux images a la fois, avec jusqu'a 4 elements du jeu en reference ; chacune est gardee des qu'elle est prete.
+4. **Controle** (Worker, `art.review`, Claude) : les quasi-doublons et les images ratees sont ecartes (pas supprimes) et remplaces, une fois, 30 % du lot au plus.
+
+- **La variete est comptee, pas seulement demandee.** Chaque brief choisit une valeur par axe (arrangement, cadrage, couleurs, decor, emotion, rendu, personnages, texte) dans les listes de
+  `src/art-axes.ts`, chacune avec sa part maximale ; un meme element du jeu (un boss, une arme) est compte aussi, quel que soit le sujet annonce. `worker/src/art-variety.ts` compte, compare les briefs deux a deux et renvoie a l'agent ce qui se repete. Pour changer le dosage : `art-axes.ts`.
+- **Images des autres jeux** : Claude les regarde pour l'analyse, le generateur ne les recoit **jamais**.
+- **Elements du jeu** : captures deposees, images de la bibliotheque, images du Contexte, modeles 3D faits dans les chats du projet.
+- **Interruption** (limite de Codex, Worker coupe, arret) : rien n'est perdu, « Reprendre » ne fait que ce qui manque. Une deconnexion du Worker relance la tache toute seule.
+- **D'autres comme celle-ci** : un lot autour d'une image reussie ; le sujet et l'idee restent, le reste change.
+- **Export** : les images affichees, a la taille de Roblox (1920 x 1080 ou 1024 x 1024, 3 Mo au plus), avec `images.csv` (les axes de chacune) pour relier les resultats des pubs aux idees testees.
+
+Fichiers dans `DATA_DIR/art`. La publication sur Roblox et la mesure des resultats restent a faire.
+
 ## Securite
 
 - Mots de passe : scrypt (N=2^15) ; secrets A2F chiffres en AES-256-GCM (cle dans `DATA_DIR/secret.key` ou `HOST_SECRET_KEY`).

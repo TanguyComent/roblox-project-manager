@@ -3,6 +3,7 @@ import { serve } from '@hono/node-server'
 import { createApp } from './app.ts'
 import { config } from './config.ts'
 import { openDb } from './db.ts'
+import { sweepArt } from './art.ts'
 import { sweepBoards } from './boards.ts'
 import { purgeStaged } from './attachments.ts'
 import { sweepDrafts } from './models.ts'
@@ -22,6 +23,7 @@ setInterval(() => sweepGenerated(db), 6 * 3600_000).unref()
 
 sweepBoards(db) // tableaux du contexte : elements supprimes depuis plus de 30 jours, images inutilisees
 setInterval(() => sweepBoards(db), 6 * 3600_000).unref()
+sweepArt(db) // atelier de visuels : images des projets supprimes
 
 const hub = new WorkerHub(db)
 const server = serve({ fetch: createApp(db, { hub }).fetch, port: config.port, hostname: config.host }, (info) => {

@@ -174,7 +174,7 @@ export function aiAccountRoutes(app: Hono<Env>, ctx: Ctx) {
     const worker = token ? findWorkerByToken(db, token) : undefined
     if (!worker) return c.json({ error: 'Jeton invalide.' }, 403)
     const jobId = /^\d{1,12}$/.test(String(rawJob ?? '')) ? Number(rawJob) : 0
-    const row = db.prepare("SELECT kind, payload_json FROM jobs WHERE id = ? AND worker_id = ? AND user_id = ? AND status = 'running' AND kind IN ('ai.chat', 'library.sort', 'library.find', 'sound.sort', 'sound.find', 'ai.usage', 'codex.login')")
+    const row = db.prepare("SELECT kind, payload_json FROM jobs WHERE id = ? AND worker_id = ? AND user_id = ? AND status = 'running' AND kind IN ('ai.chat', 'library.sort', 'library.find', 'sound.sort', 'sound.find', 'ai.usage', 'codex.login', 'art.plan', 'art.render', 'art.review')")
       .get(jobId, worker.id, worker.user_id) as { kind: string; payload_json: string } | undefined
     const provider = String(rawProvider ?? '')
     if (!row || !providerOk(provider)) return c.json({ error: 'Aucune tache IA en cours sur ce Worker.' }, 403)

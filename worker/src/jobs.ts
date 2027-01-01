@@ -31,6 +31,8 @@ export interface JobContext {
   placesApi?: import('./place-tools.ts').PlacesApi
   /** Premier message d'un chat : enregistre le nom choisi par l'IA ; le Host renvoie le titre et la branche du chat (a utiliser pour ce tour). */
   chatTitleApi?(title: string): Promise<{ title: string; branch: string }>
+  /** Atelier de visuels : le lot d'images de cette tache (taches art.*, voir art.ts). */
+  artApi?: import('./art.ts').ArtApi
   /** Compte IA choisi sur le site : secret de cette tache, pourcentages releves (voir ai-account.ts). */
   aiAccountApi?: import('./ai-account.ts').AiAccountApi
   /** Masque cette valeur dans tout ce que la tache renvoie au Host ou ecrit dans le journal. */

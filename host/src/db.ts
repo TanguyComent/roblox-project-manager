@@ -802,6 +802,76 @@ export const MIGRATIONS = [
      model_id TEXT NOT NULL REFERENCES models(id) ON DELETE CASCADE
    );
    CREATE INDEX model_aliases_model ON model_aliases(model_id);`,
+
+  // 55 : atelier de visuels (voir art.ts). art_batches : une demande (type, genre, quantite) et son avancement ; art_refs : icones / thumbnails des meilleurs jeux du genre ;
+  // art_images : un brief, puis son image (brief_json : ses axes de variete, son texte, ses elements du jeu) ; art_assets : elements du jeu choisis par l'utilisateur
+  // (capture deposee, image de la bibliotheque ou modele 3D). Fichiers dans DATA_DIR/art/<id>. roblox_games : genre des jeux deja demandes a Roblox.
+  `CREATE TABLE art_batches (
+     id INTEGER PRIMARY KEY AUTOINCREMENT,
+     project_id INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+     user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+     kind TEXT NOT NULL CHECK (kind IN ('icon', 'thumbnail')),
+     genre TEXT NOT NULL,
+     count INTEGER NOT NULL,
+     note TEXT NOT NULL DEFAULT '',
+     links TEXT NOT NULL DEFAULT '[]',
+     seed_json TEXT,
+     status TEXT NOT NULL CHECK (status IN ('collecting', 'planning', 'rendering', 'reviewing', 'done', 'failed', 'cancelled')),
+     job_id INTEGER,
+     reviewed INTEGER NOT NULL DEFAULT 0,
+     restarts INTEGER NOT NULL DEFAULT 0,
+     analysis_json TEXT NOT NULL DEFAULT '{}',
+     message TEXT NOT NULL DEFAULT '',
+     created_at INTEGER NOT NULL,
+     updated_at INTEGER NOT NULL
+   );
+   CREATE INDEX art_batches_project ON art_batches(project_id, id DESC);
+   CREATE INDEX art_batches_job ON art_batches(job_id);
+   CREATE TABLE art_refs (
+     id TEXT PRIMARY KEY,
+     batch_id INTEGER NOT NULL REFERENCES art_batches(id) ON DELETE CASCADE,
+     n INTEGER NOT NULL,
+     universe_id INTEGER NOT NULL,
+     place_id INTEGER,
+     name TEXT NOT NULL,
+     players INTEGER NOT NULL DEFAULT 0,
+     rating REAL,
+     why TEXT NOT NULL DEFAULT '',
+     mime TEXT NOT NULL
+   );
+   CREATE INDEX art_refs_batch ON art_refs(batch_id, n);
+   CREATE TABLE art_images (
+     id TEXT PRIMARY KEY,
+     batch_id INTEGER NOT NULL REFERENCES art_batches(id) ON DELETE CASCADE,
+     n INTEGER NOT NULL,
+     status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'ready', 'failed')),
+     brief_json TEXT NOT NULL,
+     error TEXT NOT NULL DEFAULT '',
+     favorite INTEGER NOT NULL DEFAULT 0,
+     rejected TEXT NOT NULL DEFAULT '',
+     mime TEXT NOT NULL DEFAULT '',
+     width INTEGER NOT NULL DEFAULT 0,
+     height INTEGER NOT NULL DEFAULT 0,
+     created_at INTEGER NOT NULL,
+     done_at INTEGER,
+     UNIQUE (batch_id, n)
+   );
+   CREATE TABLE art_assets (
+     id TEXT PRIMARY KEY,
+     project_id INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+     source TEXT NOT NULL CHECK (source IN ('upload', 'library', 'model')),
+     ref TEXT NOT NULL,
+     name TEXT NOT NULL,
+     mime TEXT NOT NULL DEFAULT '',
+     created_at INTEGER NOT NULL,
+     UNIQUE (project_id, source, ref)
+   );
+   CREATE TABLE roblox_games (
+     universe_id INTEGER PRIMARY KEY,
+     genre_l1 TEXT NOT NULL DEFAULT '',
+     genre_l2 TEXT NOT NULL DEFAULT '',
+     fetched_at INTEGER NOT NULL
+   );`,
 ]
 
 export function openDb(file?: string): Db {

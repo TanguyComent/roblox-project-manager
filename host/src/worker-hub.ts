@@ -31,6 +31,13 @@ export class WorkerHub {
     failOrphanedJobs(db)
   }
 
+  /** Previent quand une tache se termine (reussie, en echec ou annulee), une fois l'etat du hub a jour : l'atelier de visuels enchaine ses etapes, page ouverte ou non. */
+  onFinish?: (jobId: number) => void
+  private finish(jobId: number, ...rest: [Parameters<typeof finishJob>[2], unknown?, string?]) {
+    finishJob(this.db, jobId, ...rest)
+    if (this.onFinish) setImmediate(() => this.onFinish?.(jobId))
+  }
+
   // --- connexion --------------------------------------------------------------------------------------------------------------
   /** Branche le hub sur le serveur HTTP : seules les demandes d'upgrade vers /ws/worker sont prises. */
   attach(server: Server) {
@@ -102,9 +109,9 @@ export class WorkerHub {
     }
     if (msg.type === 'result') {
       if (!this.owns(conn, msg.jobId)) return
-      if (msg.cancelled) finishJob(this.db, msg.jobId, 'cancelled', msg.output, msg.error)
-      else if (msg.ok) finishJob(this.db, msg.jobId, 'succeeded', msg.output)
-      else finishJob(this.db, msg.jobId, 'failed', msg.output, msg.error ?? 'La tache a echoue.')
+      if (msg.cancelled) this.finish(msg.jobId, 'cancelled', msg.output, msg.error)
+      else if (msg.ok) this.finish(msg.jobId, 'succeeded', msg.output)
+      else this.finish(msg.jobId, 'failed', msg.output, msg.error ?? 'La tache a echoue.')
       conn.busy.delete(msg.jobId)
       this.dispatch(conn.userId)
     }
@@ -114,7 +121,7 @@ export class WorkerHub {
   private owns(conn: Conn, jobId: number) { return typeof jobId === 'number' && conn.busy.has(jobId) }
 
   private interrupt(conn: Conn, reason: string) {
-    for (const jobId of conn.busy) finishJob(this.db, jobId, 'failed', undefined, `${reason} pendant l'execution de la tache.`)
+    for (const jobId of conn.busy) this.finish(jobId, 'failed', undefined, `${reason} pendant l'execution de la tache.`)
     conn.busy.clear()
   }
 
@@ -162,11 +169,11 @@ export class WorkerHub {
   cancel(userId: number, jobId: number): boolean {
     const job = getJob(this.db, userId, jobId)
     if (!job) return false
-    if (job.status === 'queued') { finishJob(this.db, jobId, 'cancelled', undefined, 'Annulee avant son execution.'); return true }
+    if (job.status === 'queued') { this.finish(jobId, 'cancelled', undefined, 'Annulee avant son execution.'); return true }
     if (job.status === 'running' && job.worker_id !== null) {
       const c = this.conns.get(job.worker_id)
       if (c && c.busy.has(jobId)) { this.send(c.ws, { type: 'cancel', jobId }); return true }
-      finishJob(this.db, jobId, 'cancelled', undefined, 'Annulee (Worker injoignable).')
+      this.finish(jobId, 'cancelled', undefined, 'Annulee (Worker injoignable).')
       return true
     }
     return false

@@ -165,6 +165,24 @@ export function hostChatTitleApi(hostUrl: string, token: string, jobId: number, 
   }
 }
 
+/** Atelier de visuels : ce qu'il faut pour traiter le lot de cette tache, ses fichiers, et le depot de chaque image des qu'elle est prete. */
+export function hostArtApi(hostUrl: string, token: string, jobId: number, fetchImpl: typeof fetch = fetch): import('./art.ts').ArtApi {
+  const url = (path: string, params: Record<string, string> = {}) => { const u = new URL(path, hostUrl); for (const [k, v] of Object.entries({ jobId: String(jobId), ...params })) u.searchParams.set(k, v); return u }
+  return {
+    input: () => hostJson(url('/api/worker/art'), token, { method: 'GET', timeoutMs: 30_000 }, fetchImpl),
+    async file(key) {
+      const res = await fetchImpl(url('/api/worker/art-file', { key }), { headers: { Authorization: `Bearer ${token}` }, signal: AbortSignal.timeout(60_000) })
+      if (!res.ok) throw new Error(`refuse par le Host (${res.status})`)
+      return Buffer.from(await res.arrayBuffer())
+    },
+    async save(id, data) {
+      const res = await fetchImpl(url('/api/worker/art-image', { id }), { method: 'POST', headers: { 'Content-Type': 'application/octet-stream', Authorization: `Bearer ${token}` }, body: new Uint8Array(data), signal: AbortSignal.timeout(120_000) })
+      if (!res.ok) { const b = (await res.json().catch(() => ({}))) as { error?: unknown }; throw new Error(typeof b.error === 'string' ? b.error : `refuse par le Host (${res.status})`) }
+    },
+    async fail(id, error) { await hostJson(url('/api/worker/art-image', { id, error: error.slice(0, 300) }), token, { method: 'POST', timeoutMs: 30_000 }, fetchImpl) },
+  }
+}
+
 /** Le contexte du projet (boards) : arborescence, lecture, recherche, images, pose, suppression et restauration d'elements. Le Host retrouve le projet par la tache (jobId). */
 export function hostBoardApi(hostUrl: string, token: string, jobId: number, fetchImpl: typeof fetch = fetch): import('./board-tools.ts').BoardApi {
   const url = (path: string, params: Record<string, string> = {}) => {
