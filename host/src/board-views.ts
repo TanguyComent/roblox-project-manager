@@ -1,4 +1,4 @@
-// Page d'un tableau blanc du contexte v2 : la coque (onglets, fil d'Ariane, outils) ; les elements sont dessines par public/boards.js a partir des donnees de la page.
+// Page d'un tableau blanc du contexte d'un projet : la coque (onglets, fil d'Ariane, outils) ; les elements sont dessines par public/boards.js a partir des donnees de la page.
 import { BOARD_LIMITS, COLORS, type Board, type ItemView } from './boards.ts'
 import { projectTabs } from './project-views.ts'
 import type { Project } from './projects.ts'
@@ -24,8 +24,8 @@ export function boardPage(o: Viewer & { project: Project; path: Board[]; items: 
   const name = (b: Board) => esc(b.root ? 'Accueil' : `${b.icon} ${b.title}`.trim())
   const crumbs = o.path.map((b) => (b === board ? `<span class="bd-crumb" aria-current="page">${name(b)}</span>` : `<a class="bd-crumb" data-drop-board="${b.id}" href="${base}/${b.id}">${name(b)}</a>`)).join('<i aria-hidden="true">/</i>')
   // des donnees, pas du code : un bloc JSON n'est jamais execute ; « < » est echappe pour ne pas pouvoir fermer la balise
-  const data = JSON.stringify({ url: `${base}/${board.id}`, base, csrf: o.csrf, board: board.id, picker: `/projects/${o.project.id}/context/picker.json`, colors: COLORS, limits: BOARD_LIMITS, items: o.items }).replace(/</g, '\\u003c')
-  return appPage(`${board.root ? 'Contexte v2' : board.title} · ${o.project.name}`, o, 'projects', `
+  const data = JSON.stringify({ url: `${base}/${board.id}`, base, csrf: o.csrf, board: board.id, picker: `/projects/${o.project.id}/boards/picker.json`, colors: COLORS, limits: BOARD_LIMITS, items: o.items }).replace(/</g, '\\u003c')
+  return appPage(`${board.root ? 'Contexte' : board.title} · ${o.project.name}`, o, 'projects', `
 <div class="board-app">
   <header class="bd-head"><a class="bd-project" href="/projects/${o.project.id}">${esc(o.project.name)}</a>${projectTabs(o.project, 'boards')}</header>
   <div class="bd-body">

@@ -222,6 +222,7 @@ export function recalc(model) {
     const cell = row?.cells[c]
     if (!cell) return undefined
     const f = formulaOf(x.cols.get(c) ?? {}, cell)
+    if (f === null && cell.kind === 'list') return fail(`« ${x.t.kind === 'data' ? `${r}.${c}` : r} » est une liste, inutilisable dans une formule`)
     if (f === null) return cell.kind === 'code' ? fail(`« ${x.t.kind === 'vars' ? r : `${r}.${c}`} » est calcule par le code : sa valeur n'est pas connue ici`) : cell.value
     const k = key(x.t.id, r, c)
     let res = results.get(k)

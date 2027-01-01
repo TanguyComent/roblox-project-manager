@@ -1,4 +1,4 @@
-// Contexte v2 : le tableau blanc. Les elements viennent du bloc JSON de la page (voir src/board-views.ts) ; chaque geste est applique tout de suite a l'ecran, puis
+// Contexte : le tableau blanc. Les elements viennent du bloc JSON de la page (voir src/board-views.ts) ; chaque geste est applique tout de suite a l'ecran, puis
 // enregistre par un appel JSON (un seul a la fois, dans l'ordre). En cas de refus du serveur, le tableau est relu. Le Markdown est rendu par le serveur (champ html, sur).
 (() => {
   const cfg = JSON.parse(document.getElementById('bd-data').textContent)

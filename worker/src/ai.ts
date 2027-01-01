@@ -26,7 +26,6 @@ import { soundTools } from './sound-tools.ts'
 import { SOFTWARE_LABEL, software3dOf, type Software3d } from './sculta.ts'
 import { ModelSync, uploadModels, type ModelResult } from './models.ts'
 import { modelPublishTools, parseModels } from './model-publish-tools.ts'
-import { vaultContext, vaultTools } from './vault-tools.ts'
 import { boardContext, boardTools } from './board-tools.ts'
 import { chatTools, type ChatToolsState } from './chat-tools.ts'
 import { placeTools } from './place-tools.ts'
@@ -79,7 +78,7 @@ export interface AiOptions {
 export const DEFAULT_ALLOW = ['Read', 'Edit', 'Write', 'Glob', 'Grep', 'Bash(git *)']
 export const DEFAULT_DENY = ['Bash(git push *)', 'Bash(git push)', 'Bash(git * push *)', 'Bash(git * push)', 'Bash(git remote *)', 'Bash(git * remote *)', 'Bash(*rogit*)', 'WebFetch', 'WebSearch']
 /** Nos outils (serveur « rpm », voir chat-tools.ts) : les seuls outils MCP autorises. */
-export const TOOL_ALLOW = ['mcp__rpm__ui_preview', 'mcp__rpm__project', 'mcp__rpm__library_search', 'mcp__rpm__library_get', 'mcp__rpm__library_publish', 'mcp__rpm__model_build', 'mcp__rpm__model_search', 'mcp__rpm__model_get', 'mcp__rpm__model_texture', 'mcp__rpm__model_publish', 'mcp__rpm__vault_search', 'mcp__rpm__vault_read', 'mcp__rpm__vault_write', 'mcp__rpm__vault_attach', 'mcp__rpm__progress_update', 'mcp__rpm__board_list', 'mcp__rpm__board_read', 'mcp__rpm__board_search', 'mcp__rpm__board_create', 'mcp__rpm__board_delete', 'mcp__rpm__board_restore', 'mcp__rpm__image_generate', 'mcp__rpm__image_reference', 'mcp__rpm__meshy_generate', 'mcp__rpm__meshy_texture', 'mcp__rpm__meshy_reduce', 'mcp__rpm__sound_generate', 'mcp__rpm__sound_search', 'mcp__rpm__sound_publish', 'mcp__rpm__test_place']
+export const TOOL_ALLOW = ['mcp__rpm__ui_preview', 'mcp__rpm__project', 'mcp__rpm__library_search', 'mcp__rpm__library_get', 'mcp__rpm__library_publish', 'mcp__rpm__model_build', 'mcp__rpm__model_search', 'mcp__rpm__model_get', 'mcp__rpm__model_texture', 'mcp__rpm__model_publish', 'mcp__rpm__board_list', 'mcp__rpm__board_read', 'mcp__rpm__board_search', 'mcp__rpm__board_create', 'mcp__rpm__board_delete', 'mcp__rpm__board_restore', 'mcp__rpm__image_generate', 'mcp__rpm__image_reference', 'mcp__rpm__meshy_generate', 'mcp__rpm__meshy_texture', 'mcp__rpm__meshy_reduce', 'mcp__rpm__sound_generate', 'mcp__rpm__sound_search', 'mcp__rpm__sound_publish', 'mcp__rpm__test_place']
 
 const MAX_PROMPT = 20_000
 const MAX_DIFF = 30_000
@@ -121,12 +120,12 @@ function toolSummary(name: string, input: Record<string, unknown>, cwd: string):
     case 'mcp__rpm__image_reference': return input.id ? "Lecture d'une image validee" : "Images validees par l'utilisateur"
     case 'mcp__rpm__meshy_generate': return input.task ? `Meshy : suite de la generation « ${String(input.name ?? '')} »` : `Meshy : generation du maillage « ${String(input.name ?? '')} »`
     case 'mcp__rpm__meshy_texture': return `Meshy : texture de « ${String(input.name ?? '')} »`
-    case 'mcp__rpm__board_list': return 'Contexte v2 : liste des boards'
-    case 'mcp__rpm__board_read': return input.item ? `Contexte v2 : lecture de l'element #${String(input.item)}` : `Contexte v2 : lecture du board ${input.board ? String(input.board) : "d'accueil"}`
-    case 'mcp__rpm__board_search': return `Contexte v2 : recherche « ${clip(String(input.query ?? ''), 80)} »`
-    case 'mcp__rpm__board_delete': return `Contexte v2 : suppression de ${Array.isArray(input.ids) ? input.ids.length : 0} element(s)`
-    case 'mcp__rpm__board_restore': return `Contexte v2 : restauration de ${Array.isArray(input.ids) ? input.ids.length : 0} element(s)`
-    case 'mcp__rpm__board_create': return `Contexte v2 : pose de ${Array.isArray(input.items) ? input.items.length : 0} element(s)`
+    case 'mcp__rpm__board_list': return 'Contexte : liste des boards'
+    case 'mcp__rpm__board_read': return input.item ? `Contexte : lecture de l'element #${String(input.item)}` : `Contexte : lecture du board ${input.board ? String(input.board) : "d'accueil"}`
+    case 'mcp__rpm__board_search': return `Contexte : recherche « ${clip(String(input.query ?? ''), 80)} »`
+    case 'mcp__rpm__board_delete': return `Contexte : suppression de ${Array.isArray(input.ids) ? input.ids.length : 0} element(s)`
+    case 'mcp__rpm__board_restore': return `Contexte : restauration de ${Array.isArray(input.ids) ? input.ids.length : 0} element(s)`
+    case 'mcp__rpm__board_create': return `Contexte : pose de ${Array.isArray(input.items) ? input.items.length : 0} element(s)`
     case 'mcp__rpm__sound_generate': return `${input.kind === 'music' ? 'Creation d\'une musique' : 'Creation d\'un son'} : ${clip(String(input.title ?? ''), 80)}`
     case 'mcp__rpm__sound_search': return input.query ? `Recherche d'un son : ${clip(String(input.query), 80)}` : 'Liste des sons disponibles'
     case 'mcp__rpm__sound_publish': return `Publication de ${Array.isArray(input.ids) ? input.ids.length : 0} son(s) sur Roblox`
@@ -213,9 +212,8 @@ TU ES UN SOUS-AGENT : l'agent principal t'a confie une etape. Fais-la entieremen
 `
 
 export const relayPrompt = (tokens: number) => `[Relais automatique]
-Cette conversation devient longue (contexte d'environ ${Math.round(tokens / 1000)}k tokens) : la suite continuera dans une conversation NEUVE qui ne verra que ton compte rendu ci-dessous (et l'avancement du projet).
-1. Si l'avancement du projet a change et que l'outil progress_update existe, mets-le a jour.
-2. Puis reponds UNIQUEMENT par un compte rendu de relais (400 mots au plus) : la demande en cours et son objectif, ce qui est fait, les decisions et preferences de l'utilisateur, les fichiers, images et modeles cles (chemins exacts), la place de test eventuelle, et ce qui reste a faire. N'appelle aucun autre outil et n'ajoute aucun bloc rpm-*.`
+Cette conversation devient longue (contexte d'environ ${Math.round(tokens / 1000)}k tokens) : la suite continuera dans une conversation NEUVE qui ne verra que ton compte rendu ci-dessous.
+Reponds UNIQUEMENT par un compte rendu de relais (400 mots au plus) : la demande en cours et son objectif, ce qui est fait, les decisions et preferences de l'utilisateur, les fichiers, images et modeles cles (chemins exacts), la place de test eventuelle, et ce qui reste a faire. N'appelle aucun outil et n'ajoute aucun bloc rpm-*.`
 
 /** Le contexte complet (regles, atelier, branche) est renvoye au plus tous les N messages meme s'il n'a pas change : la compaction automatique de Claude peut en resumer les details. */
 export const CONTEXT_REFRESH = 10
@@ -372,7 +370,7 @@ export const IMAGE_GEN_CONTEXT = `IMAGES GENEREES (Codex) : image_generate cree 
 - MODELE 3D : une image de reference aide beaucoup. Si l'utilisateur n'en a pas fourni, genere-en une toi-meme (personnage ou objet entier, trois quarts, fond uni), regarde-la et construis le modele d'apres elle avec model_build, SANS attendre de validation. Si l'utilisateur a valide une image (image_reference la liste), suis-la.
 `
 
-const contextBlock = (o: { atelier: string; project: ChatPayload['project']; reference: string | null; worktree: string | null; open: boolean; vault?: { index: string; count: number; pinned?: string } | null; boards?: Record<string, unknown> | null; images?: boolean; meshy?: boolean; sounds?: boolean; mode?: AgentMode; software3d?: Software3d; codexSkills?: string | null }) => `[Contexte automatique]
+const contextBlock = (o: { atelier: string; project: ChatPayload['project']; reference: string | null; worktree: string | null; open: boolean; boards?: Record<string, unknown> | null; images?: boolean; meshy?: boolean; sounds?: boolean; mode?: AgentMode; software3d?: Software3d; codexSkills?: string | null }) => `[Contexte automatique]
 Ton dossier de travail est l'ATELIER de ce chat : ${o.atelier}
 C'est un espace libre (copie du kit de composants du studio quand il y en a un), jamais pousse sur GitHub : ideal pour discuter et imaginer des interfaces avec de FAUSSES donnees.
 ${o.project ? `Le projet « ${o.project.slug} » (depot GitHub) est accessible par l'outil project :
@@ -391,7 +389,7 @@ MODELES 3D : si l'utilisateur te demande un modele 3D, construis-le avec model_b
 MODIFIER UN MODELE 3D EXISTANT : ne le REFAIS jamais. Toute retouche (forme, couleurs, piece, animation, correction) est une nouvelle VERSION du meme modele : MEME \`name\` dans model_build, avec \`changes\` (ce qui change), en partant de son script ACTUEL (modele de ce chat : _versions/<nom>.py ou .sculta ; autre modele : model_search puis model_get) dont tu ne changes que ce qui est demande. L'outil te montre la version actuelle a cote de ton essai : tout le reste doit etre identique. Pas de nom en plus (« -anime », « -v2 », « -color »...) : l'historique est garde et l'utilisateur peut revenir en arriere. Un modele a part (\`separate: true\`) seulement si l'utilisateur en veut un AUTRE.
 ANIMATIONS 3D ET ROBLOX : un modele = un MAILLAGE (rigge ou non) + des ANIMATIONS (un fichier chacune). Tu SAIS animer (cette consigne remplace toute ancienne indication disant le contraire) : construis des pieces SEPAREES et NOMMEES (Head, Torso, ArmL, ArmR, LegL, LegR, Sword...) avec leur pivot aux articulations ; chaque piece devient un os, et animation(nom, fps) puis a.key(piece, image, rotation=en degres, location=decalage) declarent des animations nommees (Idle, Walk, Attack...), jouables dans la visionneuse. rig() demande le squelette sans animation. Pour AJOUTER une animation a un modele existant : model_search puis model_get (il te donne son script), puis model_build avec ce script complete (meme name) : le maillage n'est pas reimporte. Pour IMPORTER sur Roblox (maillage et/ou animations, chacune avec son identifiant) : model_publish, de toi-meme des que l'utilisateur le demande ou que le jeu en a besoin.
 ANIMATIONS R15 (animations de personnages joueurs, jouables sur n'importe quel avatar R15) : la bibliotheque contient un rig R15 (model_search « R15 »). model_get le depose (_library/<slug>.blend) et te donne son script ; puis model_build avec software="blender", name = ce slug, base = _library/<slug>.blend et ce script COMPLETE (garde les animations existantes). Le script anime les CONTROLEURS de \`armature\` par leur nom, jamais les os R15 eux-memes (ils suivent le rig) : TORSO (tout le corps), LowTorso (bassin), UpTorso (buste), HEAD (tete), FK_UpperArm / FK_LowerArm / FK_Hand .L ou .R (bras en FK), IK_Hand.L/.R et POLE_ARM.L/.R (bras en IK), IK_LEG.L/.R (pied, la jambe suit), POLE_LEG.L/.R (direction du genou), FOOT_ROLL.L/.R (derouler le pied). Par defaut bras et jambes sont en IK : la main et le pied restent fixes dans le monde quand le corps bouge. Pour animer un bras par rotations, passe-le en FK au debut du script : armature.pose.bones['PROPERTIES']['ARM_IK_FK.R'] = 0.0 (idem .L ; LEG_IK_FK.L/.R pour les jambes) ; ce reglage vaut pour toutes les animations du modele. a.key(controleur, image, rotation=(x, y, z) en degres, location=decalage) : axes du PERSONNAGE au repos (X = sa droite, Y = devant lui, Z = en haut). Exemples : bras droit leve sur le cote FK_UpperArm.R rotation=(0, -90, 0), bras gauche (0, 90, 0), bras tendu devant (90, 0, 0) ; tete tournee vers sa gauche HEAD rotation=(0, 0, 40) ; accroupi TORSO location=(0, 0, -0.8), jambes en IK. Seuls les os qui BOUGENT sont importes (le resultat de model_build les liste) : les autres restent libres, donc une attaque du haut du corps se joue par-dessus la marche. En IK, tourner le buste deplace aussi le bras dont la main reste fixe dans le monde : pour un geste qui ne doit pas toucher l'autre bras, passe ce bras en FK (il suit le buste sans etre importe). Regarde la planche de chaque animation. Le bloc rpm-model PROPOSE la modification du rig a l'utilisateur ; une fois validee, model_publish (id du rig, animations : [nom]) importe l'animation, a charger sur l'Animator du Humanoid.
-${o.project ? BALANCING_HINT + PLACES_CONTEXT : ''}${vaultContext(o.vault ?? null)}${boardContext(o.boards ?? null)}IMAGES : l'utilisateur a une bibliotheque d'images (icones, fonds...). Des qu'une interface a besoin d'une image, appelle library_search AVANT d'en inventer une ; si une image convient, library_get la recupere (tu la vois) et te donne la reference EXACTE a mettre dans la propriete Image : recopie-la telle quelle. Quand tu INTEGRES un concept valide dans le projet (branche ouverte), appelle library_publish : il publie sur Roblox les images utilisees et remplace les references provisoires rbxlib:// par les vrais rbxassetid:// dans le code ; n'ecris jamais un rbxassetid:// toi-meme.
+${o.project ? BALANCING_HINT + PLACES_CONTEXT : ''}${boardContext(o.boards ?? null)}IMAGES : l'utilisateur a une bibliotheque d'images (icones, fonds...). Des qu'une interface a besoin d'une image, appelle library_search AVANT d'en inventer une ; si une image convient, library_get la recupere (tu la vois) et te donne la reference EXACTE a mettre dans la propriete Image : recopie-la telle quelle. Quand tu INTEGRES un concept valide dans le projet (branche ouverte), appelle library_publish : il publie sur Roblox les images utilisees et remplace les references provisoires rbxlib:// par les vrais rbxassetid:// dans le code ; n'ecris jamais un rbxassetid:// toi-meme.
 ${o.images ? IMAGE_GEN_CONTEXT : ''}${o.meshy ? MESHY_CONTEXT : ''}${o.sounds ? SOUND_CONTEXT : ''}Pour MONTRER une interface a l'utilisateur, termine ta reponse par un bloc \`\`\`rpm-ui contenant {"file": "<story depuis la racine du depot>", "root": "sandbox|project", "viewport": "UI Labs|Desktop|Tablette|Telephone", "title": "<titre>"}. Le skill rpm-ui detaille tout : utilise-le.
 PAGES DANS LE CHAT : pour MONTRER quelque chose de visuel qui n'est pas une interface du jeu (palette de couleurs avec ses nuances, comparaison de styles, schema, tableau, petit outil interactif), ecris dans ta reponse un bloc \`\`\`rpm-page contenant une page HTML COMPLETE et AUTONOME (CSS et JavaScript en ligne, images en data: seulement ; aucun fichier, aucune ressource externe ni requete reseau : tout cela est bloque ; 40 Ko au plus, garde-la simple) : elle s'affiche directement dans le chat, dans un cadre isole. Donne-lui un <title>. Ne cree jamais une page HTML sur le disque pour donner son chemin a l'utilisateur : il ne peut pas l'ouvrir (le Worker n'est pas sur sa machine).
 ${modeContext(o.mode ?? 'executant')}${o.codexSkills ? codexContext(o.codexSkills) : ''}A la fin, resume en quelques phrases ce que tu as fait.
@@ -536,12 +534,9 @@ export function aiHandlers(o: AiOptions): Record<string, JobHandler> {
         const dir = mkdtempSync(join(tmpdir(), 'rpm-claude-'))
         const software3d = software3dOf(field(ctx.payload, 'software3d')) // reglage « Default 3D software » du compte
         const pluginDir = o.pluginDir ?? join(WORKER_DIR, '..', 'ui-framework', 'plugin')
-        // contexte du projet (vault) : les titres vont dans le bloc de contexte, les notes se lisent a la demande ; seulement pour un chat rattache a un projet
-        const vaultInfo = ctx.vaultApi && p.project ? await ctx.vaultApi.index().catch((e: unknown) => { ctx.event('warn', `Contexte du projet indisponible : ${e instanceof Error ? e.message.slice(0, 120) : 'erreur'}`); return null }) : null
-        // contexte v2 (boards) : l'arborescence va dans le bloc de contexte ; seulement pour un chat rattache a un projet
-        const boardInfo = ctx.boardApi && p.project ? await ctx.boardApi.list().catch((e: unknown) => { ctx.event('warn', `Contexte v2 indisponible : ${e instanceof Error ? e.message.slice(0, 120) : 'erreur'}`); return null }) : null
-        const boards = ctx.boardApi && p.project && boardInfo ? boardTools({ ctx, api: ctx.boardApi, atelier: cwd }) : []
-        const vault = ctx.vaultApi && p.project && vaultInfo ? vaultTools({ ctx, api: ctx.vaultApi, projectDir: () => (paths ? (state.branchOpen ? paths.worktree : state.referenceReady ? paths.repo : null) : null) }) : null
+        // contexte du projet (boards) : l'arborescence va dans le bloc de contexte. Meme sans depot GitHub (p.project est alors nul) : le Host retrouve le projet par le chat
+        const boardInfo = ctx.boardApi ? await ctx.boardApi.list().catch((e: unknown) => { ctx.event('warn', `Contexte du projet indisponible : ${e instanceof Error ? e.message.slice(0, 120) : 'erreur'}`); return null }) : null
+        const boards = ctx.boardApi && boardInfo ? boardTools({ ctx, api: ctx.boardApi, atelier: cwd }) : []
         // generation d'images : seulement si Codex est installe sur ce Worker
         const imagesOn = !!codexFound && !!codexAccount && !!ctx.imageApi
         if (codexCli && ctx.imageApi && !codexFound) ctx.event('warn', "Generation d'images indisponible : le CLI « codex » ne repond pas sur ce Worker (installe-le, connecte-toi avec « codex login », puis relance le Worker).")
@@ -560,7 +555,7 @@ export function aiHandlers(o: AiOptions): Record<string, JobHandler> {
         }) : null
         // outils Studio de l'IA : relayes vers l'instance de SA place de test (jamais une autre)
         const studio = places && ctx.placesApi && o.studioMcp ? await studioTools({ mcp: o.studioMcp, instance: places.instance }).catch((e: unknown) => { ctx.event('warn', `Outils Studio indisponibles : ${e instanceof Error ? e.message.slice(0, 160) : 'erreur'}`); return [] }) : []
-        const session = await toolServer.register([...chat, ...(provider === 'codex' && p.project ? [gitTool(state)] : []), ...modelTools({ ctx, atelier: cwd, defaultSoftware: software3d, find: async (title) => (ctx.modelsApi ? parseModels(await ctx.modelsApi.search({ query: title })) : []) }), ...modelPublishTools({ ctx, api: ctx.modelsApi, sync: modelSync, atelier: cwd }), ...(vault ? vault.tools : []), ...boards, ...(imagesOn ? imageTools({ ctx, atelier: cwd, codex: codexFound!.cli, account: codexAccount!, onGenerate: () => { codexUsed = true } }) : []), ...(ctx.meshyApi ? meshyTools({ ctx, atelier: cwd, sync: modelSync }) : []), ...(ctx.soundApi ? soundTools({ ctx, api: ctx.soundApi }) : []), ...libraryTools({ ctx, atelier: cwd, project: () => ({ open: state.branchOpen, dir: paths && state.branchOpen ? paths.worktree : null }) }), ...(places ? places.tools : []), ...studio], ctx.signal)
+        const session = await toolServer.register([...chat, ...(provider === 'codex' && p.project ? [gitTool(state)] : []), ...modelTools({ ctx, atelier: cwd, defaultSoftware: software3d, find: async (title) => (ctx.modelsApi ? parseModels(await ctx.modelsApi.search({ query: title })) : []) }), ...modelPublishTools({ ctx, api: ctx.modelsApi, sync: modelSync, atelier: cwd }), ...boards, ...(imagesOn ? imageTools({ ctx, atelier: cwd, codex: codexFound!.cli, account: codexAccount!, onGenerate: () => { codexUsed = true } }) : []), ...(ctx.meshyApi ? meshyTools({ ctx, atelier: cwd, sync: modelSync }) : []), ...(ctx.soundApi ? soundTools({ ctx, api: ctx.soundApi }) : []), ...libraryTools({ ctx, atelier: cwd, project: () => ({ open: state.branchOpen, dir: paths && state.branchOpen ? paths.worktree : null }) }), ...(places ? places.tools : []), ...studio], ctx.signal)
         let result: ClaudeResult
         let contextHash = ''
         let contextSent = true
@@ -607,7 +602,7 @@ export function aiHandlers(o: AiOptions): Record<string, JobHandler> {
             parsed.contextTokens = tokens
             return parsed
           }
-          const context = () => contextBlock({ atelier: cwd, project: p.project, reference: paths?.repo ?? null, worktree: paths?.worktree ?? null, open: state.branchOpen, vault: vaultInfo, boards: boardInfo, images: imagesOn, meshy: !!ctx.meshyApi, sounds: !!ctx.soundApi, mode, software3d, codexSkills: provider === 'codex' ? join(pluginDir, 'skills') : null })
+          const context = () => contextBlock({ atelier: cwd, project: p.project, reference: paths?.repo ?? null, worktree: paths?.worktree ?? null, open: state.branchOpen, boards: boardInfo, images: imagesOn, meshy: !!ctx.meshyApi, sounds: !!ctx.soundApi, mode, software3d, codexSkills: provider === 'codex' ? join(pluginDir, 'skills') : null })
           const build = (text: string) => {
             if (!ctx.uploadPreview) return Promise.resolve([] as PreviewResult[])
             const roots = { project: paths ? (state.branchOpen ? paths.worktree : state.referenceReady ? paths.repo : undefined) : undefined, sandbox: cwd }
@@ -621,13 +616,12 @@ export function aiHandlers(o: AiOptions): Record<string, JobHandler> {
           const previousHash = field(ctx.payload, 'contextHash')
           const age = field(ctx.payload, 'contextAge')
           contextSent = !sessionId || previousHash !== contextHash || typeof age !== 'number' || age >= CONTEXT_REFRESH
-          const stateBlock = !sessionId && vaultInfo?.state ? `[Avancement du projet]\n${vaultInfo.state}\n\n` : ''
           // apres un relais : la conversation neuve repart du compte rendu laisse par la precedente
           const relayBlock = !sessionId && relayNote ? `[Relais de la conversation precedente]\n${relayNote}\n\n` : ''
           // orchestrateur : ses sous-agents ne voient pas la conversation ; ils lisent les regles du chat dans l'atelier
           if (mode === 'orchestrateur') { mkdirSync(join(cwd, '_rpm'), { recursive: true }); writeFileSync(join(cwd, '_rpm', 'contexte.md'), subagentContext(contextText)) }
           if (relayBlock) ctx.event('info', 'Conversation neuve : elle repart du compte rendu de relais.')
-          result = await turn((contextSent ? contextText : '[Demande]\n') + stateBlock + relayBlock + attachmentsBlock(delivered) + prompt, sessionId as string | null)
+          result = await turn((contextSent ? contextText : '[Demande]\n') + relayBlock + attachmentsBlock(delivered) + prompt, sessionId as string | null)
           if (result.limit) result.text = `${result.text ? `${result.text}\n\n` : ''}⚠️ ${result.limit === 'turns' ? `Limite de ${maxTurns} tours atteinte` : `Plafond de ${maxBudget} $ atteint`} : je me suis arrete ici pour controler la consommation. Ecris « continue » pour poursuivre (le travail deja fait est conserve).`
           previews = await build(result.text)
           if (modelSync) models = await uploadModels(result.text, modelSync, ctx.event)
@@ -668,7 +662,6 @@ export function aiHandlers(o: AiOptions): Record<string, JobHandler> {
         let commits: string[] = []
         let diffStat = ''
         let diff = ''
-        let changedFiles: string[] = []
         let leftover = 0
         let pushed = false
         let pushError: string | null = null
@@ -703,18 +696,10 @@ export function aiHandlers(o: AiOptions): Record<string, JobHandler> {
           commits = changed ? (await git(['log', '--first-parent', '--format=%h %s', '-n', '30', range])).split('\n').filter(Boolean) : []
           diffStat = changed ? (await git(['diff', '--stat', range])).trim().slice(0, 4000) : ''
           diff = changed ? (await git(['diff', range])).slice(0, MAX_DIFF) : ''
-          changedFiles = changed ? (await git(['diff', '--name-only', range])).split('\n').map((x) => x.trim()).filter(Boolean).slice(0, 40) : []
           leftover = (await git(status)).split('\n').filter(Boolean).length
           if (push && changed) {
             try { await o.git.handlers['git.push']({ ...ctx, payload: { project: slug, branch, token: field(ctx.payload, 'token') } }); pushed = true }
             catch (e) { if (e instanceof JobCancelled) throw e; pushError = e instanceof Error ? e.message.slice(0, 400) : String(e) }
-          }
-        }
-        // contexte du projet : fichiers modifies rattaches aux notes utilisees, fichiers cles disparus (sans travail pour l'IA, et sans historique : l'avancement est une liste)
-        if (vault && ctx.vaultApi) {
-          const t = vault.turn
-          if ((changedFiles.length && t.touched.size) || t.missing.size) {
-            await ctx.vaultApi.touch({ noteIds: [...t.touched], files: changedFiles, missing: [...t.missing].map(([id, paths]) => ({ id, paths })) }).catch((e: unknown) => ctx.event('warn', `Contexte du projet : mise a jour impossible (${e instanceof Error ? e.message.slice(0, 120) : 'erreur'})`))
           }
         }
         return {

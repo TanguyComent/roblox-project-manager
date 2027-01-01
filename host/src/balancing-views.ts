@@ -74,6 +74,15 @@ export function balancingPage(o: Viewer & { project: Project }) {
     <label>Formule <input type="text" name="formula" maxlength="500" spellcheck="false" required></label><p class="error small" id="bl-analysis-err" role="alert"></p>
     <div class="actions"><button type="submit" class="primary">Valider</button><button type="button" class="danger" id="bl-analysis-del">Supprimer</button><button type="button" class="ghost" data-close>Annuler</button></div></form>
   </dialog>
+  <dialog class="bd-dialog bd-narrow" id="bl-member" aria-labelledby="bl-member-title"><h2 id="bl-member-title"></h2>
+    <form id="bl-member-form" autocomplete="off"><label>Nom <input type="text" name="name" maxlength="60" spellcheck="false" required></label>
+    <div class="bl-uses" id="bl-member-absent" hidden></div>
+    <label id="bl-member-value"><span>Valeur dans le code</span> <input type="text" name="value" maxlength="200" spellcheck="false"></label>
+    <label>Partir de <select name="from"></select></label>
+    <p class="muted small" id="bl-member-note"></p>
+    <p class="error small" id="bl-member-err" role="alert"></p>
+    <div class="actions"><button type="submit" class="primary">Ajouter</button><button type="button" class="ghost" data-close>Annuler</button></div></form>
+  </dialog>
   <dialog class="bd-dialog" id="bl-helpbox"><h2>Formules</h2>
     <p>Tape <code>=</code> dans une case. Dans un tableau, la formule vaut pour <strong>toute la colonne</strong> ; pendant la saisie, clique une colonne pour ecrire son nom.</p>
     <table class="bl-doc"><tbody>
@@ -90,6 +99,12 @@ export function balancingPage(o: Viewer & { project: Project }) {
     </tbody></table>
     <p class="muted small">Dans une formule de jeu : ses parametres, les variables, les tableaux et les autres formules ; pas de PREV, ROW, SUM ni AVG.</p>
     <p class="muted small">Une valeur tapee dans une colonne a formule devient une exception (MANUAL). Suppr la remet sous la formule.</p>
+    <h3>Nouvelles lignes</h3>
+    <p class="muted small">« + Ligne », sous un tableau, ajoute un membre a son enum, et sa ligne dans tous les tableaux qui en demandent une. Regle ses valeurs, puis enregistre.</p>
+    <h3>Couleurs</h3>
+    <p class="muted small">Clique une case <code>Color3</code> pour choisir sa couleur. Clique ailleurs pour la garder, Echap pour l'abandonner.</p>
+    <h3>Listes</h3>
+    <p class="muted small">Une case <code>[3] …</code> est une liste : double-clique (ou Entree) pour ouvrir son sous-tableur, une ligne par element. Echap revient au tableau. Coller plus de lignes que la liste n'en a l'allonge.</p>
     <div class="actions"><button type="button" class="ghost" data-close>Fermer</button></div>
   </dialog>
 </div>

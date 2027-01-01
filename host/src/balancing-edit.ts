@@ -2,13 +2,17 @@
 // fichier est garde tel quel. Apres les modifications, toutes les formules du projet sont recalculees et leurs resultats ecrits dans les cases.
 import { formulaOf, isPlainArithmetic, parseFormula, previewPlan, previewRun, previewSpecs, recalc, tidy } from '../public/balancing-core.js'
 import { check as checkTree, CodeError, patch, sameTree, sameType, toCode, type CheckCtx, type Checked, type Tree, type Type } from './balancing-code.ts'
-import { docLines, linkTo, parseAnalysis, parseSheet, type Cell, type Column, type Formula, type Row, type Sheet, type Table } from './balancing-parse.ts'
+import { docLines, enumCode, linkTo, parseAnalysis, parseSheet, shapeOf, type Braces, type Cell, type Column, type Formula, type ListShape, type Row, type Sheet, type Table } from './balancing-parse.ts'
 
 export class BalancingError extends Error {
   status: 400 | 404 | 409 | 502
   constructor(message: string, status: 400 | 404 | 409 | 502 = 400) { super(message); this.status = status }
 }
 
+/** Valeur d'une liste : une ligne par element. `from` : l'element du code dont elle part (absent : nouvelle ligne) ; `cells` : seulement les cases changees, ou toutes pour une nouvelle ligne. */
+export interface ListRow { from?: number; cells: Record<string, unknown> }
+/** Ligne d'un nouveau membre : copiee sur `from` (telle qu'elle est dans le code) puis `cells` y change des cases ; sans `from`, `cells` les donne toutes. `manual` : colonnes a formule ou la valeur tapee reste. */
+export interface MemberRow { table: string; from?: string; cells: Record<string, unknown>; manual: string[] }
 /** `old` : le texte de la case vu par le navigateur ; s'il a change dans le depot entre-temps, la modification est refusee. */
 export type Edit =
   | { op: 'set'; table: string; row: string; col: string; value: unknown; old: string; unlock?: boolean }
@@ -18,6 +22,7 @@ export type Edit =
   | { op: 'analysis'; table: string; list: { name: string; formula: string }[] }
   | { op: 'gameFormula'; id: string; part: string; formula: string; old: string; unlock?: boolean } // une etape d'une formule de jeu (nom vide : son resultat)
   | { op: 'preview'; id: string; text: string }                                                    // valeurs d'essai (ligne PREVIEW)
+  | { op: 'member'; name: string; value?: string; rows: MemberRow[] }                             // membre d'enum (cree s'il n'existe pas) et ses lignes
 
 /** Lit des fichiers du depot ; un fichier introuvable est absent du resultat. */
 export type Load = (paths: string[]) => Promise<Map<string, string>>
@@ -44,6 +49,17 @@ export function readEdits(raw: unknown): Edit[] {
       }
       case 'gameFormula': return { op: 'gameFormula', id: str(e.id), part: str(e.part), formula: cleanFormula(e.formula), old: base.old, unlock: base.unlock }
       case 'preview': return { op: 'preview', id: str(e.id), text: str(e.text).replace(/\s+/g, ' ').trim().slice(0, 500) }
+      case 'member': {
+        const name = str(e.name)
+        if (!/^[A-Za-z_]\w{0,59}$/.test(name)) throw new BalancingError(`« ${name.slice(0, 60)} » n'est pas un nom possible : lettres, chiffres et _ seulement, sans commencer par un chiffre.`)
+        if (!Array.isArray(e.rows) || !e.rows.length || e.rows.length > 200) throw new BalancingError(`${name} : aucune ligne a ajouter.`)
+        return {
+          op: 'member', name, ...(typeof e.value === 'string' ? { value: e.value.slice(0, 200) } : {}), rows: e.rows.map((r: Record<string, unknown> | null): MemberRow => {
+            if (!r?.cells || typeof r.cells !== 'object' || Array.isArray(r.cells)) throw new BalancingError(`${name} : ligne invalide, recharge la page.`)
+            return { table: str(r.table), ...(typeof r.from === 'string' ? { from: r.from } : {}), cells: r.cells as Record<string, unknown>, manual: Array.isArray(r.manual) ? r.manual.map(str) : [] }
+          }),
+        }
+      }
       default: throw new BalancingError('Modification inconnue.')
     }
   })
@@ -64,6 +80,8 @@ function splice(src: string, list: Splice[]): string {
   return out
 }
 const indentAt = (src: string, pos: number) => /^[ \t]*/.exec(src.slice(src.lastIndexOf('\n', pos - 1) + 1))![0]
+/** La ligne d'une valeur : son indentation, et si un objet y est deja ouvert. */
+const lineAt = (src: string, pos: number) => ({ indent: indentAt(src, pos), inline: src.slice(src.lastIndexOf('\n', pos - 1) + 1, pos).includes('{') })
 const eolOf = (src: string) => (src.includes('\r\n') ? '\r\n' : '\n')
 
 /** Pose (ou retire, avec null) une ligne « /// TAG texte » au-dessus de l'element qui commence en `pos`. */
@@ -84,8 +102,11 @@ const jsNumber = (n: number, old = '') => {
   return old.includes('_') && /^-?\d{4,}$/.test(s) ? s.replace(/\B(?=(\d{3})+$)/g, '_') : s
 }
 
+/** Ce qu'il faut pour ecrire une valeur : le fichier, l'indentation de la ligne, si elle est deja dans un objet ecrit sur une seule ligne, et le nom d'un enum dans ce fichier (importe au besoin). */
+interface Write { src: string; indent: string; inline: boolean; unlock: boolean; enumRef: (name: string) => string }
+
 /** Le code d'une valeur, selon le type de la case (ou de la colonne, pour une case vide). Leve BalancingError si elle ne convient pas. */
-function literal(value: unknown, cell: Cell, col: Column, where: string): string {
+function literal(value: unknown, cell: Cell, col: Column, where: string, w: Write): string {
   const no = (m: string): never => { throw new BalancingError(`${where} : ${m}.`) }
   const kind = cell.kind === 'empty' || (cell.kind === 'string' && col.type.kind === 'union') ? col.type.kind : cell.kind
   const options = cell.options ?? col.type.options ?? []
@@ -99,7 +120,8 @@ function literal(value: unknown, cell: Cell, col: Column, where: string): string
     }
     case 'numbers':
       if (/\/[/*]/.test(cell.text)) return no('la liste contient des commentaires, modifie-la dans le code')
-      return Array.isArray(value) && value.length && value.length <= 500 && value.every((v) => typeof v === 'number' && Number.isFinite(v)) ? `[${value.map((v) => jsNumber(v as number)).join(', ')}]` : no('une liste de nombres est attendue')
+      if (Array.isArray(value) && !value.length && col.type.kind !== 'numbers') return no('garde au moins un nombre')
+      return Array.isArray(value) && value.length <= 500 && value.every((v) => typeof v === 'number' && Number.isFinite(v)) ? `[${value.map((v) => jsNumber(v as number)).join(', ')}]` : no('une liste de nombres est attendue')
     case 'boolean': return typeof value === 'boolean' ? String(value) : no('vrai ou faux est attendu')
     case 'string': case 'union': {
       if (typeof value !== 'string' || value.length > 5000) return no('un texte est attendu')
@@ -109,17 +131,139 @@ function literal(value: unknown, cell: Cell, col: Column, where: string): string
     }
     case 'enum': {
       if (typeof value !== 'string' || !options.includes(value)) return no(`« ${String(value).slice(0, 40)} » n'existe pas dans ${col.type.enumName ?? "l'enum"}`)
-      return `${cell.kind === 'enum' ? cell.text.split('.')[0].trim() : col.type.enumName}.${value}`
+      return `${cell.kind === 'enum' ? cell.text.split('.')[0].trim() : w.enumRef(col.type.enumName!)}.${value}`
     }
+    case 'color': { // ecrite comme avant si c'etait fromHex, sinon en fromRGB
+      if (typeof value !== 'string' || !/^#[\da-f]{6}$/i.test(value)) return no('une couleur #rrggbb est attendue')
+      return /^Color3\s*\.\s*fromHex/.test(cell.text) ? `Color3.fromHex("${value.toLowerCase()}")` : `Color3.fromRGB(${[1, 3, 5].map((i) => parseInt(value.slice(i, i + 2), 16)).join(', ')})`
+    }
+    case 'list': return listCode(value, cell, (cell.list ?? shapeOf(col.type))!, where, w)
     default: return no('cette valeur est calculee par le code, modifie-la dans le code (ou demande a un agent)')
   }
 }
 
+// --- listes -----------------------------------------------------------------------------------------------------------------------------------------------------
+
+const EMPTY: Cell = { kind: 'empty', help: '', locked: false, manual: false, text: '' }
+const MAX_ITEMS = 1000
+/** Seulement des blancs et des commentaires. */
+const BLANK = /^(?:\s|\/\/[^\n]*(?:\n|$)|\/\*[^]*?\*\/)*$/
+
+function readRows(raw: unknown, old: Row[], where: string): ListRow[] {
+  if (!Array.isArray(raw)) throw new BalancingError(`${where} : une liste est attendue.`)
+  if (raw.length > MAX_ITEMS) throw new BalancingError(`${where} : ${MAX_ITEMS} lignes au plus.`)
+  return raw.map((x, i) => {
+    const from: unknown = x?.from, cells: unknown = x?.cells
+    if (!cells || typeof cells !== 'object' || Array.isArray(cells) || (from !== undefined && !(typeof from === 'number' && old[from]))) throw new BalancingError(`${where}[${i}] : ligne invalide, recharge la page.`)
+    return { ...(from === undefined ? {} : { from: from as number }), cells: cells as Record<string, unknown> }
+  })
+}
+
+/** Le code d'une liste. Les elements gardes conservent leur texte, leurs commentaires et leur mise en page ; seules leurs cases changees sont reecrites. */
+function listCode(raw: unknown, cell: Cell, shape: ListShape, where: string, w: Write): string {
+  const old = cell.items ?? [], { src } = w
+  const rows = readRows(raw, old, where)
+  const no = (m: string): never => { throw new BalancingError(`${where} : ${m}.`) }
+  if (!w.unlock) old.forEach((r, i) => { if (r.locked && !rows.some((x) => x.from === i)) no(`la ligne ${i} est verrouillee (LOCK), deverrouille-la d'abord`) })
+  if (!rows.length) return shape.inferred ? no('garde au moins une ligne : cette liste n\'a pas de type declare, le tableur ne saurait plus la lire') : '[]'
+  const at = cell.at
+  if (at && rows.length === old.length && rows.every((r, i) => r.from === i)) return spliceIn(src, at, rows.flatMap((r, i) => itemEdits(r, old[i], shape, `${where}[${i}]`, w)))
+
+  // ordre ou nombre de lignes change : la liste est decoupee, chaque element avec les commentaires qui le precedent et celui de sa fin de ligne
+  let pos = at ? at.start + 1 : 0
+  const pieces = old.map((r) => {
+    const m = /^(\s*,)?([ \t]*\/\/[^\r\n]*)?/.exec(src.slice(r.at!.end, at!.end - 1))!
+    const piece = { lead: src.slice(pos, r.at!.start), comma: !!m[1], tail: m[2] ?? '' }
+    pos = r.at!.end + m[0].length
+    return piece
+  })
+  const rest = at ? src.slice(pos, at.end - 1) : ''
+  if (![...pieces.map((p) => p.lead), rest].every((t) => BLANK.test(t))) no('cette liste est ecrite d\'une facon que le tableur ne sait pas reorganiser, modifie-la dans le code')
+  const nl = eolOf(src)
+  const multi = old.length ? pieces.some((p) => p.lead.includes('\n')) : !shape.plain && !w.inline
+  const base = at ? indentAt(src, at.start) : w.indent
+  const indent = old.length && multi ? indentAt(src, old[pieces.findIndex((p) => p.lead.includes('\n'))].at!.start) : `${base}\t`
+  const fresh = (first: boolean) => (multi ? `${nl}${indent}` : first ? '' : ' ')
+  const used = new Set<number>()
+  let out = '[', comment = false
+  rows.forEach((r, i) => {
+    const last = i === rows.length - 1, item = r.from === undefined ? null : old[r.from]
+    const piece = item && !used.has(r.from!) ? pieces[r.from!] : null // une copie ne reprend pas les commentaires
+    if (item) used.add(r.from!)
+    const lead = piece && (piece.lead.trim() || piece.lead.includes('\n') || r.from === (i ? (rows[i - 1].from ?? -1) + 1 : 0)) ? piece.lead : fresh(!i)
+    out += comment && !/^[ \t]*\r?\n/.test(lead) ? `${nl}${indent}${lead.trimStart()}` : lead
+    out += item ? spliceIn(src, item.at!, itemEdits(r, item, shape, `${where}[${i}]`, w)) : newItem(r, shape, `${where}[${i}]`, { ...w, indent: multi ? indent : base, inline: true })
+    if (!last || (old.length ? pieces.at(-1)!.comma : multi)) out += ','
+    out += piece?.tail ?? ''
+    comment = !!piece?.tail
+  })
+  const end = old.length ? rest : multi ? `${nl}${base}` : ''
+  return `${out}${comment && !/^[ \t]*\r?\n/.test(end) ? `${nl}${base}` : ''}${end}]`
+}
+
+/** Remplacements dans un element garde. */
+function itemEdits(r: ListRow, item: Row, shape: ListShape, where: string, w: Write): Splice[] {
+  const out: Splice[] = [], added: [string, string][] = [], gone: Cell[] = []
+  for (const [key, value] of Object.entries(r.cells)) {
+    const col = shape.columns.find((c) => c.key === key), cell = Object.hasOwn(item.cells, key) ? item.cells[key] : undefined, name = shape.plain ? where : `${where}.${key}`
+    if (!col || !cell) throw new BalancingError(`${name} n'existe plus dans le depot : recharge la page.`, 409)
+    if (!w.unlock && (item.locked || col.locked || cell.locked)) throw new BalancingError(`${name} est verrouille (LOCK) : deverrouille-le d'abord.`)
+    if (value === null) {
+      if (!col.optional || key.includes('.') || !item.object) throw new BalancingError(`${name} : une valeur est obligatoire.`)
+      if (cell.kind !== 'empty') gone.push(cell)
+      continue
+    }
+    const text = literal(value, cell, col, name, { ...w, ...lineAt(w.src, cell.at?.start ?? item.object?.props.at(-1)?.start ?? item.at!.end) })
+    if (cell.kind === 'empty') added.push([key, text]); else out.push({ ...cell.at!, text })
+  }
+  if (added.length) {
+    const object = { ...item.object!, props: item.object!.props.filter((p) => !gone.some((g) => g.prop!.start === p.start)) }
+    for (const [key, text] of added) out.push(insertion(w.src, { ...item, object }, key, text))
+  }
+  return [...out, ...gone.map((g) => removal(w.src, g))]
+}
+
+/** Le code d'un nouvel element ; `block` : un champ par ligne. */
+function newItem(r: ListRow, shape: ListShape, where: string, w: Write, block = false): string {
+  type Fields = Map<string, string | Fields>
+  const root: Fields = new Map()
+  for (const col of shape.columns) {
+    const value = Object.hasOwn(r.cells, col.key) ? r.cells[col.key] : null, name = shape.plain ? where : `${where}.${col.key}`
+    if (value === null || value === undefined) { if (col.optional || col.nested) continue; throw new BalancingError(`${name} : une valeur est obligatoire.`) }
+    const text = literal(value, EMPTY, col, name, block ? { ...w, indent: `${w.indent}\t`, inline: false } : w)
+    if (shape.plain) return text
+    const path = col.key.split('.')
+    let into = root
+    for (const p of path.slice(0, -1)) { const next = into.get(p); if (next instanceof Map) into = next; else { const m: Fields = new Map(); into.set(p, m); into = m } }
+    into.set(path.at(-1)!, text)
+  }
+  const print = (f: Fields): string => (f.size ? `{ ${[...f].map(([k, v]) => `${propName(k)}: ${typeof v === 'string' ? v : print(v)}`).join(', ')} }` : '{}')
+  if (!block || !root.size) return print(root)
+  const nl = eolOf(w.src)
+  return `{${nl}${[...root].map(([k, v]) => `${w.indent}\t${propName(k)}: ${typeof v === 'string' ? v : print(v)},${nl}`).join('')}${w.indent}}`
+}
+/** La valeur la plus simple d'un type, pour une entree que le code rend obligatoire. */
+function blankCells(shape: ListShape, where: string): Record<string, unknown> {
+  return Object.fromEntries(shape.columns.filter((c) => !c.optional && !c.nested).map((c) => {
+    const { kind, options } = c.type
+    const value = kind === 'number' ? 0 : kind === 'string' ? '' : kind === 'boolean' ? false : kind === 'color' ? '#ffffff' : kind === 'numbers' || kind === 'list' ? [] : options?.[0]
+    if (value === undefined) throw new BalancingError(`${where} devient obligatoire, et sa valeur est ecrite par le code : demande a un agent d'ajouter ce membre.`)
+    return [c.key, value]
+  }))
+}
+/** Un morceau du fichier, avec ses remplacements. */
+const spliceIn = (src: string, at: { start: number; end: number }, list: Splice[]) => mergeInserts(src.slice(at.start, at.end), list.map((s) => ({ ...s, start: s.start - at.start, end: s.end - at.start })))
+const propName = (key: string) => (/^[A-Za-z_$][\w$]*$/.test(key) ? key : JSON.stringify(key))
+
 /** Ajoute « cle: valeur » a la fin de l'objet d'une ligne. */
-function insertion(src: string, row: Row, key: string, text: string): Splice {
-  const prop = `${/^[A-Za-z_$][\w$]*$/.test(key) ? key : JSON.stringify(key)}: ${text}`
-  const last = row.object!.props.at(-1)
-  if (!last) return { start: row.object!.start + 1, end: row.object!.start + 1, text: ` ${prop},` }
+const insertion = (src: string, row: Row, key: string, text: string): Splice => append(src, row.object!, `${propName(key)}: ${text}`)
+/** Ajoute un element a la fin d'un bloc { … } ; `block` : s'il est vide, l'element va sur sa propre ligne. */
+function append(src: string, object: Braces, prop: string, block = false): Splice {
+  const last = object.props.at(-1)
+  if (!last) {
+    const at = object.start + 1, nl = eolOf(src), base = indentAt(src, object.start)
+    return { start: at, end: at, text: block ? `${nl}${base}\t${prop},${src.slice(at, object.end - 1).includes('\n') ? '' : `${nl}${base}`}` : ` ${prop},` }
+  }
   const eol = src.indexOf('\n', last.end)
   const rest = src.slice(last.end, eol < 0 ? last.end : eol)
   if (/^\s*,?\s*(\/\/.*)?$/.test(rest) && eol >= 0) { // un champ par ligne
@@ -130,6 +274,24 @@ function insertion(src: string, row: Row, key: string, text: string): Splice {
     return { start: last.end, end: at, text: `,${src.slice(last.end, at)}${nl}${indent}${prop}` }
   }
   return { start: last.end, end: last.end, text: `, ${prop}` }
+}
+/** Ajoute un membre a la fin d'un enum, avec une valeur ecrite comme les autres. */
+function addMember(src: string, enumName: string, name: string, value: string | undefined): string {
+  const e = enumCode(src, enumName)
+  if (!e) throw new BalancingError(`L'enum ${enumName} n'existe plus dans le depot : recharge la page.`, 409)
+  const texts = e.members.filter((m) => typeof m.value === 'string'), numbers = e.members.filter((m) => m.init !== undefined)
+  let text = name
+  if (texts.length || (!e.members.length && value !== undefined)) {
+    const v = value ?? name, same = texts.find((m) => m.value === v)
+    if (!v.trim()) throw new BalancingError(`${enumName}.${name} : donne-lui une valeur.`)
+    if (same) throw new BalancingError(`${enumName}.${name} : « ${v} » est deja la valeur de ${same.name}.`)
+    const s = JSON.stringify(v)
+    text += ` = ${texts.at(-1)?.init?.startsWith("'") ? `'${s.slice(1, -1).replace(/\\"/g, '"').replace(/'/g, "\\'")}'` : s}`
+  } else if (numbers.length) {
+    if (e.members.some((m) => m.value === null)) throw new BalancingError(`Les valeurs de ${enumName} sont calculees par le code : demande a un agent d'ajouter ce membre.`)
+    text += ` = ${Math.max(...e.members.map((m) => m.value as number)) + 1}`
+  }
+  return splice(src, [append(src, e.object, text, true)])
 }
 /** Retire un champ facultatif, avec ses commentaires. */
 function removal(src: string, cell: Cell): Splice {
@@ -155,7 +317,7 @@ export async function readSheet(texts: Map<string, string>, paths: ReadonlySet<s
   }
 }
 
-export interface Applied { sheet: Sheet; /** Chemin -> nouveau contenu, seulement les fichiers changes. */ changed: Map<string, string>; recalculated: number }
+export interface Applied { sheet: Sheet; /** Chemin -> nouveau contenu, seulement les fichiers changes. */ changed: Map<string, string>; recalculated: number; /** Entrees ajoutees d'office pour un nouveau membre d'enum, avec une valeur vide. */ filled: string[] }
 
 /** Applique les modifications (tout ou rien) a une copie des textes, puis recalcule les formules. */
 export async function applyEdits(source: ReadonlyMap<string, string>, paths: ReadonlySet<string>, edits: Edit[], load: Load): Promise<Applied> {
@@ -188,8 +350,72 @@ export async function applyEdits(source: ReadonlyMap<string, string>, paths: Rea
     return e?.op === 'columnFormula' ? e.formula : col.formula
   }
 
+  /** Nom d'un enum dans `path` ; l'import qui manque est ajoute a `into`. */
+  const refIn = (path: string, where: string, into: Splice[]) => (name: string, target = sheet.enums.get(name)?.path): string => {
+    if (!target) return name
+    const l = linkTo(texts, paths, path, target, name)
+    if (typeof l === 'string') throw new BalancingError(`${where} : ${l}.`)
+    if (l.add) addImport(into, l.add, name)
+    return l.local
+  }
+
+  // 0. nouveaux membres d'enum, un par un : les autres modifications peuvent les utiliser
+  const filled: string[] = []
+  for (const e of edits) if (e.op === 'member') {
+    const { keyEnum } = tableOf(e.rows[0].table).table
+    for (const r of e.rows) {
+      const { table } = tableOf(r.table)
+      if (!keyEnum || table.keyEnum?.path !== keyEnum.path || table.keyEnum.enumName !== keyEnum.enumName) throw new BalancingError(`${table.name} n'est pas un tableau de cet enum : recharge la page.`, 409)
+      if (table.rows.some((x) => x.key === e.name)) throw new BalancingError(`${table.name} a deja une ligne ${e.name} : recharge la page.`, 409)
+    }
+    const { enumName, path: enumPath, options } = keyEnum!, isNew = !options.includes(e.name)
+    /** Ajoute l'entree [EnumX.MEMBRE] a la fin d'un objet. */
+    const entry = (src: string, path: string, object: Braces, where: string, code: (w: Write, block: boolean) => string): Splice[] => {
+      const add: Splice[] = [], ref = refIn(path, where, add), last = object.props.at(-1)
+      const w: Write = { src, indent: last ? indentAt(src, last.start) : `${indentAt(src, object.start)}\t`, inline: true, unlock: true, enumRef: ref } // LOCK protege les valeurs existantes, pas une nouvelle ligne
+      const text = code(w, !last || src.slice(last.start, last.end).includes('\n'))
+      return [...add, append(src, object, `[${ref(enumName, enumPath)}.${e.name}]: ${text}`, true)]
+    }
+    if (isNew) { put(enumPath, addMember(texts.get(enumPath)!, enumName, e.name, e.value)); await reread() }
+    for (const r of e.rows) {
+      const { path, table } = tableOf(r.table), src = texts.get(path)!, where = `${table.name}.${e.name}`
+      const from = r.from === undefined ? null : table.rows.find((x) => x.key === r.from)
+      if (from === undefined) throw new BalancingError(`${table.name}.${r.from} n'existe plus dans le depot : recharge la page.`, 409)
+      if (!from && table.inferred) throw new BalancingError(`${where} : le type de ce tableau n'est pas lisible, pars d'une ligne existante.`)
+      const shape: ListShape = { columns: table.columns, plain: table.plain }
+      put(path, mergeInserts(src, entry(src, path, table.object!, where, (w, block) => (from ? spliceIn(src, from.at!, itemEdits({ cells: r.cells }, from, shape, where, w)) : newItem({ cells: r.cells }, shape, where, w, block && !shape.plain)))))
+      await reread()
+      const made = () => tableOf(r.table).table.rows.find((x) => x.key === e.name)
+      if (!made()) throw new BalancingError(`${where} : cette ligne n'a pas pu etre ecrite dans le code.`)
+      for (const key of Object.keys(made()!.cells)) { // exceptions a la formule de la colonne
+        const cell = made()!.cells[key]
+        if (!cell.prop || cell.manual === r.manual.includes(key)) continue
+        put(path, setTag(texts.get(path)!, cell.prop.start, 'MANUAL', cell.manual ? null : ''))
+        await reread()
+      }
+    }
+    // tout autre Record<EnumX, …> complet demande aussi ce membre, sinon le jeu ne compile plus
+    for (let i = 0; isNew; i++) {
+      const uses = sheet.records().filter((u) => u.enumPath === enumPath && u.enumName === enumName && !u.keys.includes(e.name))
+      if (!uses.length) break
+      if (i > 8) throw new BalancingError(`${uses[0].where} : ${e.name} n'a pas pu y etre ajoute.`)
+      const byPath = new Map<string, Splice[]>()
+      for (const u of uses) {
+        const where = `${u.where}.${e.name}`, shape = u.shape(), src = texts.get(u.path)!
+        byPath.set(u.path, [...(byPath.get(u.path) ?? []), ...entry(src, u.path, u.object, where, (w, block) => newItem({ cells: blankCells(shape, where) }, shape, where, w, block && !shape.plain))])
+        filled.push(where)
+      }
+      for (const [path, list] of byPath) put(path, mergeInserts(texts.get(path)!, [...new Map(list.map((s) => [`${s.start} ${s.end} ${s.text}`, s])).values()]))
+      await reread()
+    }
+  }
+
   // 1. valeurs : toutes ensemble, par fichier
-  const splices = new Map<string, Splice[]>()
+  const splices = new Map<string, Splice[]>(), imports = new Map<string, Splice[]>()
+  const enumRef = (path: string, where: string) => {
+    if (!imports.has(path)) imports.set(path, [])
+    return refIn(path, where, imports.get(path)!)
+  }
   const tags: (() => void)[] = []
   const seen = new Set<string>()
   for (const e of edits) if (e.op === 'set' || e.op === 'cellFormula') {
@@ -210,7 +436,8 @@ export async function applyEdits(source: ReadonlyMap<string, string>, paths: Rea
       if (c.cell.kind !== 'empty') tags.push(() => { const n = cellAt(e); put(n.path, splice(texts.get(n.path)!, [removal(texts.get(n.path)!, n.cell)])) })
       continue
     }
-    const text = literal(e.value, c.cell, c.col, c.where)
+    const line = lineAt(src, c.cell.at?.start ?? c.row.object?.props.at(-1)?.start ?? c.row.object?.end ?? 0)
+    const text = literal(e.value, c.cell, c.col, c.where, { src, ...line, unlock: !!e.unlock, enumRef: enumRef(c.path, c.where) })
     if (c.cell.kind === 'empty') {
       if (!c.row.object) throw new BalancingError(`${c.where} : cette ligne n'est pas modifiable ici.`)
       add(insertion(src, c.row, e.col, text))
@@ -218,8 +445,12 @@ export async function applyEdits(source: ReadonlyMap<string, string>, paths: Rea
     if (c.cell.formula) tags.push(() => { const n = cellAt(e); put(n.path, setTag(texts.get(n.path)!, n.cell.prop!.start, 'FORMULA', null)) }) // une valeur tapee remplace la formule de la case
     else if (formulaAfter(e.table, c.col) && !c.cell.manual) tags.push(() => { const n = cellAt(e); put(n.path, setTag(texts.get(n.path)!, n.cell.prop!.start, 'MANUAL', '')) })
   }
-  for (const [path, list] of splices) put(path, mergeInserts(texts.get(path)!, list))
+  for (const [path, list] of splices) put(path, mergeInserts(texts.get(path)!, [...list, ...(imports.get(path) ?? [])]))
   if (splices.size) await reread()
+  for (const e of edits) if (e.op === 'set' && Array.isArray(e.value)) { // une liste reecrite est relue : elle doit avoir les lignes demandees
+    const { cell, where } = cellAt(e)
+    if ((cell.items ?? (cell.value as unknown[] | undefined))?.length !== e.value.length) throw new BalancingError(`${where} : cette liste n'a pas pu etre ecrite dans le code.`)
+  }
 
   // 2. commentaires et retraits : un par un (chacun decale le fichier)
   for (const t of tags) { t(); await reread() }
@@ -332,10 +563,18 @@ export async function applyEdits(source: ReadonlyMap<string, string>, paths: Rea
     const broken = sheet.files.find((f) => f.path === path)?.problems.find((p) => p.message.startsWith('Erreur de syntaxe'))
     if (broken) throw new BalancingError(`${path} : la modification rendrait le fichier invalide (${broken.message}).`)
   }
-  return { sheet, changed, recalculated }
+  return { sheet, changed, recalculated, filled }
 }
 
 const typeOf = (c: { kind: string; enumName?: string }): Type => (c.kind === 'number' || c.kind === 'boolean' ? { t: c.kind } : c.kind === 'string' || c.kind === 'union' ? { t: 'string' } : c.kind === 'enum' && c.enumName ? { t: 'enum', name: c.enumName } : { t: 'any' })
+
+/** Note un import a ajouter ; deux noms du meme fichier : une seule ligne. */
+function addImport(imports: Splice[], add: Splice, name: string) {
+  const [head, tail] = add.text.split(` ${name} }`)
+  const same = tail === undefined ? undefined : imports.find((i) => i.start === add.start && i.text.startsWith(head) && i.text.endsWith(` }${tail}`))
+  if (!same) { if (!imports.some((i) => i.text === add.text)) imports.push(add) }
+  else if (!same.text.slice(head.length, -tail.length).split(/[\s,{}]+/).includes(name)) same.text = `${same.text.slice(0, -(tail.length + 2))}, ${name} }${tail}`
+}
 
 /** Noms utilisables dans l'etape `index` d'une formule de jeu. Les imports qui manquent sont ajoutes a `imports`. */
 function checker(sheet: Sheet, texts: ReadonlyMap<string, string>, paths: ReadonlySet<string>, path: string, formula: Formula, index: number, imports: Splice[]): CheckCtx {
@@ -344,12 +583,7 @@ function checker(sheet: Sheet, texts: ReadonlyMap<string, string>, paths: Readon
     if (formula.params.includes(name) || formula.parts.some((p) => p.name === name)) return no(`${name} est deja le nom d'un parametre ou d'une etape`)
     const l = linkTo(texts, paths, path, target, name)
     if (typeof l === 'string') return no(l)
-    if (l.add) { // deux noms du meme fichier : une seule ligne d'import
-      const [head, tail] = l.add.text.split(` ${name} }`)
-      const same = tail === undefined ? undefined : imports.find((i) => i.start === l.add!.start && i.text.startsWith(head) && i.text.endsWith(` }${tail}`))
-      if (!same) { if (!imports.some((i) => i.text === l.add!.text)) imports.push(l.add) }
-      else if (!same.text.slice(head.length, -tail.length).split(/[\s,{}]+/).includes(name)) same.text = `${same.text.slice(0, -(tail.length + 2))}, ${name} }${tail}`
-    }
+    if (l.add) addImport(imports, l.add, name)
     return l.local
   }
   /** Celui que la formule utilise deja, sinon le seul de ce nom. */
@@ -358,7 +592,7 @@ function checker(sheet: Sheet, texts: ReadonlyMap<string, string>, paths: Readon
     return near[0] ?? (list.length > 1 ? no(`« ${name} » existe dans plusieurs fichiers`) : list[0] ?? null)
   }
   const plain = (cells: (Cell | undefined)[], name: string) => { const w = cells.find((c) => c?.wrap); if (w) no(`${name} est un grand nombre (${w.wrap}), inutilisable dans une formule de jeu`) }
-  const cellType = (c: Cell, name: string): Type => { plain([c], name); return c.kind === 'numbers' || c.kind === 'empty' ? no(`${name} n'est pas un nombre`) : typeOf(c) }
+  const cellType = (c: Cell, name: string): Type => { plain([c], name); return c.kind === 'numbers' || c.kind === 'color' || c.kind === 'list' || c.kind === 'empty' ? no(`${name} n'est pas un nombre`) : typeOf(c) }
   // champs facultatifs deja lus sans valeur de remplacement (chest.bonus!) : leur code est garde tel quel
   const bare = new Map<string, string>()
   const collect = (t: Tree, fallback = false) => {
@@ -405,7 +639,7 @@ function checker(sheet: Sheet, texts: ReadonlyMap<string, string>, paths: Readon
       const colKey = rest.slice(1).map((p) => (typeof p === 'string' ? p : '[]')).join('.')
       const col = t.columns.find((c) => c.key === (colKey || 'value')) ?? no(colKey ? `la colonne « ${colKey} » n'existe pas dans ${first}` : `precise la colonne de ${first}`)
       plain(t.rows.map((r) => r.cells[col.key]), `${first}.${colKey}`)
-      if (col.type.kind === 'numbers' || col.type.kind === 'other') return no(`la colonne « ${colKey} » n'est pas un nombre`)
+      if (['numbers', 'color', 'list', 'other'].includes(col.type.kind)) return no(`la colonne « ${colKey} » n'est pas un nombre`)
       const at = typeof line === 'string' ? `${link(sheet.enums.get(enumName)!.path, enumName)}.${line}` : toCode(line.tree)
       return {
         type: typeOf(col.type), path: [first, typeof line === 'string' ? line : line.tree, ...(colKey ? colKey.split('.') : [])],

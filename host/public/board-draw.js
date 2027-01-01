@@ -1,4 +1,4 @@
-// Dessins du contexte v2 : rendu des traits (apercu d'une carte) et editeur plein ecran, pense pour un iPad et un stylet. Utilise par boards.js, qui s'occupe de l'enregistrement.
+// Dessins du contexte : rendu des traits (apercu d'une carte) et editeur plein ecran, pense pour un iPad et un stylet. Utilise par boards.js, qui s'occupe de l'enregistrement.
 //
 // Un dessin est une liste de traits vectoriels sur une feuille sans bord. Format enregistre (voir cleanDrawing dans src/boards.ts) :
 //   { bg: 'dark' | 'light', strokes: [{ t: 'pen' | 'marker', c: 'ink' | '#rrggbb', s: epaisseur, p: [x, y, pression, dx, dy, pression...] }] }   (dixiemes de pixel, pression sur 100)

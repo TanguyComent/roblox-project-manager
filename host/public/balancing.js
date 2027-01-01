@@ -11,6 +11,7 @@
   let sheet = null          // { files } : le modele, modifie sur place
   let calc = null           // resultat de recalc(sheet)
   let table = null, file = null, formula = null
+  let trail = []            // listes ouvertes : [{ table, r, c, sel }], du tableau a la case de la liste affichee (alors dans `table`)
   let base = null           // calculs de l'etat enregistre : l'ancienne courbe
   let sel = { r: 0, c: 0, r2: 0, c2: 0 }
   let editor = null         // saisie en cours dans une case
@@ -19,6 +20,7 @@
   const colEdits = new Map()     // cle de colonne -> modification
   const analysisEdits = new Map()
   const formulaEdits = new Map() // formules de jeu et leurs essais
+  const memberEdits = new Map()  // lignes ajoutees : membre d'enum -> { name, value, fresh (membre cree), tables }
   const badInputs = new Map()    // champs de formule illisibles : bloquent l'enregistrement
   const unlocked = new Set()
   const undoStack = []
@@ -63,9 +65,10 @@
     setSheet(reply.sheet)
   }
   function setSheet(next) {
-    const at = table?.id ?? formula?.id ?? decodeURIComponent(location.hash.slice(1)), was = file?.path
+    const at = root()?.id ?? formula?.id ?? decodeURIComponent(location.hash.slice(1)), was = file?.path
+    const list = where(), cell = { ...sel }
     sheet = next
-    for (const m of [cellEdits, colEdits, analysisEdits, formulaEdits, badInputs, unlocked]) m.clear()
+    for (const m of [cellEdits, colEdits, analysisEdits, formulaEdits, memberEdits, badInputs, unlocked]) m.clear()
     undoStack.length = 0
     calc = recalc(sheet)
     const saved = structuredClone(sheet)
@@ -73,7 +76,7 @@
     const all = sheet.files.flatMap((f) => entries(f).map((t) => ({ f, t })))
     const found = all.find((x) => x.t.id === at)
     const f = !found && sheet.files.find((x) => x.path === was)
-    if (found) open(found.f, found.t, true)
+    if (found) { open(found.f, found.t, !list.length); descend(list, cell) }
     else if (f) open(f, entries(f)[0] ?? null)
     else if (all.length) open(all[0].f, all[0].t)
     else if (sheet.files.length) open(sheet.files[0], null)
@@ -81,6 +84,7 @@
   }
   function message(title, text, action) {
     table = formula = null
+    trail = []
     $('bl-fx').hidden = info.hidden = true
     const box = el('div', 'bl-msg')
     box.append(el('h2', '', title), el('p', 'muted', text))
@@ -105,7 +109,7 @@
       if (errors) head.append(el('span', `bl-badge${f.problems.some((p) => p.level === 'error') ? ' err' : ''}`, '!'))
       group.append(head)
       for (const t of entries(f)) {
-        const b = button(`bl-tname${t === table || t === formula ? ' on' : ''}`, titleOf(t), () => open(f, t))
+        const b = button(`bl-tname${t === root() || t === formula ? ' on' : ''}`, titleOf(t), () => open(f, t))
         if (dirty(t.id)) b.append(el('span', 'bl-dot'))
         group.append(b)
       }
@@ -124,10 +128,11 @@
     if (!out.length) out.push(el('p', 'muted small', sheet ? 'Aucun resultat.' : ''))
     list.replaceChildren(...out)
   }
-  const dirty = (id) => [cellEdits, colEdits, analysisEdits, formulaEdits].some((m) => [...m.values()].some((e) => (e.table ?? e.id) === id))
+  const dirty = (id) => [...memberEdits.values()].some((m) => m.tables.includes(id)) || [cellEdits, colEdits, analysisEdits, formulaEdits].some((m) => [...m.values()].some((e) => (e.table ?? e.id) === id))
 
   function open(f, t, keep) {
     commitEditor()
+    trail = []
     file = f; table = t?.parts ? null : t; formula = t?.parts ? t : null
     if (!keep) sel = { r: 0, c: 0, r2: 0, c2: 0 }
     drawList()
@@ -135,11 +140,159 @@
     if (t) history.replaceState(null, '', `#${encodeURIComponent(t.id)}`)
   }
 
+  // --- listes ----------------------------------------------------------------------------------------------------------------------------------------------
+  // Un tableau du code (T[]) s'ouvre comme un sous-tableur : `table` devient une copie de ses lignes, reportee dans la case d'ou elle vient apres chaque
+  // modification (lift). Une ligne garde son element d'origine (`from`), pour que le serveur ne reecrive que ce qui change ; `uid` la suit quand elle bouge.
+
+  const root = () => trail[0]?.table ?? table
+  /** Un tableau a colonnes nommees (par opposition aux variables, affichees en liste de valeurs). */
+  const wide = (t = table) => t.kind === 'data' || t.kind === 'list'
+  const NUMBERS = { plain: true, columns: [{ key: 'value', type: { kind: 'number' } }] }
+  const isList = (cell, col) => !!cell && (cell.kind === 'list' || cell.kind === 'numbers' && !col.type.tuple || cell.kind === 'empty' && ['list', 'numbers'].includes(col.type.kind))
+  const shapeOf = (cell, col) => (cell.kind === 'numbers' || cell.kind === 'empty' && col.type.kind === 'numbers' ? { ...NUMBERS, inferred: col.type.kind !== 'numbers' } : cell.list ?? col.type.list)
+  const itemsOf = (cell) => (cell?.kind === 'numbers' ? cell.value.map((value, i) => ({ key: String(i), cells: { value: { kind: 'number', value, text: String(value) } } })) : cell?.items ?? [])
+  let uids = 0
+  const copyRow = (r) => ({ ...r, cells: { ...r.cells } })
+  const number_ = (rows) => rows.forEach((r, i) => { r.key = String(i) })
+
+  function enterList(r, c) {
+    const parent = table, row = parent.rows[r], col = parent.columns[c], cell = row.cells[col.key], shape = shapeOf(cell, col), id = cellKey(r, c)
+    // l'etat du code, pour marquer ce qui change
+    const saved = trail.length ? parent.saved[row.from]?.cells[col.key] : origin(id, cell, row, col)
+    const locked = isLocked(r, c) && !unlocked.has(id)
+    trail.push({ table: parent, r, c, sel })
+    table = {
+      id, name: wide(parent) ? `${row.key} · ${col.key}` : row.key, kind: 'list', help: cell.help, locked, columns: shape.columns, analysis: [], plain: !!shape.plain, inferred: !!shape.inferred, saved: itemsOf(saved),
+      rows: itemsOf(cell).map((x, i) => ({ ...copyRow(x), key: String(i), from: x.added ? undefined : x.from ?? i, uid: x.uid ?? String(i) })),
+    }
+    sel = { r: 0, c: 0, r2: 0, c2: 0 }
+  }
+  function openList(r, c) { enterList(r, c); draw(); view.focus({ preventScroll: true }) }
+  /** Revient a un niveau du chemin : 0, le tableau. */
+  function closeList(level) {
+    if (!trail[level] || !commitEditor()) return
+    ;({ table, sel } = trail[level])
+    trail.length = level
+    draw()
+    view.focus({ preventScroll: true })
+  }
+  /** Chemin de la liste ouverte : ligne et colonne de chaque niveau ; descend() la rouvre. */
+  const where = () => trail.map((l) => [l.table.rows[l.r].key, l.table.columns[l.c].key])
+  function descend(path, at) {
+    for (const [i, [row, col]] of path.entries()) {
+      const r = table.rows.findIndex((x) => x.key === row), c = table.columns.findIndex((x) => x.key === col)
+      if (r < 0 || c < 0 || !isList(cellAt(r, c), table.columns[c])) break
+      sel = { r, c, r2: r, c2: c }
+      enterList(r, c)
+      if (i === path.length - 1) sel = { ...at }
+    }
+    if (trail.length) draw()
+  }
+
+  /** Ce qui differe d'une case du code (`was` absent : ligne nouvelle) : { value } a envoyer au serveur ; null : rien. */
+  function cellDiff(cell, was) {
+    if (cell === was) return null
+    if (cell.kind === 'list') {
+      const old = itemsOf(was)
+      let changed = !was || was.kind !== 'list' || cell.items.length !== old.length
+      const value = cell.items.map((row, i) => {
+        const o = row.from === undefined ? null : old[row.from], cells = {}
+        if (!o || row.from !== i) changed = true
+        for (const [key, x] of Object.entries(row.cells)) { const d = cellDiff(x, o?.cells[key]); if (d) { cells[key] = d.value; changed = true } }
+        return { ...(o ? { from: row.from } : {}), cells }
+      })
+      return changed ? { value } : null
+    }
+    if (cell.kind === 'empty') return was && was.kind !== 'empty' ? { value: null } : null
+    if (was && cell.kind === was.kind && !cell.expr && !was.expr && same(cell.value, was.value)) return null
+    return { value: cell.expr ? cell.text : cell.value }
+  }
+
+  /** Reporte la liste affichee dans la case d'ou elle vient, de proche en proche jusqu'au tableau. */
+  function lift() {
+    let t = table
+    for (let i = trail.length - 1; i >= 0; i--) {
+      const { table: p, r, c } = trail[i], row = p.rows[r], col = p.columns[c], cell = row.cells[col.key], key = t.id
+      const from = i ? cell : origin(key, cell, row, col)
+      const numbers = from.kind === 'numbers' || from.kind === 'empty' && col.type.kind === 'numbers'
+      const next = numbers ? { ...from, kind: 'numbers', value: t.rows.map((x) => x.cells.value.value) } : { ...from, kind: 'list', items: t.rows.map(copyRow) }
+      if (i) row.cells[col.key] = next
+      else {
+        const d = from.kind === 'empty' && !t.rows.length ? null : cellDiff(next, from)
+        row.cells[col.key] = d ? next : from
+        if (d) cellEdits.set(key, { op: 'set', table: p.id, row: row.key, col: col.key, value: d.value, old: from.text, unlock: unlocked.has(key) || [...unlocked].some((u) => u.startsWith(`${key}\n`)), from, fresh: !!row.added })
+        else cellEdits.delete(key)
+      }
+      t = p
+    }
+  }
+
+  /** Une case neuve : la valeur la plus simple de son type. */
+  function blankCell(col, plain = table.plain) {
+    const { kind, options = [] } = col.type, cell = (value, more) => ({ kind, value, text: '', ...more })
+    if (col.optional || col.nested) return col.nested || col.key.includes('.') ? undefined : cell(undefined, { kind: 'empty' })
+    if (kind === 'number') return cell(0)
+    if (kind === 'string') return cell('')
+    if (kind === 'boolean') return cell(false)
+    if (kind === 'color') return cell('#ffffff')
+    if (kind === 'numbers') return cell([])
+    if (kind === 'list') return cell(undefined, { items: [] })
+    if ((kind === 'enum' || kind === 'union') && options.length) return cell(options[0])
+    throw new Error(`${plain ? 'Ces valeurs sont ecrites' : `« ${col.key} » est ecrit`} par le code : duplique une ligne existante.`)
+  }
+  const blankCells = (t) => Object.fromEntries(t.columns.map((col) => [col.key, blankCell(col, t.plain)]).filter(([, x]) => x))
+  const blankRow = () => ({ key: '', uid: `n${++uids}`, added: true, cells: blankCells(table) })
+
+  /** Change les lignes de la liste : `run` recoit les lignes et la selection, et renvoie les nouvelles lignes et la ligne a selectionner. */
+  function changeRows(run) {
+    if (!commitEditor()) return
+    const { r1, r2 } = range()
+    let next = null
+    if (change(() => {
+      if (table.locked) throw new Error('Liste verrouillee (LOCK) : deverrouille-la d\'abord dans son tableau.')
+      next = run(table.rows, r1, r2)
+      if (!next.rows.length && table.inferred) throw new Error('Garde au moins une ligne : sans type declare, une liste vide ne serait plus lisible.')
+      table.rows = next.rows
+      number_(table.rows)
+    })) { const c = sel.c; sel = { r: next.at, c, r2: next.at + (next.n ?? 1) - 1, c2: c }; const keep = sel; done(true); if (table.rows.length) { select(keep.r, keep.c); select(keep.r2, keep.c2, true) } }
+    view.focus({ preventScroll: true })
+  }
+  const addItem = () => changeRows((rows) => ({ rows: [...rows, blankRow()], at: rows.length }))
+  const copyItems = () => changeRows((rows, r1, r2) => ({ rows: [...rows.slice(0, r2 + 1), ...rows.slice(r1, r2 + 1).map((r) => ({ ...copyRow(r), uid: `n${++uids}` })), ...rows.slice(r2 + 1)], at: r2 + 1, n: r2 - r1 + 1 }))
+  const removeItems = () => changeRows((rows, r1, r2) => {
+    for (let r = r1; r <= r2; r++) if (rows[r].locked && !table.columns.some((_, c) => unlocked.has(cellKey(r, c)))) throw new Error(`Ligne ${r} verrouillee (LOCK) : deverrouille-la d'abord.`)
+    return { rows: [...rows.slice(0, r1), ...rows.slice(r2 + 1)], at: Math.max(0, Math.min(r1, rows.length - (r2 - r1) - 2)) }
+  })
+  const moveItems = (by) => {
+    const { r1, r2 } = range()
+    if (r1 + by < 0 || r2 + by >= table.rows.length) return
+    changeRows((rows) => { const rest = [...rows.slice(0, r1), ...rows.slice(r2 + 1)]; rest.splice(r1 + by, 0, ...rows.slice(r1, r2 + 1)); return { rows: rest, at: r1 + by, n: r2 - r1 + 1 } })
+  }
+
+  /** Chemin et boutons au-dessus d'une liste ouverte. */
+  function listHead() {
+    const head = el('div', 'bl-crumbs'), nav = el('nav')
+    nav.setAttribute('aria-label', 'Liste ouverte')
+    trail.forEach((l, i) => nav.append(button('link', i ? l.table.name : titleOf(l.table), () => closeList(i)), el('span', 'muted', '›')))
+    nav.append(el('strong', table.locked ? 'locked' : '', table.name))
+    const actions = el('div', 'bl-rows')
+    const act = (text, title, run, off) => { const b = button('ghost', text, run); b.title = title; b.setAttribute('aria-label', title); b.disabled = table.locked || !!off; actions.append(b) }
+    const none = !table.rows.length
+    act('+ Ligne', 'Ajouter une ligne a la fin', addItem)
+    act('Dupliquer', 'Dupliquer les lignes selectionnees', copyItems, none)
+    act('↑', 'Monter les lignes selectionnees', () => moveItems(-1), none)
+    act('↓', 'Descendre les lignes selectionnees', () => moveItems(1), none)
+    act('Supprimer', 'Supprimer les lignes selectionnees', removeItems, none)
+    head.append(button('ghost', '← Retour', () => closeList(trail.length - 1)), nav, actions)
+    return head
+  }
+
   // --- grille -----------------------------------------------------------------------------------------------------------------------------------------------
 
   const cellAt = (r, c) => table?.rows[r]?.cells[table.columns[c]?.key]
-  const isLocked = (r, c) => { const row = table.rows[r], col = table.columns[c]; return !!(table.locked || row.locked || col.locked || row.cells[col.key]?.locked) }
-  const cellKey = (r, c) => k(table.id, table.rows[r].key, table.columns[c].key)
+  // LOCK protege les valeurs du code : une ligne qu'on vient d'ajouter a un tableau se remplit librement
+  const isLocked = (r, c) => { const row = table.rows[r], col = table.columns[c]; if (row.added && table.kind === 'data') return false; return !!(table.locked || row.locked || col.locked || row.cells[col.key]?.locked) }
+  const cellKey = (r, c) => k(table.id, table.rows[r].uid ?? table.rows[r].key, table.columns[c].key)
   const open_ = (r, c) => !isLocked(r, c) || unlocked.has(cellKey(r, c))
   const fmt = (n) => (Math.abs(n) >= 1e15 || (n !== 0 && Math.abs(n) < 1e-6) ? String(n) : n.toLocaleString('fr-FR', { maximumFractionDigits: 10 }))
   /** Valeur actuelle : le resultat de la formule, sinon la valeur du code. */
@@ -152,6 +305,10 @@
   function display(cell, v) {
     if (!cell || cell.kind === 'empty' && v === undefined) return ''
     if (cell.kind === 'code') return cell.text.replace(/\s+/g, ' ').slice(0, 60)
+    if (cell.kind === 'list') { // nombre de lignes, puis un apercu : [3] 10 SWORD · 5 AXE
+      const some = cell.items.slice(0, 6).map((x) => (x.code !== undefined ? '…' : Object.values(x.cells).map((y) => display(y, y.value)).filter(Boolean).join(' '))).join(' · ')
+      return `[${cell.items.length}] ${some.length > 60 || cell.items.length > 6 ? `${some.slice(0, 60)}…` : some}`.trim()
+    }
     if (typeof v === 'number') return fmt(v)
     if (typeof v === 'boolean') return v ? 'oui' : 'non'
     return Array.isArray(v) ? v.join(', ') : String(v ?? '')
@@ -159,6 +316,7 @@
 
   const tds = []            // cases affichees, par ligne puis colonne
   function draw() {
+    editor?.pick?.remove()
     editor = null
     const box = el('div', 'bl-doc-wrap')
     const problems = file?.problems ?? []
@@ -174,15 +332,16 @@
     tds.length = 0
     if (formula) { $('bl-fx').hidden = info.hidden = true; view.replaceChildren(box); drawFormula(box); refreshBar(); return }
     if (!table) { $('bl-fx').hidden = info.hidden = true; view.replaceChildren(box); refreshBar(); return }
-    const data = table.kind === 'data'
-    const g = el('table', `bl-grid${data ? '' : ' bl-values'}`)
+    const data = table.kind === 'data', inList = table.kind === 'list'
+    if (inList) box.append(listHead())
+    const g = el('table', `bl-grid${data || inList ? '' : ' bl-values'}`)
     const hr = el('tr'), thead = el('thead')
-    const corner = el('th', 'bl-corner', data ? table.name : table.kind === 'group' ? table.name : 'Variable')
+    const corner = el('th', 'bl-corner', inList ? 'Index' : data ? table.name : table.kind === 'group' ? table.name : 'Variable')
     if (table.help) corner.dataset.help = table.help
     if (table.locked) corner.classList.add('locked')
     hr.append(corner)
     table.columns.forEach((col, c) => {
-      const th = el('th', col.locked ? 'locked' : '', data ? col.key : 'Valeur')
+      const th = el('th', col.locked ? 'locked' : '', data || inList && !table.plain ? col.key : 'Valeur')
       th.scope = 'col'; th.dataset.c = c
       if (col.help) th.dataset.help = col.help
       if (col.formula) { th.classList.add('fx'); th.append(el('small', '', `= ${col.formula}`)) }
@@ -196,7 +355,9 @@
     const body = el('tbody')
     table.rows.forEach((row, r) => {
       const tr = el('tr')
-      const th = el('th', row.locked ? 'locked' : '', row.key); th.scope = 'row'; th.dataset.r = r
+      const fresh = data && row.added
+      const th = el('th', fresh ? 'fresh' : row.locked ? 'locked' : '', row.key); th.scope = 'row'; th.dataset.r = r
+      if (fresh) { const b = button('ghost', '✕', () => removeMember(r)); b.title = 'Retirer cette nouvelle ligne'; b.setAttribute('aria-label', `Retirer la nouvelle ligne ${row.key}`); th.append(b) }
       if (row.help) th.dataset.help = row.help
       tr.append(th)
       if (row.code !== undefined) {
@@ -207,8 +368,13 @@
       body.append(tr)
     })
     g.append(thead, body)
+    if (data) {
+      const foot = el('tfoot'), tr = el('tr'), th = el('th', 'bl-more'), b = button('ghost', '+ Ligne', askMember)
+      b.title = `Ajouter un membre a ${table.keyEnum.enumName}`
+      th.append(b); tr.append(th); foot.append(tr); g.append(foot)
+    }
     box.append(g)
-    if (!table.rows.length) box.append(el('p', 'muted', 'Ce tableau est vide.'))
+    if (!table.rows.length) box.append(el('p', 'muted bl-empty', inList ? 'Cette liste est vide.' : 'Ce tableau est vide.'))
     view.replaceChildren(box)
     $('bl-fx').hidden = false
     paint()
@@ -224,14 +390,18 @@
       td.textContent = res?.error ? '#ERREUR' : display(cell, v)
       if (cell?.wrap || cell?.expr) td.title = cell.wrap ? `${cell.wrap}(${cell.text})` : cell.text
       else if (res?.error) td.title = res.error
+      else if (isList(cell, col)) td.title = 'Liste : double-clique (ou Entree) pour l\'ouvrir'
       else td.removeAttribute('title')
-      const cls = [cell?.kind ?? 'none']
+      if (cell && isChoice(cell, col)) td.dataset.choice = ''; else delete td.dataset.choice
+      if (cell?.kind === 'color') tint(td, cell.value); else if (td.style.length) td.removeAttribute('style')
+      const cls = [{ list: 'bl-items', empty: 'bl-void' }[cell?.kind] ?? cell?.kind ?? 'none'] // .list et .empty ont deja un style sur le site
       if (typeof v === 'number') cls.push('num')
       if (cell && isLocked(r, c)) cls.push('locked')
       if (cell && formulaOf(col, cell) !== null) cls.push('fx')
       if (cell?.manual) cls.push('manual')
       if (res?.error || (res && res.value < 0)) cls.push(res.error ? 'err' : 'warn')
-      if (cellEdits.has(cellKey(r, c)) || (res && res.value !== undefined && res.value !== cell.value)) cls.push('changed')
+      const row = table.rows[r]
+      if (table.kind === 'list' ? cell && (row.from === undefined || cellDiff(cell, table.saved[row.from]?.cells[col.key])) : row.added || cellEdits.has(cellKey(r, c)) || (res && res.value !== undefined && res.value !== cell.value)) cls.push('changed')
       if (cell?.help) td.dataset.help = cell.help
       td.className = cls.join(' ')
     }))
@@ -258,11 +428,12 @@
     const f = formulaOf(table.columns[c], cell)
     if (f !== null) return `= ${f}`
     if (cell.kind === 'code') return cell.text
+    if (cell.kind === 'list') return display(cell)
     if (cell.expr) return `= ${cell.text}`
     return Array.isArray(cell.value) ? cell.value.join(', ') : typeof cell.value === 'boolean' ? (cell.value ? 'oui' : 'non') : String(cell.value ?? '')
   }
   function select(r, c, extend, still) {
-    if (!table?.rows.length) { bar.value = ''; return }
+    if (!table?.rows.length) { bar.value = ''; bar.readOnly = true; $('bl-addr').textContent = ''; for (const b of ['bl-unlock', 'bl-auto', 'bl-drop']) $(b).hidden = true; info.hidden = true; return }
     sel = extend ? { ...sel, r2: r, c2: c } : { r, c, r2: r, c2: c }
     mark()
     if (!still) tds[sel.r2]?.[sel.c2]?.scrollIntoView({ block: 'nearest', inline: 'nearest' })
@@ -270,10 +441,10 @@
   }
   function refreshCell() {
     const { r, c } = sel, cell = cellAt(r, c), row = table.rows[r], col = table.columns[c]
-    $('bl-addr').textContent = table.kind === 'data' ? `${row.key} · ${col.key}` : row.key
+    $('bl-addr').textContent = wide() && !table.plain ? `${row.key} · ${col.key}` : row.key
     bar.value = source(r, c)
     const locked = !!cell && isLocked(r, c), canEdit = !!cell && cell.kind !== 'code' && (!locked || unlocked.has(cellKey(r, c)))
-    bar.readOnly = !canEdit
+    bar.readOnly = !canEdit || cell.kind === 'list' || cell.kind === 'empty' && col.type.kind === 'list'
     $('bl-unlock').hidden = !locked || canEdit || cell.kind === 'code'
     $('bl-auto').hidden = !(cell?.manual && col.formula && canEdit)
     $('bl-drop').hidden = !(table.kind === 'data' && col.formula && canEdit)
@@ -293,7 +464,7 @@
 
   /** Fait `run` en gardant de quoi l'annuler (cases, colonnes et colonnes d'analyse du tableau courant, modifications en attente). */
   function change(run) {
-    const t = table, f = file
+    const t = root(), f = file, list = where(), at = { ...sel }
     const before = { cells: t.rows.map((r) => ({ ...r.cells })), formulas: t.columns.map((c) => c.formula), analysis: t.analysis, maps: [cellEdits, colEdits, analysisEdits].map((m) => new Map(m)) }
     const undo = () => {
       t.rows.forEach((r, i) => { r.cells = before.cells[i] })
@@ -301,10 +472,10 @@
       t.analysis = before.analysis
       ;[cellEdits, colEdits, analysisEdits].forEach((m, i) => { m.clear(); for (const [a, b] of before.maps[i]) m.set(a, b) })
       calc = recalc(sheet)
-      if (table !== t) open(f, t, true)
+      if (root() !== t || trail.length || list.length) { open(f, t, !list.length); descend(list, at) }
       else { drawList(); draw() }
     }
-    try { run() } catch (e) { undo(); toast(e.message); return false }
+    try { run(); lift() } catch (e) { undo(); toast(e.message); return false }
     undoStack.push(undo)
     if (undoStack.length > 100) undoStack.shift()
     calc = recalc(sheet)
@@ -317,7 +488,7 @@
     const s = text.trim()
     const kind = cell.kind === 'empty' || (cell.kind === 'string' && col.type.kind === 'union') ? col.type.kind : cell.kind
     const options = cell.options ?? col.type.options ?? []
-    if (!s && kind !== 'string') { if (col.optional && table.kind === 'data' && !col.key.includes('.') && !col.formula) return null; throw new Error('Une valeur est obligatoire ici.') }
+    if (!s && kind !== 'string') { if (col.optional && wide() && !col.key.includes('.') && !col.formula) return null; throw new Error('Une valeur est obligatoire ici.') }
     const number = (x) => { // 1 234,5 et 1234.5
       const n = Number(x.replace(/[\s\u00a0\u202f_]/g, '').replace(/^([-+]?\d+),(\d+)$/, '$1.$2'))
       if (!x.trim() || !Number.isFinite(n)) throw new Error(`« ${x.trim().slice(0, 30)} » n'est pas un nombre.`)
@@ -328,25 +499,28 @@
       case 'numbers': return s.split(/[;,]/).map(number)
       case 'boolean': if (/^(oui|true|vrai|1)$/i.test(s)) return true; if (/^(non|false|faux|0)$/i.test(s)) return false; throw new Error('Ecris oui ou non.')
       case 'enum': case 'union': { const o = options.find((x) => x.toLowerCase() === s.toLowerCase()); if (o === undefined) throw new Error(`« ${s.slice(0, 40)} » n'est pas une valeur possible.`); return o }
+      case 'color': { const x = parseColor(s); if (!x) throw new Error(`« ${s.slice(0, 30)} » n'est pas une couleur : ecris #ff8800 ou 255, 136, 0.`); return x }
       case 'string': return text
+      case 'list': throw new Error('Double-clique cette liste pour la modifier.')
       default: throw new Error('Cette case est calculee par le code.')
     }
   }
   const same = (a, b) => (Array.isArray(a) && Array.isArray(b) ? a.length === b.length && a.every((x, i) => x === b[i]) : a === b)
-  /** L'etat d'origine d'une case, garde a sa premiere modification. */
-  const origin = (key, cell) => cellEdits.get(key)?.from ?? cell
+  /** L'etat d'origine d'une case, garde a sa premiere modification ; dans une ligne copiee : la case du code qui a ete copiee. */
+  const origin = (key, cell, row, col) => cellEdits.get(key)?.from ?? row?.was?.[col.key] ?? cell
 
   function setCell(r, c, value, extra = {}) {
     const row = table.rows[r], col = table.columns[c], cell = cellAt(r, c), key = cellKey(r, c)
     if (!cell || cell.kind === 'code') throw new Error('Cette case est calculee par le code.')
     if (!open_(r, c)) throw new Error('Entree verrouillee (LOCK) : deverrouille-la d\'abord.')
-    const from = origin(key, cell)
+    const from = table.kind === 'list' ? cell : origin(key, cell, row, col)
     const manual = !!(col.formula && from.kind !== 'code' && table.kind === 'data')
-    const { formula: _f, expr: _e, manual: _m, ...rest } = from
+    const { formula: _f, expr: _e, manual: _m, items: _i, ...rest } = from
     const kind = value === null ? 'empty' : from.kind === 'empty' ? col.type.kind : from.kind
     row.cells[col.key] = { ...rest, kind, value: value === null ? undefined : extra.value ?? value, ...(extra.expr ? { expr: true, text: extra.expr } : {}), ...(manual ? { manual: true } : {}) }
-    if (!extra.expr && !from.expr && !from.formula && same(from.value, value ?? undefined) && !!from.manual === manual) { row.cells[col.key] = from; cellEdits.delete(key); return }
-    cellEdits.set(key, { op: 'set', table: table.id, row: row.key, col: col.key, value: extra.expr ?? value, old: from.text, unlock: unlocked.has(key), from })
+    if (table.kind === 'list') return // reportee dans son tableau par change()
+    if (!extra.expr && !from.expr && !from.formula && kind === from.kind && same(from.value, value ?? undefined) && !!from.manual === manual) { row.cells[col.key] = from; cellEdits.delete(key); return }
+    cellEdits.set(key, { op: 'set', table: table.id, row: row.key, col: col.key, value: extra.expr ?? value, old: from.text, unlock: unlocked.has(key), from, fresh: !!row.added })
   }
   function setFormula(r, c, formula) {
     const row = table.rows[r], col = table.columns[c]
@@ -381,10 +555,10 @@
   function setAuto(r, c) {
     const row = table.rows[r], col = table.columns[c], key = cellKey(r, c), cell = cellAt(r, c)
     if (!open_(r, c)) throw new Error('Entree verrouillee (LOCK) : deverrouille-la d\'abord.')
-    const from = origin(key, cell)
+    const from = origin(key, cell, row, col)
     if (!from.manual) { row.cells[col.key] = from; cellEdits.delete(key); return }
     row.cells[col.key] = { ...from, manual: false }
-    cellEdits.set(key, { op: 'auto', table: table.id, row: row.key, col: col.key, from })
+    cellEdits.set(key, { op: 'auto', table: table.id, row: row.key, col: col.key, from, fresh: !!row.added })
   }
 
   /** Valide ce qui a ete tape dans une case. true : la case est a jour. */
@@ -408,6 +582,7 @@
         if (probe.error) throw new Error(`Formule : ${probe.error}.`)
         return setCell(r, c, probe.value, { expr: f, value: probe.value })
       }
+      if (table.kind === 'list') throw new Error('Dans une liste, seul un calcul sur des nombres est possible, comme = 10 * 60.')
       columnWide = structure = table.kind === 'data'
       setFormula(r, c, f)
       const now = recalc(sheet)
@@ -421,21 +596,328 @@
   }
   function undo() { const u = undoStack.pop(); if (!u) return toast('Rien a annuler.'); toastEl.hidden = true; u(); refreshBar() }
 
+  // --- nouveaux membres d'enum ------------------------------------------------------------------------------------------------------------------------------
+  // Une ligne de tableau est un membre d'enum. En ajouter une cree le membre, et sa ligne dans chaque tableau qui exige tous les membres. Ces lignes se
+  // remplissent comme les autres ; a l'enregistrement, chacune part en entier (memberOps) et non case par case (cellEdits.fresh).
+
+  const allTables = () => sheet.files.flatMap((f) => f.tables)
+  const enumTables = (e) => allTables().filter((t) => t.keyEnum && t.keyEnum.path === e.path && t.keyEnum.enumName === e.enumName)
+  const memberKey = (e, name) => k(e.path, e.enumName, name)
+  const textEnum = (e) => !e.values.length || e.values.some((v) => typeof v === 'string')
+
+  /** `copy` : la ligne du code que le serveur copiera ; `was` : ses cases dans le code, pour n'envoyer que ce qui change. */
+  function newRow(t, name, source) {
+    if (!source) return { key: name, added: true, cells: blankCells(t) }
+    const was = source.added ? source.was : Object.fromEntries(t.columns.filter((c) => source.cells[c.key]).map((c) => [c.key, origin(k(t.id, source.key, c.key), source.cells[c.key])]))
+    return { key: name, added: true, ...(was ? { was, copy: source.copy ?? source.key } : {}), ...(source.code !== undefined ? { code: source.code } : {}), cells: { ...source.cells } }
+  }
+  const memberOps = () => [...memberEdits.values()].map((m) => ({
+    op: 'member', name: m.name, ...(m.value === undefined ? {} : { value: m.value }),
+    rows: m.tables.map((id) => {
+      const row = allTables().find((t) => t.id === id).rows.find((r) => r.key === m.name), cells = {}
+      for (const [key, cell] of Object.entries(row.cells)) { const d = cellDiff(cell, row.was?.[key]); if (d) cells[key] = d.value }
+      return { table: id, ...(row.copy === undefined ? {} : { from: row.copy }), cells, manual: Object.keys(row.cells).filter((key) => row.cells[key].manual) }
+    }),
+  }))
+
+  /** Comme change(), pour une modification qui touche les lignes de plusieurs tableaux. Leve l'erreur de `run` apres avoir tout remis. */
+  function changeTables(run) {
+    const f = file, t = table, tables = allTables().map((x) => [x, x.rows]), maps = [cellEdits, memberEdits].map((m) => [m, new Map(m)]), options = []
+    const restore = () => {
+      for (const [x, rows] of tables) x.rows = rows
+      for (const [x, o, v] of options) { x.options = o; if (v) x.values = v }
+      for (const [m, old] of maps) { m.clear(); for (const [a, b] of old) m.set(a, b) }
+      calc = recalc(sheet)
+    }
+    /** Change les choix d'un enum partout ou il est propose. */
+    const setOptions = (name, edit) => {
+      const seen = new Set()
+      const walk = (x) => {
+        if (!x || typeof x !== 'object' || seen.has(x)) return
+        seen.add(x)
+        if (x.enumName === name && x.options) { options.push([x, x.options, x.values]); edit(x) }
+        for (const y of Object.values(x)) walk(y)
+      }
+      walk(sheet.files)
+      for (const e of cellEdits.values()) walk(e.from)
+    }
+    try { run(setOptions) } catch (e) { restore(); throw e }
+    undoStack.push(() => { restore(); open(f, t, true) })
+    if (undoStack.length > 100) undoStack.shift()
+    calc = recalc(sheet)
+  }
+
+  const memberForm = $('bl-member-form'), field = memberForm.elements
+  let typedValue = false // la valeur suit le nom tant qu'elle n'est pas tapee
+  const cap = (w) => w[0].toUpperCase() + w.slice(1).toLowerCase()
+  const STYLES = [(w) => w.map(cap).join(''), (w) => w.join('_'), (w) => w.map(cap).join(' '), (w) => cap(w.join(' ')), ...['_', '-', '', ' '].map((s) => (w) => w.join(s).toLowerCase()), (w) => w[0].toLowerCase() + w.slice(1).map(cap).join('')]
+  /** La valeur d'un membre, ecrite comme celles des autres : FIRE_SWORD donne FireSword, fire_sword... */
+  function valueFor(e, name) {
+    const words = (n) => n.split('_').filter(Boolean)
+    const score = (s) => e.options.filter((o, i) => words(o).length && s(words(o)) === e.values[i]).length
+    const best = STYLES.reduce((a, b) => (score(b) > score(a) ? b : a))
+    return words(name).length ? best(words(name)) : ''
+  }
+  /** « épée de feu » devient EPEE_DE_FEU ; les minuscules restent si l'enum en utilise. */
+  function memberName(text, e) {
+    const s = text.normalize('NFD').replace(/[\u0300-\u036f]/g, '').replace(/[^\w]+/g, '_')
+    return e.options.every((o) => o === o.toUpperCase()) ? s.toUpperCase() : s
+  }
+  const others = (e) => enumTables(e).filter((t) => t !== table && !t.partial)
+  function refreshMember() {
+    const e = table.keyEnum, name = memberName(field.name.value.trim(), e), exists = e.options.includes(name)
+    $('bl-member-value').hidden = exists || !textEnum(e)
+    if (!typedValue) field.value.value = valueFor(e, name)
+    const also = exists ? [] : others(e).map((t) => t.name)
+    $('bl-member-note').textContent = also.length ? `Aussi ajoute dans ${also.join(', ')}, qui ${also.length > 1 ? 'demandent' : 'demande'} tous les membres.` : ''
+    $('bl-member-err').textContent = ''
+  }
+  function askMember() {
+    if (!commitEditor()) return
+    const e = table.keyEnum, absent = e.options.filter((o) => !table.rows.some((r) => r.key === o)), here = table.rows[sel.r]?.key
+    $('bl-member-title').textContent = `Ajouter a ${e.enumName}`
+    memberForm.reset()
+    typedValue = false
+    field.name.placeholder = e.options.every((o) => o === o.toUpperCase()) ? 'NOUVEAU_MEMBRE' : 'NouveauMembre'
+    $('bl-member-absent').hidden = !absent.length
+    $('bl-member-absent').replaceChildren(el('span', 'muted small', 'Deja dans l\'enum, sans ligne ici'), ...absent.slice(0, 30).map((o) => button('ghost', o, () => { field.name.value = o; refreshMember(); field.from.focus() })))
+    const option = (value, text) => { const o = el('option', '', text); o.value = value; o.selected = value === (here ?? ''); return o }
+    field.from.replaceChildren(...table.rows.map((r) => option(r.key, `Copie de ${r.key}`)), ...(table.inferred && table.rows.length ? [] : [option('', 'Valeurs vides')]))
+    refreshMember()
+    $('bl-member').showModal()
+    field.name.focus()
+  }
+  function addMember() {
+    const t = table, e = t.keyEnum, name = memberName(field.name.value.trim(), e), exists = e.options.includes(name), from = field.from.value
+    if (!/^[A-Za-z_]\w{0,59}$/.test(name)) throw new Error(name ? 'Lettres, chiffres et _ seulement, sans commencer par un chiffre.' : 'Donne un nom.')
+    if (t.rows.some((r) => r.key === name)) throw new Error(`${name} a deja une ligne.`)
+    const value = exists || !textEnum(e) ? undefined : field.value.value.trim()
+    if (value === '') throw new Error('Donne une valeur.')
+    if (value !== undefined && e.values.includes(value)) throw new Error(`« ${value} » est deja la valeur de ${e.options[e.values.indexOf(value)]}.`)
+    const targets = [t, ...(exists ? [] : others(e))]
+    const make = (x) => {
+      const last = x.rows.at(-1), source = from && (x.rows.find((r) => r.key === from) ?? last)
+      if (source) return newRow(x, name, source)
+      if (x.inferred && last) return newRow(x, name, last)
+      try { return newRow(x, name) } catch (err) { if (x === t || !last) throw err; return newRow(x, name, last) } // un autre tableau, avec des valeurs ecrites par le code
+    }
+    changeTables((setOptions) => {
+      const rows = targets.map(make), key = memberKey(e, name), known = memberEdits.get(key), ids = targets.map((x) => x.id)
+      targets.forEach((x, i) => { x.rows = [...x.rows, rows[i]] })
+      memberEdits.set(key, known ? { ...known, tables: [...known.tables, ...ids] } : { name, value, fresh: !exists, tables: ids })
+      if (!exists) setOptions(e.enumName, (x) => { x.options = [...x.options, name]; if (x.values) x.values = [...x.values, value ?? null] })
+    })
+    return { name, also: targets.slice(1).map((x) => x.name) }
+  }
+  memberForm.addEventListener('submit', (ev) => {
+    ev.preventDefault()
+    let r
+    try { r = addMember() } catch (x) { $('bl-member-err').textContent = x.message; return }
+    $('bl-member').close()
+    const at = table.rows.length - 1
+    sel = { r: at, c: 0, r2: at, c2: 0 }
+    done(true)
+    view.focus({ preventScroll: true })
+    if (r.also.length) toast(`${r.name} est aussi a regler dans ${r.also.join(', ')}.`)
+  })
+  field.name.addEventListener('input', refreshMember)
+  field.name.addEventListener('blur', () => { if (table?.keyEnum) field.name.value = memberName(field.name.value.trim(), table.keyEnum) })
+  field.value.addEventListener('input', () => { typedValue = !!field.value.value; $('bl-member-err').textContent = '' })
+
+  /** Retire une ligne ajoutee, pas encore enregistree ; le membre part avec elle s'il a ete cree ici. */
+  function removeMember(r) {
+    if (!commitEditor()) return
+    const t = table, e = t.keyEnum, { key: name } = t.rows[r], key = memberKey(e, name), m = memberEdits.get(key)
+    const whole = m.fresh && (!t.partial || m.tables.length === 1), ids = whole ? m.tables : [t.id]
+    const uses = (rows, columns) => rows.some((row) => columns.some((col) => {
+      const x = row.cells[col.key]
+      return !!x && (x.kind === 'enum' ? (x.enumName ?? col.type.enumName) === e.enumName && x.value === name : !!x.items && uses(x.items, (x.list ?? col.type.list)?.columns ?? []))
+    }))
+    try {
+      changeTables((setOptions) => {
+        for (const x of allTables()) if (ids.includes(x.id)) x.rows = x.rows.filter((row) => row.key !== name)
+        const user = whole && allTables().find((x) => uses(x.rows, x.columns))
+        if (user) throw new Error(`${name} est choisi dans ${titleOf(user)} : change d'abord cette valeur.`)
+        for (const [a, x] of cellEdits) if (x.fresh && x.row === name && ids.includes(x.table)) cellEdits.delete(a)
+        if (whole) memberEdits.delete(key); else memberEdits.set(key, { ...m, tables: m.tables.filter((id) => id !== t.id) })
+        if (!whole && m.tables.length === 1) memberEdits.delete(key)
+        if (whole) setOptions(e.enumName, (x) => { const i = x.options.indexOf(name); x.options = x.options.filter((_, j) => j !== i); if (x.values) x.values = x.values.filter((_, j) => j !== i) })
+      })
+    } catch (x) { return toast(x.message) }
+    done(true)
+    toast(`${name} retire.`, { label: 'Annuler', run: undo })
+  }
+
   // --- saisie dans une case -------------------------------------------------------------------------------------------------------------------------------
+
+  /** Une valeur d'enum (ou d'une union de textes) : elle se choisit dans une liste avec recherche. */
+  const isChoice = (cell, col) => (cell.kind === 'empty' ? ['enum', 'union'].includes(col.type.kind) : ['enum', 'union'].includes(cell.kind) || cell.kind === 'string' && col.type.kind === 'union')
+  /** Pose un volet sous une case, ou au-dessus s'il n'y a pas la place. */
+  function placeAt(box, td) {
+    const b = td.getBoundingClientRect(), h = box.offsetHeight
+    box.style.minWidth = `${Math.max(220, b.width)}px`
+    box.style.left = `${Math.max(8, Math.min(innerWidth - box.offsetWidth - 8, b.left))}px`
+    box.style.top = `${b.bottom + h + 8 > innerHeight && b.top - h > 8 ? b.top - h - 2 : b.bottom + 2}px`
+  }
+  /** Liste deroulante d'une case. Les choix sont les noms des membres de l'enum (X_X_X), jamais leur valeur. */
+  function openPicker(td, r, c, choices, query) {
+    const now = source(r, c), box = el('div', 'bl-pick'), input = el('input'), ul = el('ul')
+    input.type = 'text'; input.placeholder = 'Rechercher…'; input.maxLength = 100; input.spellcheck = false; input.autocomplete = 'off'; input.value = query
+    for (const [a, v] of Object.entries({ role: 'combobox', 'aria-expanded': 'true', 'aria-controls': 'bl-pick-list', 'aria-autocomplete': 'list', 'aria-label': `Rechercher une valeur pour ${$('bl-addr').textContent}` })) input.setAttribute(a, v)
+    ul.id = 'bl-pick-list'; ul.setAttribute('role', 'listbox')
+    let shown = [], active = -1
+    const setActive = (i) => {
+      ul.children[active]?.classList.remove('on')
+      active = i
+      const li = shown.length ? ul.children[i] : null
+      if (li) { li.classList.add('on'); li.scrollIntoView({ block: 'nearest' }); input.setAttribute('aria-activedescendant', li.id) } else input.removeAttribute('aria-activedescendant')
+    }
+    const fill = () => {
+      const words = input.value.toLowerCase().split(/[\s_]+/).filter(Boolean) // « gold sw » trouve GOLD_SWORD
+      shown = choices.filter((o) => words.every((w) => o.toLowerCase().includes(w)))
+      ul.replaceChildren(...(shown.length ? shown.map((o, i) => {
+        const li = el('li', o ? '' : 'muted', o || '(vide)')
+        li.id = `bl-pick-${i}`; li.dataset.i = i; li.setAttribute('role', 'option'); li.setAttribute('aria-selected', String(o === now))
+        return li
+      }) : [el('li', 'none muted', 'Aucun resultat')]))
+      active = -1
+      setActive(shown.length ? Math.max(0, words.length ? 0 : shown.indexOf(now)) : -1)
+    }
+    const place = () => placeAt(box, td)
+    const choose = (i) => { if (!shown.length) return false; const value = shown[i]; closeEditor(); return enter(r, c, value) }
+    box.append(input, ul)
+    document.querySelector('.bl-app').append(box)
+    td.classList.add('picking')
+    editor = { input, r, c, pick: box, place }
+    pop.hidden = true
+    fill(); place(); setActive(active)
+    input.focus({ preventScroll: true })
+    input.addEventListener('input', () => { fill(); place() })
+    input.addEventListener('keydown', (e) => {
+      e.stopPropagation()
+      const step = { ArrowDown: 1, ArrowUp: -1, PageDown: 8, PageUp: -8 }[e.key]
+      if (step) { e.preventDefault(); if (shown.length) setActive(Math.abs(step) === 1 ? (active + step + shown.length) % shown.length : Math.max(0, Math.min(shown.length - 1, active + step))) }
+      else if (e.key === 'Escape') { e.preventDefault(); closeEditor() }
+      else if (e.key === 'Enter' || e.key === 'Tab') { e.preventDefault(); if (choose(active)) move(e.key === 'Enter' ? 1 : 0, e.key === 'Tab' ? (e.shiftKey ? -1 : 1) : 0) }
+    })
+    box.addEventListener('mousedown', (e) => { if (e.target !== input) e.preventDefault() }) // le champ garde le focus
+    ul.addEventListener('mousemove', (e) => { const li = e.target.closest('li[data-i]'); if (li && +li.dataset.i !== active) setActive(+li.dataset.i) })
+    ul.addEventListener('click', (e) => { const li = e.target.closest('li[data-i]'); if (li) choose(+li.dataset.i) })
+    input.addEventListener('blur', () => setTimeout(() => { if (editor?.input === input && document.activeElement !== input && document.hasFocus()) commitEditor() }, 0))
+  }
+  // --- couleurs (Color3) : la valeur est « #rrggbb » ; teinte, saturation et luminosite (0 a 1) ne servent que dans le selecteur ---
+
+  const rgbOf = (hex) => [1, 3, 5].map((i) => parseInt(hex.slice(i, i + 2), 16))
+  const hexOf = (rgb) => `#${rgb.map((x) => Math.round(x).toString(16).padStart(2, '0')).join('')}`
+  /** #f80, ff8800, « 255, 136, 0 » ou rgb(255 136 0) ; null si ce n'est pas une couleur. */
+  function parseColor(text) {
+    const hex = /^#?([\da-f]{3}|[\da-f]{6})$/i.exec(text.trim())?.[1].toLowerCase()
+    if (hex) return `#${hex.length === 3 ? hex.replace(/./g, '$&$&') : hex}`
+    const rgb = /^(?:(?:Color3\.from)?rgb)?\s*\(?\s*(\d{1,3})[\s,;]+(\d{1,3})[\s,;]+(\d{1,3})\s*\)?$/i.exec(text.trim())?.slice(1).map(Number)
+    return rgb?.every((x) => x <= 255) ? hexOf(rgb) : null
+  }
+  const fromHsv = (h, s, v) => hexOf([5, 3, 1].map((n) => { const x = (n + h * 6) % 6; return 255 * (v - v * s * Math.max(0, Math.min(x, 4 - x, 1))) }))
+  function toHsv(hex) {
+    const [r, g, b] = rgbOf(hex).map((x) => x / 255), v = Math.max(r, g, b), d = v - Math.min(r, g, b)
+    const h = !d ? 0 : v === r ? ((g - b) / d + 6) % 6 : v === g ? (b - r) / d + 2 : (r - g) / d + 4
+    return [h / 6, v ? d / v : 0, v]
+  }
+  /** Peint une case de sa couleur, avec un texte lisible dessus. */
+  function tint(td, hex) {
+    const [r, g, b] = rgbOf(hex)
+    td.style.setProperty('--c', hex)
+    td.style.setProperty('--ink', r * 0.299 + g * 0.587 + b * 0.114 > 140 ? '#000' : '#fff')
+  }
+  /** Couleurs deja utilisees, celles du tableau affiche d'abord. */
+  function usedColors() {
+    const out = new Set(), walk = (rows) => { for (const r of rows) for (const x of Object.values(r.cells)) { if (x.kind === 'color') out.add(x.value); else if (x.items) walk(x.items) } }
+    walk(table.rows)
+    for (const f of sheet.files) for (const t of f.tables) walk(t.rows)
+    return [...out].slice(0, 18)
+  }
+
+  /** Selecteur de couleur d'une case. La case suit en direct ; cliquer ailleurs (ou Entree) garde la couleur, Echap l'abandonne. Une seule annulation par ouverture. */
+  function openColor(td, r, c, first) {
+    const cell = cellAt(r, c), col = table.columns[c], label = $('bl-addr').textContent
+    let [h, s, v] = toHsv(cell.value ?? '#ffffff')
+    const box = el('div', 'bl-pick bl-color'), area = el('div', 'bl-sv'), dot = el('i'), hue = el('input', 'bl-hue'), row = el('div', 'bl-colrow'), chip = el('span', 'bl-chip'), text = el('input'), rgb = el('output', 'muted small')
+    box.setAttribute('role', 'dialog'); box.setAttribute('aria-label', `Couleur de ${label}`)
+    area.tabIndex = 0
+    area.setAttribute('role', 'slider'); area.setAttribute('aria-label', 'Saturation et luminosite (fleches)')
+    area.append(dot)
+    hue.type = 'range'; hue.min = 0; hue.max = 360; hue.step = 1; hue.setAttribute('aria-label', 'Teinte')
+    text.type = 'text'; text.maxLength = 40; text.spellcheck = false; text.autocomplete = 'off'; text.setAttribute('aria-label', 'Couleur en hexadecimal ou en RGB')
+    row.append(chip, text, rgb)
+    const show = (hex, typing) => {
+      area.style.setProperty('--h', h * 360); area.style.setProperty('--s', s); area.style.setProperty('--v', v)
+      area.setAttribute('aria-valuenow', Math.round(v * 100)); area.setAttribute('aria-valuetext', `Saturation ${Math.round(s * 100)} %, luminosite ${Math.round(v * 100)} %`)
+      hue.value = Math.round(h * 360)
+      chip.style.background = hex
+      rgb.textContent = rgbOf(hex).join(', ')
+      if (!typing) { text.value = hex; text.removeAttribute('aria-invalid') }
+    }
+    const pick = (hex, typing) => { editor.color = hex; show(hex, typing); td.classList.add('color'); td.textContent = hex; tint(td, hex) }
+    const take = (hex, typing) => { const next = toHsv(hex); if (next[1]) h = next[0]; [, s, v] = next; pick(hex, typing) } // un gris garde la teinte choisie
+    const unit = (x) => Math.max(0, Math.min(1, x))
+    const at = (e) => { const b = area.getBoundingClientRect(); s = unit((e.clientX - b.left) / b.width); v = unit(1 - (e.clientY - b.top) / b.height); pick(fromHsv(h, s, v)) }
+    area.addEventListener('pointerdown', (e) => { if (e.button !== 0) return; area.setPointerCapture(e.pointerId); at(e) })
+    area.addEventListener('pointermove', (e) => { if (area.hasPointerCapture(e.pointerId)) at(e) })
+    area.addEventListener('keydown', (e) => {
+      const step = ARROWS[e.key]
+      if (!step) return
+      e.preventDefault()
+      const by = e.shiftKey ? 0.1 : 0.01
+      s = unit(s + step[1] * by); v = unit(v - step[0] * by)
+      pick(fromHsv(h, s, v))
+    })
+    hue.addEventListener('input', () => { h = (hue.value % 360) / 360; pick(fromHsv(h, s, v)) })
+    text.addEventListener('input', () => { const hex = parseColor(text.value); if (hex) { text.removeAttribute('aria-invalid'); take(hex, true) } else text.setAttribute('aria-invalid', 'true') })
+    box.append(area, hue, row)
+    const used = usedColors()
+    if (used.length) {
+      const list = el('div', 'bl-swatches')
+      for (const x of used) { const b = button('', '', () => take(x)); b.style.background = x; b.title = x; b.setAttribute('aria-label', `Reprendre ${x}`); list.append(b) }
+      box.append(list)
+    }
+    if (cell.kind !== 'empty' && col.optional && wide() && !col.key.includes('.')) box.append(button('ghost', 'Vider la case', () => { closeEditor(); enter(r, c, '') }))
+    box.addEventListener('keydown', (e) => {
+      if (e.ctrlKey || e.metaKey) return
+      e.stopPropagation()
+      if (e.key === 'Escape') { e.preventDefault(); closeEditor() }
+      else if (e.key === 'Enter' && e.target.tagName !== 'BUTTON') { e.preventDefault(); if (text.hasAttribute('aria-invalid')) toast('Ecris #ff8800 ou 255, 136, 0.'); else commitEditor() }
+    })
+    box.addEventListener('focusout', () => setTimeout(() => { if (editor?.pick === box && !box.contains(document.activeElement) && document.hasFocus()) commitEditor() }, 0))
+    box.addEventListener('mousedown', (e) => { if (!e.target.closest('input, button, .bl-sv')) e.preventDefault() })
+    document.querySelector('.bl-app').append(box)
+    td.classList.add('picking')
+    editor = { input: text, r, c, pick: box, place: () => placeAt(box, td) }
+    pop.hidden = true
+    show(cell.value ?? '#ffffff')
+    placeAt(box, td)
+    text.focus({ preventScroll: true })
+    if (first === undefined) text.select()
+    else { text.value = first; text.dispatchEvent(new Event('input')) }
+  }
+  const isColor = (cell, col) => (cell.kind === 'empty' ? col.type.kind : cell.kind) === 'color'
+
+  for (const [target, type] of [[view, 'scroll'], [window, 'resize']]) target.addEventListener(type, () => editor?.place?.())
 
   function edit(first) {
     const { r, c } = sel, cell = cellAt(r, c), td = tds[r]?.[c], col = table?.columns[c]
     if (!cell || !td || editor) return
     if (cell.kind === 'code') return toast('Calcule par le code : a modifier dans le code, ou par un agent.')
+    if (isList(cell, col) && (first === undefined || cell.kind === 'list' || col.type.kind === 'list')) return openList(r, c)
     if (!open_(r, c)) return toast('Entree verrouillee (LOCK).', { label: 'Deverrouiller', run: askUnlock })
     const kind = cell.kind === 'empty' || cell.kind === 'string' && col.type.kind === 'union' ? col.type.kind : cell.kind
     if (kind === 'other') return toast('Type inconnu : renseigne cette case dans le code.')
-    const choices = kind === 'boolean' ? ['oui', 'non'] : kind === 'enum' || kind === 'union' ? cell.options ?? col.type.options : null
+    if (isColor(cell, col)) return openColor(td, r, c, first)
+    if (isChoice(cell, col)) return openPicker(td, r, c, [...(cell.kind === 'empty' || col.optional && wide() ? [''] : []), ...(cell.options ?? col.type.options ?? [])], first ?? '')
+    const choices = kind === 'boolean' ? ['oui', 'non'] : null
     let input
     if (choices) {
       input = el('select')
       const now = source(r, c)
-      for (const o of [...(cell.kind === 'empty' || col.optional && table.kind === 'data' ? [''] : []), ...choices]) { const x = el('option', '', o || '(vide)'); x.value = o; x.selected = o === now; input.append(x) }
+      for (const o of [...(cell.kind === 'empty' || col.optional && wide() ? [''] : []), ...choices]) { const x = el('option', '', o || '(vide)'); x.value = o; x.selected = o === now; input.append(x) }
     } else {
       input = el('input'); input.type = 'text'; input.maxLength = 5000; input.spellcheck = false
       input.value = first ?? source(r, c)
@@ -455,9 +937,11 @@
     if (choices) input.addEventListener('change', () => { if (commitEditor()) view.focus() })
     input.addEventListener('blur', () => setTimeout(() => { if (editor?.input === input && document.activeElement !== input && document.hasFocus()) commitEditor() }, 0))
   }
-  function closeEditor() { if (!editor) return; editor = null; paint(); refreshCell(); view.focus({ preventScroll: true }) }
+  function closeEditor() { if (!editor) return; editor.pick?.remove(); editor = null; paint(); refreshCell(); view.focus({ preventScroll: true }) }
   function commitEditor() {
     if (!editor) return true
+    if (editor.color) { const { r, c, color } = editor; closeEditor(); return enter(r, c, color) }
+    if (editor.pick) { closeEditor(); return true } // quitter la liste sans choisir ne change rien
     const { input, r, c } = editor
     editor = null
     const good = enter(r, c, input.value)
@@ -472,7 +956,7 @@
   }
 
   /** Champ ou une formule est en cours de saisie : cliquer une colonne y ecrit son nom. */
-  const formulaField = () => { const a = document.activeElement; return (a === bar && !bar.readOnly || a === editor?.input) && a.value?.trim().startsWith('=') ? a : null }
+  const formulaField = () => { const a = document.activeElement; return (a === bar && !bar.readOnly || a === editor?.input && !editor.pick) && a.value?.trim().startsWith('=') ? a : null }
   let dragging = false
   view.addEventListener('mousedown', (e) => {
     const at = e.target.closest('td[data-c], th[data-c], th[data-r]')
@@ -480,24 +964,40 @@
     const field = formulaField()
     if (field) {
       e.preventDefault()
-      const name = table.kind === 'data' ? table.columns[at.dataset.c]?.key : table.rows[at.dataset.r]?.key
+      const name = wide() ? table.columns[at.dataset.c]?.key : table.rows[at.dataset.r]?.key
       if (name) { field.setRangeText(name, field.selectionStart, field.selectionEnd, 'end'); field.dispatchEvent(new Event('input')) }
       return
     }
+    if (editor?.pick?.classList.contains('bl-color') && +at.dataset.r === editor.r && +at.dataset.c === editor.c) return e.preventDefault() // second clic d'un double-clic
     if (at.tagName === 'TH') { if (at.dataset.c !== undefined && table.rows.length) { select(0, +at.dataset.c, false, true); select(table.rows.length - 1, +at.dataset.c, true, true) } else if (at.dataset.r !== undefined) { select(+at.dataset.r, 0, false, true); select(+at.dataset.r, table.columns.length - 1, true, true) } return }
     commitEditor()
+    const arrow = at.dataset.choice !== undefined && !e.shiftKey && e.clientX > at.getBoundingClientRect().right - 24
     select(+at.dataset.r, +at.dataset.c, e.shiftKey)
+    if (arrow) { e.preventDefault(); return edit() } // la fleche ouvre la liste en un clic
     dragging = true
+  })
+  // un simple clic sur une couleur ouvre son selecteur (pas apres avoir glisse sur plusieurs cases)
+  view.addEventListener('click', (e) => {
+    const td = e.target.closest('td[data-c]')
+    if (!td || editor || !table || e.shiftKey || formulaField() || sel.r !== sel.r2 || sel.c !== sel.c2 || +td.dataset.r !== sel.r || +td.dataset.c !== sel.c) return
+    const cell = cellAt(sel.r, sel.c)
+    if (cell && isColor(cell, table.columns[sel.c]) && open_(sel.r, sel.c)) edit()
   })
   view.addEventListener('mouseover', (e) => { const td = dragging && e.buttons === 1 && e.target.closest('td[data-c]'); if (td) select(+td.dataset.r, +td.dataset.c, true) })
   addEventListener('mouseup', () => { dragging = false })
-  view.addEventListener('dblclick', (e) => { if (e.target.closest('td[data-c]')) edit() })
+  // double-clic : sur la case du premier clic, meme si l'aide apparue au-dessus a decale la grille entre les deux
+  let pressed = false
+  document.addEventListener('mousedown', (e) => {
+    if (e.button === 0 && e.detail === 2 && pressed && !editor && table) { e.preventDefault(); e.stopPropagation(); edit() }
+    pressed = e.button === 0 && e.detail === 1 && !!e.target.closest('#bl-view td[data-c]') && !formulaField()
+  }, true)
 
   const ARROWS = { ArrowUp: [-1, 0], ArrowDown: [1, 0], ArrowLeft: [0, -1], ArrowRight: [0, 1] }
   view.addEventListener('keydown', (e) => {
     if (!table || editor || e.target !== view) return
     const mod = e.ctrlKey || e.metaKey
-    if (ARROWS[e.key]) { e.preventDefault(); move(...ARROWS[e.key], e.shiftKey) }
+    if (e.key === 'Escape' && trail.length) { e.preventDefault(); closeList(trail.length - 1) }
+    else if (ARROWS[e.key]) { e.preventDefault(); move(...ARROWS[e.key], e.shiftKey) }
     else if (e.key === 'Tab' && !(e.shiftKey ? sel.c === 0 : sel.c === table.columns.length - 1)) { e.preventDefault(); move(0, e.shiftKey ? -1 : 1) }
     else if (e.key === 'Enter' || e.key === 'F2') { e.preventDefault(); edit() }
     else if (e.key === 'Delete' || e.key === 'Backspace') { e.preventDefault(); clear() }
@@ -529,13 +1029,17 @@
     const { r1, r2, c1, c2 } = range()
     const fill = lines.length === 1 && lines[0].length === 1 // une seule valeur : dans toute la selection
     const h = fill ? r2 - r1 + 1 : lines.length, w = fill ? c2 - c1 + 1 : Math.max(...lines.map((l) => l.length))
+    const longer = table.kind === 'list' && r1 + h > table.rows.length // une liste s'allonge pour recevoir tout ce qui est colle
     if (change(() => {
+      if (longer && table.locked) throw new Error('Liste verrouillee (LOCK).')
+      while (table.kind === 'list' && table.rows.length < r1 + h) table.rows.push(blankRow())
+      number_(table.kind === 'list' ? table.rows : [])
       for (let i = 0; i < h; i++) for (let j = 0; j < w; j++) {
         const text = fill ? lines[0][0] : lines[i][j], cell = cellAt(r1 + i, c1 + j)
         if (text === undefined || !cell) continue
         try { setCell(r1 + i, c1 + j, parseValue(text, cell, table.columns[c1 + j])) } catch (x) { throw new Error(`${table.rows[r1 + i].key} · ${table.columns[c1 + j].key} : ${x.message}`) }
       }
-    })) { sel = { r: r1, c: c1, r2: Math.min(table.rows.length, r1 + h) - 1, c2: Math.min(table.columns.length, c1 + w) - 1 }; done() }
+    })) { sel = { r: r1, c: c1, r2: Math.min(table.rows.length, r1 + h) - 1, c2: Math.min(table.columns.length, c1 + w) - 1 }; done(longer) }
   })
 
   bar.addEventListener('keydown', (e) => {
@@ -835,10 +1339,10 @@
   /** Resultats de formules qui different du code (une valeur dont ils dependent a change). */
   const stale = () => {
     let n = 0
-    for (const f of sheet?.files ?? []) for (const t of f.tables) for (const r of t.rows) for (const c of Object.keys(r.cells)) { const v = calc.result(t.id, r.key, c)?.value; if (v !== undefined && v !== r.cells[c].value) n++ }
+    for (const f of sheet?.files ?? []) for (const t of f.tables) for (const r of t.rows) if (!r.added) for (const c of Object.keys(r.cells)) { const v = calc.result(t.id, r.key, c)?.value; if (v !== undefined && v !== r.cells[c].value) n++ }
     return n
   }
-  const count = () => cellEdits.size + colEdits.size + analysisEdits.size + formulaEdits.size
+  const count = () => [...cellEdits.values()].filter((e) => !e.fresh).length + memberEdits.size + colEdits.size + analysisEdits.size + formulaEdits.size
   function refreshBar() {
     const n = count(), s = sheet ? stale() : 0
     $('bl-save').disabled = busy || !(n || s || badInputs.size)
@@ -857,14 +1361,14 @@
     if (badInputs.size) { toast(`Corrige d'abord la formule de ${[...badInputs.values()].join(', ')}.`); return false }
     let ok = false
     busy = true; refreshBar()
-    const edits = [...cellEdits.values(), ...colEdits.values(), ...analysisEdits.values(), ...formulaEdits.values()].map(({ from: _, ...e }) => e)
+    const edits = [...memberOps(), ...[...cellEdits.values(), ...colEdits.values(), ...analysisEdits.values(), ...formulaEdits.values()].filter((e) => !e.fresh).map(({ from: _, fresh: _f, ...e }) => e)]
     try {
       const r = await request('/save', { edits, recalc: true })
       busy = false
       ok = true
       setSheet(r.sheet)
       if (r.files.length) loadSync()
-      toast(r.files.length ? `Enregistre : ${r.files.length} fichier${r.files.length > 1 ? 's' : ''}${r.recalculated ? `, ${r.recalculated} case${r.recalculated > 1 ? 's' : ''} recalculee${r.recalculated > 1 ? 's' : ''}` : ''}.` : 'Rien a enregistrer.')
+      toast(r.files.length ? `Enregistre : ${r.files.length} fichier${r.files.length > 1 ? 's' : ''}${r.recalculated ? `, ${r.recalculated} case${r.recalculated > 1 ? 's' : ''} recalculee${r.recalculated > 1 ? 's' : ''}` : ''}.${r.filled.length ? ` A regler, mis a vide : ${r.filled.slice(0, 5).join(', ')}${r.filled.length > 5 ? '…' : ''}.` : ''}` : 'Rien a enregistrer.')
     } catch (e) { busy = false; toast(e.message, e.status === 409 ? { label: 'Recharger', run: load } : undefined) }
     refreshBar()
     return ok

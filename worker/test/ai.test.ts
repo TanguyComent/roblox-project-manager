@@ -8,7 +8,7 @@ import { cleanTitle, aiHandlers, DEFAULT_ALLOW, DEFAULT_DENY, TOOL_ALLOW, descri
 import { createGit } from '../src/git.ts'
 import type { JobContext } from '../src/jobs.ts'
 import { ToolServer } from '../src/tools.ts'
-import type { VaultApi } from '../src/vault-tools.ts'
+import type { BoardApi } from '../src/board-tools.ts'
 
 const FAKE = join(import.meta.dirname, 'fake-claude.mjs')
 const tmp = () => mkdtempSync(join(tmpdir(), 'rpm-ai-'))
@@ -501,57 +501,30 @@ test('lecture de la sortie du CLI : plafonds de tours et de budget', () => {
   assert.throws(() => parseClaudeOutput('{"type":"result","subtype":"error_during_execution","is_error":true,"result":"Not logged in"}'), /Not logged in/)
 })
 
-test('contexte du projet : titres dans le bloc de contexte, outils vault_*, avancement au premier message, fichiers modifies rattaches aux notes lues, aucun historique', async () => {
+test('contexte du projet (boards) : arborescence dans le bloc de contexte, outils board_*, renvoye seulement s il change ; aussi sans depot GitHub ; panne du Host sans effet', async () => {
   const bare = remote()
-  const touches: Parameters<VaultApi['touch']>[0][] = []
-  const writes: Record<string, unknown>[] = []
-  const api: VaultApi = {
-    index: async () => ({ index: 'Mecaniques :\n- #7 Combat : combos — Enchainer des coups', count: 1, state: 'En cours : Esquive\nFait : Combat : combos', pinned: '### Regles de code\nEnum + data pour tout contenu.' }),
-    search: async (q) => ({ notes: q.id === 7 ? [{ id: 7, kind: 'mechanic', title: 'Combat : combos', summary: 'Enchainer des coups', aliases: '', body: 'Trois coups.', key_files: [{ path: 'src/Ancien.ts' }] }] : [] }),
-    write: async (w) => { writes.push(w); return { status: 'created', message: 'Note creee.', note: { id: 9, title: 'Esquive', kind: 'mechanic' } } },
-    touch: async (t) => { touches.push(t) },
-    image: async () => ({ data: Buffer.alloc(0), mime: 'image/png' }),
-    attach: async () => ({ status: 'attached' }),
-    progress: async () => ({ items: [] }),
-  }
+  const api = { list: async () => ({ root: 1, boards: [{ id: 1, title: 'Accueil', root: true, count: 1 }, { id: 12, title: 'Combat', path: 'Mecaniques', count: 4 }] }) } as unknown as BoardApi
   const { h, calls } = setup()
-  const prompt = '@@tool vault_read {"id":7}\n@@tool vault_write {"title":"Esquive","kind":"mechanic","summary":"Rouler pour eviter","body":"Roulade."}\n@@write branch src/Combo.ts export\n@@commit'
-  const chat = (hh: typeof h, pl: unknown, extra: Partial<JobContext> = {}, events: string[] = []) => hh['ai.chat']({ ...ctx(pl, events), vaultApi: api, ...extra }) as Promise<Record<string, any>>
-  const r = await chat(h, payload(bare, { prompt }, { open: true }))
+  const chat = (hh: typeof h, pl: unknown, boardApi = api, events: string[] = []) => hh['ai.chat']({ ...ctx(pl, events), boardApi }) as Promise<Record<string, any>>
+  const r = await chat(h, payload(bare))
   const [c] = calls()
-  assert.match(c.prompt, /CONTEXTE DU PROJET, aussi appele « contexte v1 » \(.*memoire partagee par tous les chats de ce projet ; 1 note\(s\)\) :\nMecaniques :\n- #7 Combat : combos — Enchainer des coups/)
-  assert.match(c.prompt, /REGLES DU PROJET \(.*TOUJOURS.*\) :\n### Regles de code\nEnum \+ data pour tout contenu\.\n\nCONTEXTE DU PROJET/s, 'notes epinglees : texte entier dans le contexte')
-  assert.match(c.prompt, /Lis la note \(vault_read\) SEULEMENT si elle change ta decision/)
-  assert.match(c.prompt, /\[Avancement du projet\]\nEn cours : Esquive\nFait : Combat : combos/, 'premier message : l avancement')
-  assert.deepEqual(c.toolNames!.filter((n) => n.startsWith('vault_') || n.startsWith('progress_')), ['vault_search', 'vault_read', 'vault_write', 'vault_attach', 'progress_update'])
-  assert.ok(TOOL_ALLOW.includes('mcp__rpm__progress_update'))
-  assert.ok(TOOL_ALLOW.includes('mcp__rpm__vault_read') && c.settings!.permissions.allow.includes('mcp__rpm__vault_write'))
-  assert.match(c.tools.find((t) => t.name === 'vault_read')!.text, /Trois coups\./)
-  assert.deepEqual(writes, [{ title: 'Esquive', kind: 'mechanic', summary: 'Rouler pour eviter', aliases: '', body: 'Roulade.', mode: '' }])
-  // fin de tour : les fichiers modifies (git) sont rattaches aux notes lues ou ecrites ; aucun resume de fin de chat ; les fichiers cles disparus sont signales
-  assert.equal(touches.length, 1)
-  assert.deepEqual([touches[0].noteIds.sort(), touches[0].files], [[7, 9], ['src/Combo.ts']])
-  assert.ok(!('summary' in touches[0]), 'pas d historique de fin de chat')
-  assert.equal(r.commits.length, 1)
-  // un message suivant (conversation reprise) : pas d'etat du suivi, et le contexte n'est pas renvoye tant que les titres n'ont pas change
-  await chat(h, payload(bare, { prompt: 'Merci', sessionId: r.sessionId, contextHash: r.contextHash, contextAge: 1 }, { open: true }))
-  const second = calls()[1]
-  assert.doesNotMatch(second.prompt, /Avancement du projet/)
-  assert.doesNotMatch(second.prompt, /CONTEXTE DU PROJET/)
-  // pas de projet, ou pas de vaultApi : aucun outil vault, aucun appel
-  const none = setup()
-  await chat(none.h, payload(bare, {}, null))
-  assert.ok(!none.calls()[0].toolNames!.includes('vault_read'))
-  assert.doesNotMatch(none.calls()[0].prompt, /CONTEXTE DU PROJET/)
-  const plain = setup()
-  await plain.h['ai.chat'](ctx(payload(bare)))
-  assert.ok(!plain.calls()[0].toolNames!.includes('vault_write'))
-  assert.equal(touches.length, 1, 'les chats sans vault ne touchent pas au Host')
+  assert.match(c.prompt, /CONTEXTE DU PROJET \(onglet « Contexte » du site[\s\S]*- board 12 « Combat » \(dans Mecaniques\)/)
+  assert.deepEqual(c.toolNames!.filter((n) => /^(board|vault|progress)_/.test(n)).sort(), ['board_create', 'board_delete', 'board_list', 'board_read', 'board_restore', 'board_search'])
+  assert.ok(!TOOL_ALLOW.some((n) => /vault_|progress_update/.test(n)))
+  // conversation reprise : le contexte n'est pas renvoye tant que les boards n'ont pas change
+  await chat(h, payload(bare, { prompt: 'Merci', sessionId: r.sessionId, contextHash: r.contextHash, contextAge: 1 }))
+  assert.doesNotMatch(calls()[1].prompt, /CONTEXTE DU PROJET/)
+  // projet sans depot GitHub : les boards restent accessibles, pas les places de test
+  const noRepo = setup()
+  await chat(noRepo.h, payload(null))
+  const names = noRepo.calls()[0].toolNames!
+  assert.deepEqual(names.filter((n) => n.startsWith('board_')).sort(), ['board_create', 'board_delete', 'board_list', 'board_read', 'board_restore', 'board_search'])
+  assert.ok(!names.includes('test_place'))
+  assert.match(noRepo.calls()[0].prompt, /n'a pas de depot GitHub[\s\S]*CONTEXTE DU PROJET[\s\S]*- board 12 « Combat »/)
   // un Host qui echoue ne casse pas la conversation
   const broken = setup()
   const events: string[] = []
-  const bad: VaultApi = { ...api, index: async () => { throw new Error('refuse par le Host (500)') } }
-  const ok = await chat(broken.h, payload(bare), { vaultApi: bad }, events)
+  const ok = await chat(broken.h, payload(bare), { ...api, list: async () => { throw new Error('refuse par le Host (500)') } }, events)
   assert.equal(ok.text, 'Fait : un fichier ajoute.')
   assert.ok(events.some((e) => /Contexte du projet indisponible : refuse par le Host/.test(e)))
 })

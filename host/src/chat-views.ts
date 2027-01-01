@@ -14,6 +14,7 @@ import type { DevelopPatch } from './develop-patches.ts'
 import { modelBlockHtml } from './models-views.ts'
 import type { ModelRow } from './models.ts'
 import type { PreviewRow } from './previews.ts'
+import { projectTabs } from './project-views.ts'
 import type { Project } from './projects.ts'
 import { alert, appPage, csrfField, esc, type Viewer } from './views.ts'
 import type { JobEvent } from './workers.ts'
@@ -93,7 +94,7 @@ export function chatListHtml(o: { project: Project; chats: Chat[]; folders: Chat
     : '<p class="chat-empty">Aucun chat pour ce projet.</p>'
   return `
   <div class="chat-list-head">
-    <div class="proj"><a href="${base}" title="Retour au projet">${esc(p.name)}</a><small>${o.chats.length} chat${o.chats.length > 1 ? 's' : ''} · <a href="${base}/context">Contexte</a></small></div>
+    <div class="proj"><a href="${base}" title="Retour au projet">${esc(p.name)}</a><small>${o.chats.length} chat${o.chats.length > 1 ? 's' : ''} · <a href="${base}/boards">Contexte</a></small></div>
     <div class="newrow">
       <form method="post" action="${base}/chats" data-sb data-new-chat>${csrfField(o.csrf)}<button class="primary" type="submit">+ Nouveau chat</button></form>
       <details class="newfolder"><summary class="ghost" aria-label="Nouveau dossier" title="Nouveau dossier">${SPLIT_ICONS.folder}<span>+</span></summary>
@@ -408,11 +409,14 @@ export function chatPage(o: Viewer & ChatPageData) {
   const c = o.chat
   const list = chatListHtml({ project: p, chats: o.chats, folders: o.folders, activeId: c?.id ?? null, csrf: o.csrf })
   return appPage(c ? `${c.title} · ${p.name}` : `Chats IA · ${p.name}`, o, 'projects', `
+<div class="chat-page">
+<header class="bd-head"><a class="bd-project" href="/projects/${p.id}">${esc(p.name)}</a>${projectTabs(p, 'chats')}</header>
 <div class="chat-app" id="chat-app" data-project="${p.id}" data-pname="${esc(p.name)}" data-base="/projects/${p.id}" data-csrf="${esc(o.csrf)}" data-chat="${c?.id ?? ''}">
   <aside class="chat-list" aria-label="Chats du projet">
     <div class="list-bar"><span>Chats</span><button class="list-collapse" type="button" data-collapse-list aria-expanded="true" aria-label="Replier la liste des chats" title="Replier la liste des chats"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m15 6-6 6 6 6"/></svg></button></div>
     <div class="chat-list-body" id="chat-list">${list}</div>
   </aside>
   <div class="chat-panes" id="chat-panes" data-count="1">${chatPaneHtml(o)}</div>
+</div>
 </div>`, { full: true, scripts: ['chat.js', 'model-modal.js', 'image-modal.js', 'sounds.js'] })
 }

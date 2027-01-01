@@ -186,9 +186,9 @@ function benchLease(b: BenchEntry | undefined, v: Viewer, projectId: number) {
 export interface ExperiencePlaces { places: { placeId: string; name: string }[]; bySlot: Map<number, string>; slotOf: Map<string, number> }
 
 /** Bandeau d'onglets d'un projet. */
-export function projectTabs(p: { id: number }, active: 'overview' | 'experiences' | 'chats' | 'context' | 'boards' | 'balancing') {
+export function projectTabs(p: { id: number }, active: 'overview' | 'experiences' | 'chats' | 'boards' | 'balancing') {
   const tab = (key: typeof active, href: string, label: string) => `<a href="${href}"${key === active ? ' class="active" aria-current="page"' : ''}>${label}</a>`
-  return `<nav class="tabs" aria-label="Sections du projet">${tab('overview', `/projects/${p.id}`, 'Apercu')}${tab('experiences', `/projects/${p.id}/experiences`, 'Experiences')}${tab('chats', `/projects/${p.id}/chats`, 'Chats IA')}${tab('context', `/projects/${p.id}/context`, 'Contexte')}${tab('boards', `/projects/${p.id}/boards`, 'Contexte v2')}${tab('balancing', `/projects/${p.id}/balancing`, 'Balancing')}</nav>`
+  return `<nav class="tabs" aria-label="Sections du projet">${tab('overview', `/projects/${p.id}`, 'Apercu')}${tab('experiences', `/projects/${p.id}/experiences`, 'Experiences')}${tab('chats', `/projects/${p.id}/chats`, 'Chats IA')}${tab('boards', `/projects/${p.id}/boards`, 'Contexte')}${tab('balancing', `/projects/${p.id}/balancing`, 'Balancing')}</nav>`
 }
 
 /** Les places de l'univers d'une experience : une puce par place (nom et emplacement) ; un clic ouvre la modale d'association (voir public/app.js). */

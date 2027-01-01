@@ -1,14 +1,14 @@
-// Routes du contexte v2 (tableaux blancs, voir boards.ts) : la page d'un tableau, et les appels JSON de public/boards.js (jeton CSRF dans X-CSRF).
+// Routes du contexte d'un projet (tableaux blancs, voir boards.ts) : la page d'un tableau, et les appels JSON de public/boards.js (jeton CSRF dans X-CSRF).
 import type { Context, Hono } from 'hono'
 import type { Env } from './app.ts'
 import { boardPage } from './board-views.ts'
 import { AI_BATCH, BoardError, boardPath, createItem, createItems, imageOf, searchBoards, deleteItems, listBoards, listItems, pasteItems, readBoardFile, readDrawing, restoreItems, rootBoard, saveBoardFile, saveDrawing, transferItems, updateItems, type Board, type Fields } from './boards.ts'
 import type { Db } from './db.ts'
 import { sniff } from './attachments.ts'
-import { readImage } from './library.ts'
-import { readThumb } from './models.ts'
+import { readImage, searchImages } from './library.ts'
+import { listModels, readThumb } from './models.ts'
 import { getProject, type Project } from './projects.ts'
-import { workerChatOf } from './vault-routes.ts'
+import { workerChatOf } from './worker-chat.ts'
 
 type Auth = NonNullable<Context<Env>['var']['auth']>
 
@@ -42,6 +42,24 @@ export function boardRoutes(app: Hono<Env>, ctx: Ctx) {
     const path = boardPath(db, g.project.id, Number(c.req.param('bid')))
     return path ? page(c, g, path) : c.redirect(`/projects/${g.project.id}/boards`) // tableau supprime : retour a l'accueil
   })
+  // Anciennes adresses de l'onglet « Contexte » (les notes, retirees) : vers les boards.
+  for (const old of ['context', 'context/graph']) app.get(`/projects/:id{[0-9]+}/${old}`, (c) => c.redirect(`/projects/${c.req.param('id')}/boards`))
+
+  // Selecteur d'images d'un board : images triees de la bibliotheque, ou rendus de modeles valides (par mots).
+  app.get('/projects/:id{[0-9]+}/boards/picker.json', (c) => {
+    const g = open(c)
+    if (g instanceof Response) return g
+    const q = (c.req.query('q') ?? '').slice(0, 60).trim()
+    c.header('Cache-Control', 'no-store')
+    if (c.req.query('source') === 'model') {
+      const words = q.toLowerCase().split(/\s+/).filter(Boolean)
+      const items = listModels(db, g.a.user.id).filter((m) => m.has_thumb === 1 && words.every((w) => (m.title + ' ' + m.tags + ' ' + m.description).toLowerCase().includes(w))).slice(0, 40)
+      return c.json({ items: items.map((m) => ({ source: 'model', id: m.id, title: m.title, detail: m.triangles ? m.triangles + ' triangles' : 'modele', url: '/models/' + m.id + '/thumb' })) })
+    }
+    const hits = searchImages(db, g.a.user.id, { query: q || undefined, limit: 40 })
+    return c.json({ items: hits.map((h) => ({ source: 'library', id: h.id, title: h.title, detail: [h.scope, h.style].filter(Boolean).join(' · '), url: '/library/' + h.id + '/file' })) })
+  })
+
   app.get('/projects/:id{[0-9]+}/boards/files/:file{[0-9a-f]{32}}', (c) => {
     const g = open(c)
     if (g instanceof Response) return g
@@ -87,7 +105,7 @@ export function boardRoutes(app: Hono<Env>, ctx: Ctx) {
   app.post(`${at}/upload`, (c) => call(c, async (o) => ({ source: 'upload', ref: saveBoardFile(db, o.a.user.id, o.project.id, (c.req.query('name') ?? '').slice(0, 200), Buffer.from(await c.req.arrayBuffer())) }), 'raw'))
 
   // --- IA des chats, par leur Worker (jeton du Worker ; le projet est celui du chat de la tache en cours, voir workerChatOf) -----------------------------
-  // Lecture de tout le contexte v2, pose et suppression (recuperable) d'elements ; jamais de modification.
+  // Lecture de tout le contexte, pose et suppression (recuperable) d'elements ; jamais de modification.
   type Worker = { userId: number; projectId: number; chatId: number }
   const pathText = (path: Board[]) => path.map((b) => (b.root ? 'Accueil' : b.title)).join(' / ')
   const rootOf = (w: Worker) => rootBoard(db, w.projectId, getProject(db, w.userId, w.projectId)?.name ?? 'Accueil')

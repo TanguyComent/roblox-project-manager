@@ -361,7 +361,7 @@ export const MIGRATIONS = [
      PRIMARY KEY (job_id, block_n)
    );
    INSERT INTO model_shows (job_id, block_n, model_id) SELECT job_id, block_n, id FROM models WHERE job_id IS NOT NULL AND block_n IS NOT NULL;`,
-  // 23 : contexte du projet (« vault ») : notes de mecaniques, d'art, de technique et de suivi, partagees par tous les chats du projet. key_files : JSON [{path, stale?}] ;
+  // 23 : ancien contexte du projet (« vault »), remplace par les boards (41) : plus aucun code ne lit ces tables, gardees pour ne pas perdre les notes (mecaniques, art, technique, suivi). key_files : JSON [{path, stale?}] ;
   // locked : modifiee a la main (l'IA n'y ajoute que des lignes datees) ; system : note automatique (journal).
   `CREATE TABLE project_notes (
      id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -588,7 +588,7 @@ export const MIGRATIONS = [
    ALTER TABLE chats ADD COLUMN context_tokens INTEGER;
    ALTER TABLE chats ADD COLUMN relay_note TEXT;
    ALTER TABLE chats ADD COLUMN relay_count INTEGER NOT NULL DEFAULT 0;`,
-  // 41 : contexte v2 d'un projet : tableaux blancs (voir boards.ts). Un sous-tableau est un element (child_id) du tableau qui le contient ; column_id : element range dans
+  // 41 : contexte d'un projet : tableaux blancs (voir boards.ts). Un sous-tableau est un element (child_id) du tableau qui le contient ; column_id : element range dans
   //      une colonne (pos : son rang) ; from_id / to_id : extremites d'une fleche ; deleted_at : supprime, encore recuperable. AUTOINCREMENT : identifiants jamais reutilises.
   `CREATE TABLE boards (
      id INTEGER PRIMARY KEY AUTOINCREMENT,

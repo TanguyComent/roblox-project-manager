@@ -1,4 +1,4 @@
-// Outils « contexte v2 » de l'IA d'un chat : les tableaux blancs du projet (voir host/src/boards.ts), que l'utilisateur remplit a la main (notes, colonnes, images, liens...).
+// Outils « contexte du projet » de l'IA d'un chat : les tableaux blancs du projet (voir host/src/boards.ts), que l'utilisateur remplit a la main (notes, colonnes, images, liens...).
 //   board_list    l'arborescence des boards (id, emplacement, nombre d'elements) ;
 //   board_read    le contenu d'un board, dans l'ordre de lecture (colonnes avec leurs cartes, fleches), ou un element en entier ; l'IA VOIT les images ;
 //   board_search  retrouver des elements par mots, dans tous les boards ;
@@ -116,12 +116,12 @@ export interface BoardToolsState {
 
 export function boardTools(st: BoardToolsState): ToolDef[] {
   let reads = 0, searches = 0, creates = 0, deletes = 0
-  const unavailable = () => text("Le contexte v2 (boards) n'est pas disponible sur ce Worker.", true)
+  const unavailable = () => text("Le contexte du projet (boards) n'est pas disponible sur ce Worker.", true)
   const limit = (n: number, max: number, what: string) => (n >= max ? text(`Limite atteinte : ${max} ${what} par tour. Travaille avec ce que tu as deja.`, true) : null)
 
   const list: ToolDef = {
     name: 'board_list',
-    description: "Liste les boards du CONTEXTE V2 du projet (tableaux blancs ou l'utilisateur range ses idees : notes, colonnes, images, liens, sous-boards) : id, emplacement, nombre d'elements. Lis ensuite celui qui t'interesse avec board_read.",
+    description: "Liste les boards du CONTEXTE du projet (tableaux blancs ou l'utilisateur range ses idees : notes, colonnes, images, liens, sous-boards) : id, emplacement, nombre d'elements. Lis ensuite celui qui t'interesse avec board_read.",
     inputSchema: { type: 'object', properties: {} },
     async run(): Promise<ToolResult> {
       if (!st.api) return unavailable()
@@ -133,7 +133,7 @@ export function boardTools(st: BoardToolsState): ToolDef[] {
 
   const read: ToolDef = {
     name: 'board_read',
-    description: "Lit un board du contexte v2 : ses elements dans l'ordre de lecture (#id, type, texte, position @(x, y)), les cartes de chaque colonne, les fleches qui relient les elements. Sans `board` : l'accueil. "
+    description: "Lit un board du contexte : ses elements dans l'ordre de lecture (#id, type, texte, position @(x, y)), les cartes de chaque colonne, les fleches qui relient les elements. Sans `board` : l'accueil. "
       + "Un sous-board se lit avec son id de board (« → board 12 »). `item` : un seul element en entier (texte complet d'une note longue, ou l'image d'un element image). "
       + `Les images du board te sont MONTREES (${DEFAULT_IMAGES} par defaut, ${MAX_IMAGES} au plus, 0 : texte seulement) : regarde-les avant de creer quelque chose qui doit leur ressembler.`,
     inputSchema: {
@@ -192,7 +192,7 @@ export function boardTools(st: BoardToolsState): ToolDef[] {
 
   const search: ToolDef = {
     name: 'board_search',
-    description: "Cherche par mots dans TOUS les boards du contexte v2 (textes des notes, titres de colonnes et de sous-boards, liens, legendes d'images). Renvoie chaque element trouve avec son board : lis ensuite avec board_read (board, item).",
+    description: "Cherche par mots dans TOUS les boards du contexte (textes des notes, titres de colonnes et de sous-boards, liens, legendes d'images). Renvoie chaque element trouve avec son board : lis ensuite avec board_read (board, item).",
     inputSchema: { type: 'object', properties: { query: { type: 'string' } }, required: ['query'] },
     async run(args): Promise<ToolResult> {
       if (!st.api) return unavailable()
@@ -210,7 +210,7 @@ export function boardTools(st: BoardToolsState): ToolDef[] {
 
   const create: ToolDef = {
     name: 'board_create',
-    description: "Pose des elements sur un board du contexte v2 (sans `board` : l'accueil), en un lot tout ou rien (50 au plus). A faire quand l'utilisateur te demande d'organiser, de noter ou d'illustrer des idees dans ses boards, ou d'y ranger le resultat d'un travail (plan, liste de taches, references). "
+    description: "Pose des elements sur un board du contexte (sans `board` : l'accueil), en un lot tout ou rien (50 au plus). A faire quand l'utilisateur te demande d'organiser, de noter ou d'illustrer des idees dans ses boards, ou d'y ranger le resultat d'un travail (plan, liste de taches, references). "
       + "Types : note (texte Markdown, listes de taches « - [ ] » comprises), board (un SOUS-BOARD : text = son titre, icon = un emoji ; son id de board est dans la reponse, pour y poser ensuite), column (colonne : text = titre ; des cartes s'y rangent avec column), "
       + "link (url, text = titre), ref (renvoi vers un autre board : target = son id), image (EXACTEMENT une source : library_image = id d'une image triee de la bibliotheque, model = id d'un modele valide, ou file = image de l'atelier, ex. _images/<id>.png), "
       + "arrow (fleche de from vers to, text = libelle facultatif). Couleurs : violet, blue, green, yellow, orange, red. "
@@ -280,7 +280,7 @@ export function boardTools(st: BoardToolsState): ToolDef[] {
       const meta = isObj(b.board) ? b.board : {}
       const made = parseItems(b)
       const where = `board ${String(meta.id)} « ${str(meta.title, 80)} »`
-      st.ctx.event('info', `Contexte v2 : ${made.length} element(s) pose(s) sur « ${str(meta.title, 80)} »`)
+      st.ctx.event('info', `Contexte : ${made.length} element(s) pose(s) sur « ${str(meta.title, 80)} »`)
       const keys = items.map((i) => (typeof i.key === 'string' ? i.key : ''))
       return text(`${made.length} element(s) pose(s) sur le ${where} :\n${made.map((m, i) => `- ${describe(m).split('\n')[0]}${keys[i] ? ` (cle ${keys[i]})` : ''}`).join('\n')}`)
     },
@@ -288,7 +288,7 @@ export function boardTools(st: BoardToolsState): ToolDef[] {
   const ids = (v: unknown) => (Array.isArray(v) ? v : []).map(int).filter((n): n is number => n !== null)
   const removed: ToolDef = {
     name: 'board_delete',
-    description: "Supprime des elements d'UN board du contexte v2 (sans `board` : l'accueil) par leur #id (board_read). Supprimer une colonne supprime ses cartes ; supprimer un sous-board met tout son contenu de cote. "
+    description: "Supprime des elements d'UN board du contexte (sans `board` : l'accueil) par leur #id (board_read). Supprimer une colonne supprime ses cartes ; supprimer un sous-board met tout son contenu de cote. "
       + "Les fleches attachees disparaissent avec. C'est recuperable 30 jours (board_restore avec les memes ids). Ne supprime que ce que l'utilisateur t'a demande de retirer, ou une carte que tu remplaces par une version corrigee : "
       + "jamais pour « faire le menage » de toi-meme. 50 elements au plus par appel.",
     inputSchema: {
@@ -308,14 +308,14 @@ export function boardTools(st: BoardToolsState): ToolDef[] {
       try { b = await st.api.delete(boardArg, list) } catch (e) { return text(`Rien n'a ete supprime : ${errOf(e)}`, true) }
       const meta = isObj(b.board) ? b.board : {}
       const gone = parseItems(b)
-      st.ctx.event('info', `Contexte v2 : ${gone.length} element(s) supprime(s) de « ${str(meta.title, 80)} »`)
+      st.ctx.event('info', `Contexte : ${gone.length} element(s) supprime(s) de « ${str(meta.title, 80)} »`)
       const extra = gone.filter((g) => !list.includes(g.id)).length
       return text(`${gone.length} element(s) supprime(s) du board ${String(meta.id)} « ${str(meta.title, 80)} »${extra ? ` (dont ${extra} carte(s) de colonne)` : ''} :\n${gone.map((g) => `- ${describe(g).split('\n')[0]}${g.kind === 'note' ? ` ${g.text.replace(/\s+/g, ' ').slice(0, 80)}` : ''}`).join('\n')}\nRecuperable : board_restore avec ids [${gone.map((g) => g.id).join(', ')}].`)
     },
   }
   const restore: ToolDef = {
     name: 'board_restore',
-    description: "Remet des elements supprimes d'un board du contexte v2 (ids donnes par board_delete), par exemple apres une suppression par erreur ou si l'utilisateur change d'avis.",
+    description: "Remet des elements supprimes d'un board du contexte (ids donnes par board_delete), par exemple apres une suppression par erreur ou si l'utilisateur change d'avis.",
     inputSchema: {
       type: 'object',
       properties: { board: { type: 'number', description: "Id du board ; absent : l'accueil." }, ids: { type: 'array', items: { type: 'number' }, maxItems: MAX_ITEMS_PER_CALL } },
@@ -331,7 +331,7 @@ export function boardTools(st: BoardToolsState): ToolDef[] {
       try { b = await st.api.restore(boardArg, list) } catch (e) { return text(`Rien n'a ete remis : ${errOf(e)}`, true) }
       const meta = isObj(b.board) ? b.board : {}
       const back = parseItems(b)
-      st.ctx.event('info', `Contexte v2 : ${back.length} element(s) remis sur « ${str(meta.title, 80)} »`)
+      st.ctx.event('info', `Contexte : ${back.length} element(s) remis sur « ${str(meta.title, 80)} »`)
       return text(`${back.length} element(s) remis sur le board ${String(meta.id)} « ${str(meta.title, 80)} » :\n${back.map((g) => `- ${describe(g).split('\n')[0]}`).join('\n')}`)
     },
   }
@@ -347,12 +347,12 @@ export function boardListText(raw: Record<string, unknown>, max = 200, counts = 
   return lines.join('\n') + (boards.length > max ? `\n… et ${boards.length - max} autre(s) : board_search pour les retrouver.` : '')
 }
 
-/** Le bloc de contexte automatique du contexte v2 : l'arborescence (courte, sans les nombres d'elements : le bloc reste stable d'un tour a l'autre) et les regles d'usage. */
+/** Le bloc de contexte automatique du contexte du projet : l'arborescence (courte, sans les nombres d'elements : le bloc reste stable d'un tour a l'autre) et les regles d'usage. */
 export function boardContext(raw: Record<string, unknown> | null): string {
   if (!raw) return ''
   const boards = (Array.isArray(raw.boards) ? raw.boards : []).filter(isObj)
   const empty = boards.every((b) => !b.count)
-  return `CONTEXTE V2 (onglet « Contexte v2 » du site : les BOARDS, tableaux blancs ou l'utilisateur range ses idees, references et plans ; ${boards.length} board(s)${empty ? ', vides pour l\'instant' : ''}). Quand l'utilisateur dit « contexte v2 », c'est CECI, jamais les notes (contexte v1) : outils board_*.
+  return `CONTEXTE DU PROJET (onglet « Contexte » du site : les BOARDS, tableaux blancs ou l'utilisateur range ses idees, references et plans ; ${boards.length} board(s)${empty ? ', vides pour l\'instant' : ''}). Quand l'utilisateur dit « le contexte », c'est CECI : outils board_*.
 ${empty ? '' : `${boardListText(raw, 40, false)}\n`}- Quand l'utilisateur parle de ses boards, de ses idees ou de ce qu'il a « mis dans le contexte », lis-les : board_read (un board, ses images comprises), board_search (par mots). Lis seulement ce qui sert a ta decision.
 - Quand il te demande d'y noter, d'organiser ou d'illustrer quelque chose, pose des elements avec board_create (notes, colonnes, sous-boards, liens, images, fleches) ; lis le board d'abord pour ne rien dupliquer. Pour corriger une carte : pose la nouvelle, puis supprime l'ancienne avec board_delete.
 - board_delete seulement pour ce que l'utilisateur te demande de retirer (ou une carte que tu remplaces) ; c'est recuperable avec board_restore.

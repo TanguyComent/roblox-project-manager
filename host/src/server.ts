@@ -20,7 +20,7 @@ setInterval(() => sweepDrafts(db), 3600_000).unref()
 sweepGenerated(db) // images generees par IA depuis plus de 30 jours (la bibliotheque garde sa copie de celles qui y ont ete ajoutees)
 setInterval(() => sweepGenerated(db), 6 * 3600_000).unref()
 
-sweepBoards(db) // tableaux du contexte v2 : elements supprimes depuis plus de 30 jours, images inutilisees
+sweepBoards(db) // tableaux du contexte : elements supprimes depuis plus de 30 jours, images inutilisees
 setInterval(() => sweepBoards(db), 6 * 3600_000).unref()
 
 const hub = new WorkerHub(db)

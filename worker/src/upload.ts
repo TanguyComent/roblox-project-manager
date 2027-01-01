@@ -165,36 +165,7 @@ export function hostChatTitleApi(hostUrl: string, token: string, jobId: number, 
   }
 }
 
-/** Le contexte du projet (vault) : titres, recherche, lecture, ecriture, fin de tour. Le Host retrouve le projet par la tache (jobId). */
-export function hostVaultApi(hostUrl: string, token: string, jobId: number, fetchImpl: typeof fetch = fetch): import('./vault-tools.ts').VaultApi {
-  const get = (path: string, params: Record<string, string>) => {
-    const url = new URL(path, hostUrl)
-    url.searchParams.set('jobId', String(jobId))
-    for (const [k, v] of Object.entries(params)) if (v) url.searchParams.set(k, v)
-    return hostJson(url, token, { method: 'GET', timeoutMs: 30_000 }, fetchImpl)
-  }
-  const post = (path: string, body: Record<string, unknown>) => hostJson(new URL(path, hostUrl), token, { method: 'POST', body: { jobId, ...body }, timeoutMs: 30_000 }, fetchImpl)
-  return {
-    async index() {
-      const b = await get('/api/worker/vault', {})
-      return { index: typeof b.index === 'string' ? b.index : '', count: typeof b.count === 'number' ? b.count : 0, state: typeof b.state === 'string' ? b.state : '', pinned: typeof b.pinned === 'string' ? b.pinned.slice(0, 3400) : '' }
-    },
-    search: (q) => get('/api/worker/vault-search', { q: q.query ?? '', id: q.id === undefined ? '' : String(q.id) }),
-    write: (w) => post('/api/worker/vault-write', w),
-    touch: (t) => post('/api/worker/vault-touch', t),
-    progress: (items) => post('/api/worker/vault-progress', { items }),
-    attach: (a) => post('/api/worker/vault-attach', a),
-    async image(noteId, imageId) {
-      const url = new URL('/api/worker/vault-image', hostUrl)
-      url.searchParams.set('jobId', String(jobId)); url.searchParams.set('note', String(noteId)); url.searchParams.set('image', String(imageId))
-      const res = await fetchImpl(url, { headers: { Authorization: `Bearer ${token}` }, signal: AbortSignal.timeout(60_000) })
-      if (!res.ok) throw new Error(`refuse par le Host (${res.status})`)
-      return { data: Buffer.from(await res.arrayBuffer()), mime: res.headers.get('x-image-mime') ?? '' }
-    },
-  }
-}
-
-/** Le contexte v2 (boards) : arborescence, lecture, recherche, images, pose, suppression et restauration d'elements. Le Host retrouve le projet par la tache (jobId). */
+/** Le contexte du projet (boards) : arborescence, lecture, recherche, images, pose, suppression et restauration d'elements. Le Host retrouve le projet par la tache (jobId). */
 export function hostBoardApi(hostUrl: string, token: string, jobId: number, fetchImpl: typeof fetch = fetch): import('./board-tools.ts').BoardApi {
   const url = (path: string, params: Record<string, string> = {}) => {
     const u = new URL(path, hostUrl)

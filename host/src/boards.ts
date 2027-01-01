@@ -1,7 +1,7 @@
-// Contexte v2 d'un projet : des tableaux blancs (comme Milanote). Un tableau contient des ELEMENTS poses librement : notes en Markdown, sous-tableaux, colonnes, images,
+// Contexte d'un projet : des tableaux blancs (comme Milanote). Un tableau contient des ELEMENTS poses librement : notes en Markdown, sous-tableaux, colonnes, images,
 // liens, references vers un board range ailleurs, et fleches entre deux elements. Un sous-tableau est un element (kind = 'board') qui pointe vers un autre tableau : l'arborescence n'est ecrite nulle part ailleurs.
 //
-// Independant du contexte v1 (project_notes, vault.ts). Les IA des chats lisent les deux ; dans celui-ci elles lisent, posent des elements (jamais de dessin) et en
+// Les IA des chats lisent le contexte, y posent des elements (jamais de dessin) et en
 // suppriment (recuperable), sans rien modifier (voir createItems, searchBoards et worker/src/board-tools.ts).
 //
 // Suppression : un element supprime est seulement marque (deleted_at), pour que « Annuler » fonctionne meme sur un sous-tableau entier ; il est efface apres PURGE_MS.

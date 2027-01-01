@@ -17,6 +17,15 @@ const { ORIGIN, client, csrfOf, registerAndEnable } = await import('./helpers.ts
 
 const PNG = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==', 'base64')
 
+function tinyGlb(tag: string): Buffer {
+  const json = { asset: { version: '2.0', generator: tag }, meshes: [{ primitives: [{ attributes: { POSITION: 0 }, indices: 1 }] }], accessors: [{ count: 4, type: 'VEC3', componentType: 5126, min: [0, 0, 0], max: [1, 2, 3] }, { count: 6, type: 'SCALAR', componentType: 5123 }], materials: [{ name: 'm' }] }
+  const body = Buffer.from(JSON.stringify(json))
+  const chunk = Buffer.concat([body, Buffer.alloc((4 - (body.length % 4)) % 4, 0x20)])
+  const head = Buffer.alloc(12); head.write('glTF', 0, 'latin1'); head.writeUInt32LE(2, 4); head.writeUInt32LE(20 + chunk.length, 8)
+  const ch = Buffer.alloc(8); ch.writeUInt32LE(chunk.length, 0); ch.writeUInt32LE(0x4e4f534a, 4)
+  return Buffer.concat([head, ch, chunk])
+}
+
 async function setup() {
   const c = client()
   await registerAndEnable(c)
@@ -265,7 +274,7 @@ test('images : octets verifies, reservees au projet, effacees quand plus rien ne
   assert.equal(t.db.prepare('SELECT 1 FROM boards WHERE id IN (?, ?)').get(sub.board!, deep.board!), undefined, 'sous-tableaux effaces en profondeur')
 })
 
-test('pages et API : proprietaire seulement, jeton CSRF, donnees de page sures, contexte v1 intact', async () => {
+test('pages et API : proprietaire seulement, jeton CSRF, donnees de page sures, anciennes adresses du contexte', async () => {
   const t = await setup()
   const base = `/projects/${t.project.id}/boards`
   const made = await t.post(`${base}/${t.root.id}/create`, { kind: 'note', text: '</script><script>alert(1)</script>' })
@@ -289,13 +298,33 @@ test('pages et API : proprietaire seulement, jeton CSRF, donnees de page sures, 
   assert.equal((await t.c.call('GET', `/projects/${theirs.id}/boards`)).res.status, 404)
   assert.equal((await t.post(`/projects/${theirs.id}/boards/${root.id}/create`, { kind: 'note' })).status, 404)
   assert.equal((await t.post(`${base}/${root.id}/create`, { kind: 'note' })).status, 404, "tableau d'un autre projet")
-  // le contexte actuel reste en place
-  const v1 = await t.c.call('GET', `/projects/${t.project.id}/context`)
-  assert.equal(v1.res.status, 200)
-  assert.match(v1.text, /Contexte v2/)
+  // l'onglet s'appelle « Contexte » ; les anciennes adresses y menent
+  assert.match(page.text, new RegExp(`<a href="${base}" class="active" aria-current="page">Contexte</a>`))
+  assert.doesNotMatch(page.text, /Contexte v2/)
+  for (const old of ['context', 'context?note=3', 'context/graph']) {
+    const r = await t.c.call('GET', `/projects/${t.project.id}/${old}`)
+    assert.deepEqual([r.res.status, r.res.headers.get('location')], [302, base], old)
+  }
   // la suppression du projet emporte ses tableaux
   t.db.prepare('DELETE FROM projects WHERE id = ?').run(t.project.id)
   assert.equal(t.db.prepare('SELECT COUNT(*) AS n FROM boards WHERE project_id = ?').get(t.project.id)!.n, 0)
+})
+
+test('selecteur d images : images triees et rendus de modeles valides, par mots ; proprietaire seulement', async () => {
+  const t = await setup()
+  const { addImage } = await import('../src/library.ts')
+  const { addModel } = await import('../src/models.ts')
+  const img = addImage(t.db, t.userId, 'plan.png', PNG)
+  const picker = async (q: string, project = t.project.id) => (JSON.parse((await t.c.call('GET', `/projects/${project}/boards/picker.json?${q}`)).text) as { items: { source: string; id: string; title: string; url: string }[] }).items
+  assert.deepEqual(await picker('source=library'), [], 'image pas encore triee')
+  t.db.prepare("UPDATE library_images SET status = 'sorted', scope = 'decoration', title = 'Image plan' WHERE id = ?").run(img.id)
+  assert.deepEqual((await picker('source=library')).map((i) => [i.source, i.title, i.url]), [['library', 'Image plan', `/library/${img.id}/file`]])
+  assert.deepEqual(await picker('source=library&q=zzz'), [])
+  addModel(t.db, t.userId, { title: 'Gobelin', glb: tinyGlb('Gobelin'), thumb: PNG, source: 'ai', inLibrary: true })
+  assert.deepEqual((await picker('source=model&q=gobelin')).map((i) => i.title), ['Gobelin'])
+  assert.deepEqual(await picker('source=model&q=zzz'), [])
+  const other = await createUser(t.db, 'autre@example.com', 'correct horse battery')
+  assert.equal((await t.c.call('GET', `/projects/${t.mk(other.id, 'Prive').id}/boards/picker.json`)).res.status, 404)
 })
 
 test('Markdown des notes : listes imbriquees et cases a cocher, sans changer celui des chats', () => {

@@ -103,7 +103,7 @@ test('board_create : champs transmis, sources d images (atelier televersee), ref
     { kind: 'arrow', from: 'c', to: 7 },
   ] })
   assert.match(textOf(out), /^5 element\(s\) pose\(s\) sur le board 12 « Accueil » :\n- #100 colonne « A faire » \(cle c\)/)
-  assert.deepEqual(t.events, ['Contexte v2 : 5 element(s) pose(s) sur « Accueil »'])
+  assert.deepEqual(t.events, ['Contexte : 5 element(s) pose(s) sur « Accueil »'])
   // refus avant tout envoi au Host
   const u = setup()
   for (const [items, msg] of [
@@ -128,7 +128,7 @@ test('board_delete et board_restore : ids transmis, cartes de colonne signalees,
   assert.deepEqual(t.calls[0], { fn: 'delete', arg: { board: 12, ids: [3, 1] } })
   assert.match(out, /^4 element\(s\) supprime\(s\) du board 12 « Accueil » \(dont 2 carte\(s\) de colonne\) :\n- #1 note : A droite\n- #3 colonne « A faire »/)
   assert.match(out, /Recuperable : board_restore avec ids \[1, 3, 4, 5\]\.$/)
-  assert.deepEqual(t.events, ['Contexte v2 : 4 element(s) supprime(s) de « Accueil »'])
+  assert.deepEqual(t.events, ['Contexte : 4 element(s) supprime(s) de « Accueil »'])
   const back = textOf(await t.restore.run({ ids: [1] }, signal))
   assert.deepEqual(t.calls[1], { fn: 'restore', arg: { board: undefined, ids: [1] } })
   assert.match(back, /^1 element\(s\) remis sur le board 1 « Accueil » :\n- #1 note/)
@@ -142,9 +142,9 @@ test('board_delete et board_restore : ids transmis, cartes de colonne signalees,
 
 test('boardContext : arborescence stable (sans nombres) et regles ; accueil vide', () => {
   const ctx = boardContext({ boards: [{ id: 1, title: 'Accueil', icon: '', path: '', root: true, count: 3 }, { id: 12, title: 'Combat', icon: '', path: 'Mecaniques', count: 4 }] })
-  assert.match(ctx, /^CONTEXTE V2 .*2 board\(s\)\)\. Quand l'utilisateur dit « contexte v2 », c'est CECI.*board_\*\.\n- board 1 « Accueil » \(accueil\)\n- board 12 « Combat » \(dans Mecaniques\)\n- Quand/)
+  assert.match(ctx, /^CONTEXTE DU PROJET .*2 board\(s\)\)\. Quand l'utilisateur dit « le contexte », c'est CECI.*board_\*\.\n- board 1 « Accueil » \(accueil\)\n- board 12 « Combat » \(dans Mecaniques\)\n- Quand/)
   assert.match(ctx, /board_create/)
-  assert.match(boardContext({ boards: [{ id: 1, title: 'Accueil', root: true, count: 0 }] }), /vides pour l'instant\)\. Quand l'utilisateur dit « contexte v2 »[^\n]*\n- Quand/)
+  assert.match(boardContext({ boards: [{ id: 1, title: 'Accueil', root: true, count: 0 }] }), /vides pour l'instant\)\. Quand l'utilisateur dit « le contexte »[^\n]*\n- Quand/)
   assert.equal(boardContext(null), '')
 })
 
