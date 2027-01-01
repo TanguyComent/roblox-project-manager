@@ -6,7 +6,7 @@ import { join } from 'node:path'
 import { test } from 'node:test'
 import { cleanTitle, aiHandlers, DEFAULT_ALLOW, DEFAULT_DENY, TOOL_ALLOW, describeStreamEvent, parseClaudeOutput, parseTriage } from '../src/ai.ts'
 import { createGit } from '../src/git.ts'
-import type { JobContext } from '../src/jobs.ts'
+import { JobCancelled, type JobContext } from '../src/jobs.ts'
 import { ToolServer } from '../src/tools.ts'
 import type { BoardApi } from '../src/board-tools.ts'
 
@@ -631,6 +631,26 @@ test('mode : la demande est classee (premier message, ou chat executant) ; un de
   assert.equal(b.modeCheck, undefined)
   assert.equal(broken.calls().length, 1)
   assert.ok(ev.some((e) => /Classement de la demande impossible \(quota\)/.test(e)))
+})
+
+test('annulation pendant le choix du nom et le classement : la tache s arrete, sans erreur oubliee (qui arreterait tout le Worker)', async () => {
+  const lost: unknown[] = []
+  const onLost = (e: unknown) => { lost.push(e) }
+  process.on('unhandledRejection', onLost)
+  try {
+    const ac = new AbortController()
+    const slow = (_: string, c: Pick<JobContext, 'signal'>) => new Promise<never>((_res, rej) => { c.signal.addEventListener('abort', () => rej(new JobCancelled()), { once: true }) })
+    const { h, calls } = setup({ classify: slow, nameChat: slow })
+    const p = h['ai.chat']({
+      ...ctx(payload(null, { prompt: 'Je voudrais un donjon avec des piles d or un peu partout', nameChat: true, checkMode: true }, null), [], ac.signal),
+      event: (_level, text) => { if (/Choix du nom du chat/.test(text)) setTimeout(() => ac.abort(), 20) },
+      chatTitleApi: async (title) => ({ title, branch: 'ai/chat-1' }),
+    })
+    await rejects(p, /annulee/)
+    await new Promise((r) => setTimeout(r, 50))
+    assert.deepEqual(lost, [])
+    assert.equal(calls().length, 0, 'Claude n est pas lance')
+  } finally { process.off('unhandledRejection', onLost) }
 })
 
 test('mode : lecture du classement du petit modele', () => {

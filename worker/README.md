@@ -18,6 +18,9 @@ Node 24+ suffit (aucune installation de dependances necessaire pour l'executer).
 
 La page locale montre l'etat (connecte, Host injoignable, refuse…), le journal, permet d'arreter / demarrer, de rejumeler ou de supprimer le jumelage.
 
+**Journal** : aussi ecrit dans `worker/worker.log` (2 Mo, puis `worker.1.log` ; ignore par git). Si le Worker s'est arrete tout seul, la cause y est : `ERREUR FATALE` suivie de la
+pile d'appels. Aucune ligne `Worker arrete` : il a ete tue de l'exterieur. Une promesse rejetee que personne n'attend est notee `ERREUR OUBLIEE` et n'arrete pas le Worker (`src/log-file.ts`).
+
 ## Outils detectes
 
 Au demarrage (puis toutes les 10 min, ou via *Re-detecter*), le Worker cherche ce a quoi la machine a acces : **Claude Code, Codex (OpenAI), Gemini CLI, Blender, Sculta, Git, Roblox Studio**

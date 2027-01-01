@@ -491,6 +491,8 @@ export function aiHandlers(o: AiOptions): Record<string, JobHandler> {
           ? (o.classify ?? (async (m, c) => parseTriage(await ask(triagePrompt(m), c))))(prompt, ctx)
             .catch((e: unknown) => { if (e instanceof JobCancelled || ctx.signal.aborted) throw e; ctx.event('warn', `Classement de la demande impossible (${e instanceof Error ? e.message.slice(0, 160) : 'erreur'}) : le mode choisi est garde.`); return null })
           : Promise.resolve(null)
+        // une annulation pendant le choix du nom sort avant « await triage » : sans ceci, le rejet du classement n'est lu par personne et Node arrete tout le Worker
+        triage.catch(() => {})
 
         // 1 ter. premier message : l'IA nomme le chat (titre a gauche, et nom de la branche, qui n'est pas encore ouverte). Un echec garde le titre provisoire.
         if (field(ctx.payload, 'nameChat') === true && ctx.chatTitleApi) {

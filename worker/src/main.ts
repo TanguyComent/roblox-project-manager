@@ -5,6 +5,7 @@ import { hostname, platform, arch } from 'node:os'
 import { createAgent } from './agent.ts'
 import { createAutostart } from './autostart.ts'
 import { uiPort } from './config.ts'
+import { fileLog, installSafetyNet } from './log-file.ts'
 import { createUi } from './ui.ts'
 
 const VERSION = '0.2.0'
@@ -17,11 +18,13 @@ function openBrowser(url: string) {
   try { spawn(cmd, args, { stdio: 'ignore', detached: true, windowsHide: true }).on('error', () => {}).unref() } catch { /* pas de navigateur : l'adresse est affichee */ }
 }
 
+const toFile = fileLog()
 const agent = createAgent({
   version: VERSION,
   info: { hostname: hostname(), platform: platform(), arch: arch(), node: process.version },
-  echo: (line) => console.log(`[worker] ${line}`),
+  echo: (line) => { console.log(`[worker] ${line}`); toFile(line) },
 })
+installSafetyNet((m) => agent.log(m))
 
 let shuttingDown = false
 const quit = async () => {
@@ -44,6 +47,9 @@ server.on('error', (e: NodeJS.ErrnoException) => {
 })
 server.listen(port, '127.0.0.1', () => {
   console.log(`Interface du Worker : ${address}`)
+  agent.log(`Worker ${VERSION} demarre (processus ${process.pid}, Node ${process.version})`)
+  // absente du journal : le processus a ete tue de l'exterieur (ou la machine s'est eteinte)
+  process.on('exit', (code) => agent.log(`Worker arrete (code ${code})`))
   agent.start()
   void agent.rescan()
   void agent.cleanup()
