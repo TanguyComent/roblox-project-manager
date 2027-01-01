@@ -56,6 +56,7 @@ d'environnement (jamais en argument ni dans `.git/config`), limite a github.com,
 
 Lance le CLI **Claude Code** (`claude -p --output-format stream-json --verbose`, conversation reprise avec `--resume`, `--model` / `--effort` selon le chat) **dans l'atelier du chat** (`<espace>/_atelier/<chat>`,
 dossier stable : la conversation Claude y est rattachee) et renvoie la reponse, les commits et le diff. Pendant l'execution, chaque etape de Claude (pensee, outil, texte) est transmise en direct au Host.
+Des que l'IA travaille, le Worker annonce aussi sa conversation (message `session` du protocole) : si la reponse est coupee (arret, limite, panne), le message suivant la reprend.
 Il faut que `claude` soit installe et connecte sur cette machine (`npm install -g @anthropic-ai/claude-code`, puis `claude` une fois).
 
 **Modeles proposes sur le site** (`src/ai-models.ts`) : le Worker demande leur liste a Claude Code (`initialize` du mode stream-json) et a Codex (`model/list` de `codex app-server`), sans envoyer de message a un modele, au demarrage, puis toutes les heures

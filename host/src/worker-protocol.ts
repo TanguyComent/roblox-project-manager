@@ -8,12 +8,19 @@ export const PROTOCOL_VERSION = 1
 export const JOB_KINDS = ['echo', 'sleep', 'git.prepare', 'git.pull', 'git.push', 'git.status', 'git.cleanup', 'ai.chat', 'library.sort', 'library.find', 'sound.sort', 'sound.find', 'git.slot', 'place.build', 'ai.usage', 'codex.login', 'codex.forget', 'art.plan', 'art.render', 'art.review'] as const
 export type JobKind = (typeof JOB_KINDS)[number]
 
+/**
+ * Conversation d'une tache `ai.chat`, annoncee des que l'IA travaille (et de nouveau si la branche s'ouvre) : si la tache est coupee (arret, limite, panne),
+ * le message suivant la reprend, travail interrompu compris. `branch` : la branche de travail du chat est ouverte.
+ */
+export interface ChatSession { provider: 'claude' | 'codex'; sessionId: string; contextHash: string; contextSent: boolean; branch: boolean }
+
 // Worker -> Host
 export type WorkerMessage =
   | { type: 'hello'; token: string; protocol: number; version: string; info: Record<string, unknown>; capabilities?: Capability[] }
   | { type: 'capabilities'; capabilities: Capability[] }
   | { type: 'heartbeat'; busyJobId: number | null }
   | { type: 'event'; jobId: number; level: 'info' | 'warn' | 'error'; text: string; kind?: 'info' | 'thinking' | 'tool' | 'text' }
+  | ({ type: 'session'; jobId: number } & ChatSession)
   | { type: 'result'; jobId: number; ok: boolean; cancelled?: boolean; output?: unknown; error?: string }
 
 // Host -> Worker

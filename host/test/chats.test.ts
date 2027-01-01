@@ -8,7 +8,7 @@ import { saveConnection, updateUiTemplate } from '../src/github-connection.ts'
 import { config } from '../src/config.ts'
 import { createChat, createFolder, deleteChat, getChat, listChats, listFolders, listMessages, renameChat } from '../src/chats.ts'
 import { createProject } from '../src/projects.ts'
-import { createWorker, deleteWorker, getJob } from '../src/workers.ts'
+import { addJobEvent, createWorker, deleteWorker, getJob } from '../src/workers.ts'
 import { startWorker, type RunningWorker } from '../../worker/src/worker.ts'
 import { JobCancelled, type JobHandler } from '../../worker/src/jobs.ts'
 import { client, csrfOf, registerAndEnable } from './helpers.ts'
@@ -29,7 +29,7 @@ type Payload = {
   project: { slug: string; url: string; branch: string; base: string | null; open: boolean } | null
   atelier: { url: string; base: string | null } | null
   contextHash?: string | null; contextAge?: number
-  provider?: string; mode?: string; checkMode?: boolean; contextTokens?: number | null; relayNote?: string | null
+  provider?: string; mode?: string; checkMode?: boolean; contextTokens?: number | null; relayNote?: string | null; interrupted?: string | null
 }
 
 async function setup(repo: string | null = 'acme/jeu') {
@@ -45,13 +45,16 @@ async function setup(repo: string | null = 'acme/jeu') {
   const payloads: Payload[] = []
   let n = 0
   // Faux executeur d'IA : memorise ce que le Host demande et repond comme le vrai (voir worker/src/ai.ts).
-  const ai: JobHandler = async ({ payload, event, signal }) => {
+  // DEMARRE : la conversation est annoncee avant la fin, comme le fait le vrai Worker des que l'IA travaille (OUVRE : avec la branche).
+  const ai: JobHandler = async ({ payload, event, signal, session }) => {
     const p = payload as Payload
     payloads.push(p)
     event('info', 'Claude demarre…')
     event('info', 'Je dois <b>reflechir</b> au probleme', 'thinking')
     event('info', 'Lecture de a.txt', 'tool')
     event('info', 'Je commence par regarder.', 'text')
+    if (p.prompt.includes('DEMARRE')) session?.({ provider: p.provider as 'claude', sessionId: p.sessionId ?? 'cccccccc-bbbb-cccc-dddd-eeeeeeeeeeee', contextHash: 'abcdef0123456789', contextSent: p.sessionId === null, branch: p.prompt.includes('OUVRE') })
+    if (p.prompt.includes('PERDUE') && p.sessionId) throw new Error(`Claude s'est arrete avec le code 1 : No conversation found with session ID: ${p.sessionId}`)
     if (p.prompt.includes('BOOM')) throw new Error('Claude n\'est pas connecte.')
     if (p.prompt.includes('SLOW')) {
       await new Promise<void>((resolve, reject) => { const t = setTimeout(resolve, 30_000); signal.addEventListener('abort', () => { clearTimeout(t); reject(new JobCancelled()) }) })
@@ -941,5 +944,128 @@ test('relais : taille du contexte affichee ; au-dela du seuil la conversation es
     await t.send(chat.id, 'Encore')
     await t.settle(chat.id)
     assert.equal(t.payloads[3].relayNote, null)
+  } finally { await t.close() }
+})
+
+/** Un chat avec son Worker ; `stop` : envoie un message et l'arrete pendant la reponse. */
+async function interruptSetup(caps?: string[]) {
+  const t = await setup()
+  const w = t.addWorker('PC', caps)
+  await t.online(w.id)
+  const chat = createChat(t.c.db, t.project.id, 'Coupures')
+  const last = () => t.payloads[t.payloads.length - 1]
+  const get = () => getChat(t.c.db, t.project.id, chat.id)!
+  const say = async (prompt: string, body: Record<string, string> = {}) => { await t.post(`/${chat.id}/messages`, { prompt, ...body }); await t.settle(chat.id) }
+  const stop = async (prompt: string) => {
+    const n = t.payloads.length
+    await t.send(chat.id, prompt)
+    const jobId = listMessages(t.c.db, chat.id).at(-1)!.job_id!
+    await waitFor(() => t.payloads.length > n && t.c.db.prepare("SELECT 1 FROM job_events WHERE job_id = ? AND kind = 'text'").get(jobId) !== undefined, 'reponse commencee')
+    await t.post(`/${chat.id}/cancel`)
+    await t.settle(chat.id)
+    assert.equal(listMessages(t.c.db, chat.id).at(-1)!.status, 'cancelled')
+  }
+  return { ...t, w, chat, last, get, say, stop }
+}
+
+test('reponse arretee pendant le premier message : la conversation commencee est reprise (et la branche ouverte retenue)', async () => {
+  const t = await interruptSetup()
+  try {
+    await t.stop('Un donjon DEMARRE OUVRE SLOW')
+    assert.deepEqual([t.get().session_id, t.get().worker_id, t.get().branch_open], ['cccccccc-bbbb-cccc-dddd-eeeeeeeeeeee', t.w.id, true])
+    await t.say('Reprend')
+    assert.equal(t.last().sessionId, 'cccccccc-bbbb-cccc-dddd-eeeeeeeeeeee')
+    assert.equal(t.last().project!.open, true)
+    assert.match(t.last().interrupted!, /^Ta reponse precedente a ete coupee avant la fin \(arretee par l'utilisateur\)\./)
+    assert.doesNotMatch(t.last().interrupted!, /Un donjon/, 'deja dans la conversation : pas repete')
+    await t.say('Suite')
+    assert.equal(t.last().interrupted, null, 'une reponse terminee : plus rien a signaler')
+  } finally { await t.close() }
+})
+
+test('reponse coupee avant que l IA ait annonce sa conversation : la demande et ce qui a ete dit et fait sont racontes au message suivant', async () => {
+  const t = await interruptSetup()
+  try {
+    await t.say('Message 1')
+    await t.stop('Message 2 SLOW')
+    await t.say('Message 3 BOOM')
+    await t.say('Reprend')
+    const note = t.last().interrupted!
+    assert.ok(t.last().sessionId, 'la conversation du message 1 continue')
+    assert.match(note, /\[Utilisateur\]\nMessage 2 SLOW\n\n\[IA, reponse coupee avant la fin : arretee par l'utilisateur\]\n\(reflexion\) Je dois <b>reflechir<\/b> au probleme\n- Lecture de a\.txt\nJe commence par regarder\./)
+    assert.match(note, /Message 2[\s\S]*Message 3 BOOM[\s\S]*Claude n'est pas connecte/, 'dans l ordre, avec la cause')
+    assert.doesNotMatch(note, /Message 1|Reprend\b/, 'ni ce que la conversation contient deja, ni le message actuel')
+    await t.say('Suite')
+    assert.equal(t.last().interrupted, null)
+  } finally { await t.close() }
+})
+
+test('reponse coupee tres longue : les paroles de l IA passent avant ses actions, les repetitions sont comptees', async () => {
+  const t = await interruptSetup()
+  try {
+    await t.stop('Long SLOW')
+    const jobId = listMessages(t.c.db, t.chat.id).at(-1)!.job_id!
+    addJobEvent(t.c.db, jobId, 'info', 'Il reste la porte a poser.', 'text')
+    for (let i = 0; i < 3; i++) addJobEvent(t.c.db, jobId, 'info', 'Capture', 'tool')
+    for (let i = 0; i < 200; i++) addJobEvent(t.c.db, jobId, 'info', `Lecture de C:/Espace de travail/jeu/branches/ai+chat-1/src/fichier-${i}.ts`, 'tool')
+    await t.say('Reprend')
+    const note = t.last().interrupted!
+    assert.ok(note.length < 7000, String(note.length))
+    assert.match(note, /Je commence par regarder\.\nIl reste la porte a poser\.\n\[…\]\n- Lecture de src\/fichier-\d+\.ts/)
+    assert.match(note, /fichier-199\.ts/, 'la fin est gardee')
+    await t.stop('Court SLOW')
+    const next = listMessages(t.c.db, t.chat.id).at(-1)!.job_id!
+    for (let i = 0; i < 3; i++) addJobEvent(t.c.db, next, 'info', 'Capture', 'tool')
+    await t.say('Reprend')
+    assert.match(t.last().interrupted!, /- Capture \(x3\)/)
+  } finally { await t.close() }
+})
+
+test('coupure juste apres un relais : le compte rendu et la reponse coupee partent tous les deux', async () => {
+  const t = await interruptSetup()
+  try {
+    await t.say('Gros travail CTX=160000')
+    await t.stop('La suite SLOW')
+    await t.say('Reprend')
+    assert.deepEqual([t.last().sessionId, t.last().relayNote], [null, 'Resume du tour 1'])
+    assert.match(t.last().interrupted!, /La suite SLOW[\s\S]*Je commence par regarder/)
+    assert.doesNotMatch(t.last().interrupted!, /Gros travail/, 'deja dans le compte rendu')
+  } finally { await t.close() }
+})
+
+test('reponse coupee puis changement d IA : la nouvelle sait ce que l autre avait commence', async () => {
+  const t = await interruptSetup(['git', 'claude', 'codex'])
+  try {
+    await t.say('Message 1')
+    await t.stop('Message 2 DEMARRE SLOW')
+    await t.say('Termine', { provider: 'codex' })
+    assert.deepEqual([t.last().provider, t.last().sessionId, t.last().interrupted], ['codex', null, null])
+    assert.match(t.last().relayNote!, /Claude -> Astra[\s\S]*Message 1[\s\S]*Reponse 1[\s\S]*Message 2[\s\S]*reponse coupee[\s\S]*Je commence par regarder/)
+  } finally { await t.close() }
+})
+
+test('conversation effacee par le CLI : le message suivant repart des derniers echanges au lieu d echouer sans fin', async () => {
+  const t = await interruptSetup()
+  try {
+    await t.say('Message 1')
+    await t.say('PERDUE')
+    assert.equal(t.get().session_id, null)
+    await t.say('Et maintenant')
+    assert.equal(t.last().sessionId, null)
+    assert.match(t.last().relayNote!, /n'est plus disponible[\s\S]*Message 1[\s\S]*Reponse 1[\s\S]*PERDUE/)
+  } finally { await t.close() }
+})
+
+test('choix du mode apres une coupure : la demande relancee n est pas prise pour un tour passe', async () => {
+  const t = await interruptSetup()
+  try {
+    await t.stop('Message 1 SLOW')
+    await t.say('Un systeme COMPLEXE')
+    const question = listMessages(t.c.db, t.chat.id).at(-1)!
+    await t.post(`/${t.chat.id}/mode-choice`, { message: String(question.id), mode: 'orchestrateur' })
+    await t.settle(t.chat.id)
+    assert.equal(t.last().prompt, 'Un systeme COMPLEXE')
+    assert.match(t.last().interrupted!, /Message 1 SLOW/)
+    assert.doesNotMatch(t.last().interrupted!, /COMPLEXE/)
   } finally { await t.close() }
 })

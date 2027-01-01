@@ -3,7 +3,8 @@
 import { accountsOfPayload } from './ai-accounts.ts'
 import type { Db } from './db.ts'
 import { slugify } from './projects.ts'
-import { getJob, type EventKind, type JobEvent, type JobStatus, latestModels } from './workers.ts'
+import type { ChatSession } from './worker-protocol.ts'
+import { getJob, jobSession, type EventKind, type JobEvent, type JobStatus, latestModels, listJobEvents, parseSession } from './workers.ts'
 
 /** Etat d'un chat dans la liste : reponse en cours, en attente d'un Worker, reponse non lue, echec non lu, ou rien a signaler. */
 export type ChatState = 'running' | 'queued' | 'unread' | 'error' | 'idle'
@@ -268,27 +269,110 @@ export function setChatPrefs(db: Db, chatId: number, provider: Provider, model: 
   db.prepare('UPDATE chats SET provider = ?, model = ?, effort = ? WHERE id = ?').run(provider, model || null, effort || null, chatId)
 }
 
+// --- ce que l'IA doit savoir des tours precedents quand sa conversation ne les contient pas -------------------------------------------------
+const MAX_NOTE = 12_000 // le Worker accepte 16 000 caracteres (MAX_NOTE de worker/src/ai.ts)
+const clip = (s: string, n: number) => (s.length > n ? `${s.slice(0, n - 1)}…` : s)
+
+/** Un message de l'utilisateur et sa reponse. `cut` : elle a ete coupee (pourquoi) ; `session` : la conversation ou elle a commence, null si l'IA n'a pas demarre. */
+interface PastTurn { user: string; reply: string; cut: string | null; asked: boolean; jobId: number | null; session: string | null }
+
+/** Derniers tours d'un chat, du plus recent au plus ancien ; `before` : identifiant du message relance (il n'est pas un tour passe). */
+function pastTurns(db: Db, chatId: number, before: number | null): PastTurn[] {
+  const rows = db.prepare(`SELECT m.role, m.content, m.status, m.job_id, m.details_json, j.session_json FROM chat_messages m LEFT JOIN jobs j ON j.id = m.job_id
+    WHERE m.chat_id = ? AND m.id < ? ORDER BY m.id DESC LIMIT 40`).all(chatId, before ?? Number.MAX_SAFE_INTEGER) as unknown as
+    { role: 'user' | 'assistant'; content: string; status: ChatMessage['status']; job_id: number | null; details_json: string | null; session_json: string | null }[]
+  const turns: PastTurn[] = []
+  for (let i = 0; i + 1 < rows.length; i++) {
+    const [r, u] = [rows[i], rows[i + 1]]
+    if (r.role !== 'assistant' || u.role !== 'user') continue
+    const cut = r.status === 'cancelled' ? "arretee par l'utilisateur" : r.status === 'failed' ? clip(r.content.replace(/\s+/g, ' ').trim(), 300) : null
+    turns.push({ user: u.content, reply: r.content, cut, asked: !!r.details_json?.startsWith('{"modeCheck"'), jobId: r.job_id, session: parseSession(r.session_json)?.sessionId ?? null })
+    i++
+  }
+  return turns
+}
+
 /**
- * De quoi reprendre un chat dont l'utilisateur vient de changer l'IA (ou le compte Codex) : la nouvelle ne voit pas la conversation de l'autre, on lui en donne les derniers
- * echanges. `prompt` : la demande en cours, deja envoyee a part.
+ * Ce que l'IA a dit, pense et fait pendant une reponse coupee. Trop long : la fin est gardee, et ses paroles passent avant ses actions (des dizaines de captures
+ * ou de lectures les feraient disparaitre).
  */
-export function handoverNote(db: Db, chat: Chat, prompt: string): string {
-  const rows = db.prepare(`SELECT role, content FROM chat_messages WHERE chat_id = ? AND status = 'done' AND (details_json IS NULL OR details_json NOT LIKE '{"modeCheck"%') ORDER BY id DESC LIMIT 40`)
-    .all(chat.id) as unknown as { role: 'user' | 'assistant'; content: string }[]
-  if (rows[0]?.role === 'user' && rows[0].content === prompt) rows.shift()
-  const change = chat.session_provider === chat.provider ? `de compte ${providerInfo(chat.provider).label}` : `d'IA (${providerInfo(chat.session_provider).label} -> ${providerInfo(chat.provider).label})`
-  const head = `L'utilisateur vient de changer ${change} : tu reprends ce chat. Derniers echanges, du plus ancien au plus recent (les fichiers deja produits sont dans l'atelier et sur la branche) :`
+function activityText(db: Db, jobId: number | null, max: number): string {
+  const lines: { text: string; said: boolean; times: number; kept: boolean }[] = []
+  for (const e of jobId === null ? [] : listJobEvents(db, jobId)) {
+    if (e.kind === 'info') continue
+    const text = e.kind === 'text' ? clip(e.text, 2000) : e.kind === 'thinking' ? `(reflexion) ${clip(e.text, 600)}`
+      : `- ${clip(e.text.replace(/(?:[A-Za-z]:)?\/.*?\/branches\/[^/]+\//, ''), 200)}` // chemins depuis la racine de la branche
+    const prev = lines.at(-1)
+    if (prev?.text === text) prev.times++
+    else lines.push({ text, said: e.kind !== 'tool', times: 1, kept: false })
+  }
+  const full = (l: (typeof lines)[number]) => (l.times > 1 ? `${l.text} (x${l.times})` : l.text)
+  let left = max
+  for (const [said, reserve] of [[true, max * 0.3], [false, 0]] as const) {
+    for (const l of lines.filter((x) => x.said === said).reverse()) {
+      const size = full(l).length + 7 // la ligne, et un eventuel « […] » avant elle
+      if (left - size < reserve) break
+      left -= size
+      l.kept = true
+    }
+  }
+  return lines.flatMap((l, i) => (l.kept ? [full(l)] : i === 0 || lines[i - 1].kept ? ['[…]'] : [])).join('\n')
+}
+
+/** Ecrit des tours (recus du plus recent au plus ancien) dans l'ordre chronologique, sans depasser `max` caracteres : les plus anciens sont omis. */
+function turnsText(db: Db, turns: PastTurn[], max: number): string {
   const parts: string[] = []
-  let left = MAX_RELAY - head.length
-  for (const r of rows) {
-    const text = r.content.length > 1500 ? `${r.content.slice(0, 1500)}…` : r.content
-    const part = `\n\n[${r.role === 'user' ? 'Utilisateur' : 'IA'}]\n${text}`
+  let left = max
+  for (const t of turns) {
+    const part = t.asked ? `\n\n[Utilisateur]\n${clip(t.user, 4000)}\n\n[IA]\n(demande jamais lancee : la question sur le mode est restee sans reponse)`
+      : t.cut === null ? `\n\n[Utilisateur]\n${clip(t.user, 1500)}\n\n[IA]\n${clip(t.reply, 1500)}`
+        : `\n\n[Utilisateur]\n${clip(t.user, 4000)}\n\n[IA, reponse coupee avant la fin : ${t.cut}]\n${activityText(db, t.jobId, 5000) || "(rien : l'IA n'avait pas commence)"}`
     if (part.length > left) break
     left -= part.length
     parts.unshift(part)
   }
-  return parts.length ? head + parts.join('') : ''
+  return parts.join('')
 }
+
+const ALREADY_DONE = "Le travail deja fait est conserve (atelier, branche, commits, modeles...) : ne le refais pas ; verifie seulement ou en etait l'action en cours au moment de la coupure. Le message actuel prime : s'il demande de reprendre, continue la ou la reponse s'est arretee ; s'il corrige ou remplace la demande, suis-le."
+
+/**
+ * De quoi reprendre un chat quand la conversation de l'IA n'est pas disponible : l'utilisateur vient de changer l'IA (ou le compte Codex), ou elle est perdue (Worker supprime,
+ * conversation effacee). Les derniers echanges, reponses coupees comprises. `before` : voir pastTurns.
+ */
+export function handoverNote(db: Db, chat: Chat, switched: boolean, before: number | null = null): string {
+  const turns = pastTurns(db, chat.id, before)
+  const why = !switched ? "La conversation precedente n'est plus disponible"
+    : `L'utilisateur vient de changer ${chat.session_provider === chat.provider ? `de compte ${providerInfo(chat.provider).label}` : `d'IA (${providerInfo(chat.session_provider).label} -> ${providerInfo(chat.provider).label})`}`
+  const head = `${why} : tu reprends ce chat. ${turns[0]?.cut ? `${ALREADY_DONE} ` : ''}Derniers echanges, du plus ancien au plus recent (les fichiers deja produits sont dans l'atelier et sur la branche) :`
+  const text = turnsText(db, turns, MAX_NOTE - head.length)
+  return text ? head + text : ''
+}
+
+/**
+ * Les reponses coupees (arret, limite, panne) depuis la derniere reponse terminee. Celles qui ont commence dans la conversation reprise (`sessionId`) y sont deja : l'IA est
+ * seulement prevenue de la coupure. Les autres (coupees avant que l'IA demarre, ou conversation perdue) sont racontees : la demande, et ce que l'IA avait dit et fait.
+ */
+export function interruptedNote(db: Db, chat: Chat, sessionId: string | null, before: number | null = null): string {
+  const missing: PastTurn[] = []
+  let inside: PastTurn | null = null
+  for (const t of pastTurns(db, chat.id, before)) {
+    if (sessionId !== null && t.session === sessionId) { inside = t.cut ? t : null; break } // elle contient aussi tout ce qui precede
+    if (t.cut === null && !t.asked) break
+    missing.push(t)
+  }
+  const notes: string[] = []
+  if (inside) notes.push(`Ta ${missing.length ? 'derniere reponse visible dans cette conversation' : 'reponse precedente'} a ete coupee avant la fin (${inside.cut}).`)
+  if (missing.length) {
+    const head = `${inside ? 'Puis ces' : 'Ces'} echanges n'ont pas abouti, et ne sont pas dans ta conversation (du plus ancien au plus recent) :`
+    notes.push(head + turnsText(db, missing, MAX_NOTE - 1500))
+  }
+  return notes.length ? [...notes, ALREADY_DONE].join('\n\n') : ''
+}
+
+/** Le chat a-t-il deja recu une vraie reponse ? (les questions de mode n'en sont pas) */
+export const hasAnswer = (db: Db, chatId: number) =>
+  !!db.prepare(`SELECT 1 FROM chat_messages WHERE chat_id = ? AND role = 'assistant' AND status = 'done' AND (details_json IS NULL OR details_json NOT LIKE '{"modeCheck"%')`).get(chatId)
 
 /** L'utilisateur a vu tout ce qui est termine dans ce chat : plus de point « non lu ». */
 export function markSeen(db: Db, chatId: number) {
@@ -424,6 +508,18 @@ function modeCheckOf(r: Record<string, unknown>): ChatDetails['modeCheck'] {
 export const modeCheckText = (c: NonNullable<ChatDetails['modeCheck']>) =>
   `Cette demande semble ${c.suggested === 'orchestrateur' ? 'GROSSE' : 'SIMPLE'} : le mode **${modeLabel(c.suggested)}** conviendrait mieux que **${modeLabel(c.chosen)}**.${c.reason ? `\n\nPourquoi : ${c.reason}` : ''}\n\nRien n'a encore ete lance : choisis le mode pour cette demande.`
 
+/** Retient la conversation de l'IA : elle et le dossier de travail vivent sur CE Worker, les messages suivants y retournent. */
+function saveConversation(db: Db, chatId: number, v: Omit<ChatSession, 'sessionId'> & { sessionId: string | null; account: number | null; workerId: number | null }) {
+  // L'IA du chat a change : la conversation de l'ancienne (et sa taille) est abandonnee. Tant que la nouvelle n'a pas travaille, on peut y revenir.
+  // Une session Codex est rangee avec son compte : meme chose quand le compte change. Une conversation Claude se reprend avec n'importe quel compte.
+  db.prepare("UPDATE chats SET session_id = NULL, context_tokens = NULL WHERE id = ? AND (session_provider != ? OR (session_provider = 'codex' AND session_account IS NOT ?))").run(chatId, v.provider, v.account)
+  db.prepare('UPDATE chats SET session_provider = ?, session_account = ? WHERE id = ?').run(v.provider, v.account, chatId)
+  // contextHash / contextSent : le Worker dit quel contexte il a envoye a la conversation (pour ne le renvoyer que s'il change)
+  const hash = /^[0-9a-f]{8,64}$/.test(v.contextHash) ? v.contextHash : null
+  db.prepare('UPDATE chats SET session_id = COALESCE(?, session_id), worker_id = COALESCE(?, worker_id), updated_at = ?, branch_open = CASE WHEN ? THEN 1 ELSE branch_open END, context_hash = COALESCE(?, context_hash), context_age = CASE WHEN ? THEN 0 ELSE context_age + 1 END WHERE id = ?')
+    .run(v.sessionId, v.workerId, Date.now(), v.branch ? 1 : 0, hash, v.contextSent ? 1 : 0, chatId)
+}
+
 /**
  * Reporte dans le chat l'issue des taches terminees (reponse, echec ou annulation). Appelee a chaque affichage : fonctionne aussi pour une tache
  * terminee pendant que personne ne regardait, ou apres un redemarrage du Host.
@@ -446,15 +542,10 @@ export function syncChat(db: Db, userId: number, chatId: number) {
       const provider = providerOf(r)
       const account = accountsOfPayload(job.payload)[provider]
       db.prepare("UPDATE chat_messages SET status = 'done', content = ?, details_json = ? WHERE id = ?").run(text || '(reponse vide)', JSON.stringify({ ...pick(r), ...(account ? { account: account.label } : {}) }).slice(0, 60_000), m.id)
-      // La conversation Claude et le dossier de travail vivent sur CE Worker : les messages suivants y retournent.
-      // contextHash / contextSent : le Worker dit quel contexte il a envoye a la conversation Claude (pour ne le renvoyer que s'il change)
-      const hash = typeof r.contextHash === 'string' && /^[0-9a-f]{8,64}$/.test(r.contextHash) ? r.contextHash : null
-      // L'IA du chat a change : la conversation de l'ancienne (et sa taille) est abandonnee. Tant que la nouvelle n'a pas repondu, on peut y revenir.
-      // Une session Codex est rangee avec son compte : meme chose quand le compte change. Une conversation Claude se reprend avec n'importe quel compte.
-      db.prepare("UPDATE chats SET session_id = NULL, context_tokens = NULL WHERE id = ? AND (session_provider != ? OR (session_provider = 'codex' AND session_account IS NOT ?))").run(chatId, provider, account?.id ?? null)
-      db.prepare('UPDATE chats SET session_provider = ?, session_account = ? WHERE id = ?').run(provider, account?.id ?? null, chatId)
-      db.prepare('UPDATE chats SET session_id = COALESCE(?, session_id), worker_id = COALESCE(?, worker_id), updated_at = ?, branch_open = CASE WHEN ? THEN 1 ELSE branch_open END, context_hash = COALESCE(?, context_hash), context_age = CASE WHEN ? THEN 0 ELSE context_age + 1 END WHERE id = ?')
-        .run(typeof r.sessionId === 'string' ? r.sessionId : null, job.worker_id, Date.now(), typeof r.branch === 'string' && r.branch ? 1 : 0, hash, r.contextSent === false ? 0 : 1, chatId)
+      saveConversation(db, chatId, {
+        provider, account: account?.id ?? null, workerId: job.worker_id, sessionId: typeof r.sessionId === 'string' ? r.sessionId : null,
+        branch: typeof r.branch === 'string' && !!r.branch, contextHash: typeof r.contextHash === 'string' ? r.contextHash : '', contextSent: r.contextSent !== false,
+      })
       // relais : la conversation a ete resumee, la suivante repart de ce compte rendu ; sinon le compte rendu precedent a servi (il est oublie)
       const relay = typeof r.relay === 'string' ? r.relay.trim().slice(0, MAX_RELAY) : ''
       if (relay) db.prepare('UPDATE chats SET session_id = NULL, relay_note = ?, context_tokens = NULL, relay_count = relay_count + 1 WHERE id = ?').run(relay, chatId)
@@ -462,6 +553,15 @@ export function syncChat(db: Db, userId: number, chatId: number) {
     } else {
       db.prepare('UPDATE chat_messages SET status = ?, content = ? WHERE id = ?')
         .run(job.status === 'cancelled' ? 'cancelled' : 'failed', job.error ?? (job.status === 'cancelled' ? 'Annulee.' : 'La tache a echoue.'), m.id)
+      // La reponse est coupee, pas la conversation : celle que le Worker avait annoncee contient la demande et le travail deja fait, le message suivant la reprend.
+      const s = jobSession(db, job.id)
+      if (s) {
+        saveConversation(db, chatId, { ...s, account: accountsOfPayload(job.payload)[s.provider]?.id ?? null, workerId: job.worker_id })
+        db.prepare('UPDATE chats SET relay_note = NULL WHERE id = ?').run(chatId) // le compte rendu du relais est dans cette conversation
+      } else if (/No conversation found|no rollout found/i.test(job.error ?? '')) {
+        // le CLI a efface cette conversation : sans ceci, chaque message suivant echouerait de la meme facon
+        db.prepare('UPDATE chats SET session_id = NULL, context_tokens = NULL WHERE id = ?').run(chatId)
+      }
       db.prepare('UPDATE chats SET updated_at = ? WHERE id = ?').run(Date.now(), chatId)
     }
   }

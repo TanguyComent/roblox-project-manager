@@ -1,7 +1,7 @@
 // Workers (machines qui executent les taches), pools et taches. Tout est rattache a un utilisateur : jamais de partage entre comptes.
 import { randomToken, sha256 } from './crypto.ts'
 import type { Db } from './db.ts'
-import type { AiModel, Capability } from './worker-protocol.ts'
+import type { AiModel, Capability, ChatSession } from './worker-protocol.ts'
 
 export type JobStatus = 'queued' | 'running' | 'succeeded' | 'failed' | 'cancelled'
 
@@ -191,11 +191,13 @@ export const listJobs = (db: Db, userId: number, limit = 20) =>
 export const queuedJobs = (db: Db, userId?: number) =>
   (db.prepare(`${JOB_SELECT} WHERE j.status = 'queued' ${userId === undefined ? '' : 'AND j.user_id = ?'} ORDER BY j.id`).all(...(userId === undefined ? [] : [userId])) as unknown as JobRow[]).map(toJob)
 
+// contenu d'une tache : un message (20 000 caracteres) et les comptes rendus des tours precedents ; au-dela il serait coupe, donc illisible
+const MAX_PAYLOAD = 200_000
 export function insertJob(db: Db, userId: number, kind: string, payload: unknown, target: { workerId?: number | null; poolId?: number | null; requires?: string[] } = {}): number {
   const requires = (target.requires ?? []).filter((x) => /^[a-z0-9_-]{1,32}$/.test(x))
   const r = db.prepare(
     `INSERT INTO jobs (user_id, kind, payload_json, target_worker_id, target_pool_id, requires, status, created_at) VALUES (?, ?, ?, ?, ?, ?, 'queued', ?)`,
-  ).run(userId, kind, JSON.stringify(payload ?? {}).slice(0, 32_000), target.workerId ?? null, target.poolId ?? null, requires.length ? requires.join(',') : null, now())
+  ).run(userId, kind, JSON.stringify(payload ?? {}).slice(0, MAX_PAYLOAD), target.workerId ?? null, target.poolId ?? null, requires.length ? requires.join(',') : null, now())
   return Number(r.lastInsertRowid)
 }
 
@@ -211,6 +213,18 @@ export function finishJob(db: Db, jobId: number, status: Exclude<JobStatus, 'que
   db.prepare(`UPDATE jobs SET status = ?, result_json = ?, error = ?, finished_at = ? WHERE id = ? AND status IN ('queued', 'running')`)
     .run(status, json, error ? error.slice(0, 2000) : null, now(), jobId)
 }
+
+/** La conversation dans laquelle travaille une tache de chat (annoncee par le Worker) ; un contenu invalide est ignore. */
+export function setJobSession(db: Db, jobId: number, s: Partial<Record<keyof ChatSession, unknown>>) {
+  if ((s.provider !== 'claude' && s.provider !== 'codex') || typeof s.sessionId !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9-]{7,63}$/.test(s.sessionId)) return
+  const clean: ChatSession = {
+    provider: s.provider, sessionId: s.sessionId, contextHash: typeof s.contextHash === 'string' ? s.contextHash.slice(0, 64) : '', contextSent: s.contextSent !== false, branch: s.branch === true,
+  }
+  db.prepare("UPDATE jobs SET session_json = ? WHERE id = ? AND status = 'running'").run(JSON.stringify(clean), jobId)
+}
+export const parseSession = (json: string | null): ChatSession | null => { try { return json ? (JSON.parse(json) as ChatSession) : null } catch { return null } }
+export const jobSession = (db: Db, jobId: number) =>
+  parseSession((db.prepare('SELECT session_json FROM jobs WHERE id = ?').get(jobId) as { session_json: string | null } | undefined)?.session_json ?? null)
 
 export const runningJobOf = (db: Db, workerId: number) =>
   db.prepare(`SELECT id, user_id FROM jobs WHERE worker_id = ? AND status = 'running'`).get(workerId) as unknown as { id: number; user_id: number } | undefined

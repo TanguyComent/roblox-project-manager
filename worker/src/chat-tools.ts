@@ -20,6 +20,8 @@ export interface ChatToolsState {
   emulatorDir?: string
   /** Etat modifie par les outils : la branche de travail est-elle ouverte ? et d'ou part le travail de ce tour. */
   branchOpen: boolean
+  /** Appele quand l'IA ouvre la branche. */
+  onBranchOpen?: () => void
   startHead: string | null
   /** La copie en lecture seule existe-t-elle ? */
   referenceReady: boolean
@@ -99,6 +101,7 @@ export function chatTools(s: ChatToolsState): ToolDef[] {
         s.branchOpen = true
         s.referenceReady = true // (le clone principal existe maintenant)
         if (first) s.startHead = (await s.git.exec(slug, branch, ['rev-parse', 'HEAD'], s.ctx)).trim()
+        s.onBranchOpen?.()
         const paths = s.git.projectPaths(slug, branch)
         return text(`Branche de travail « ${branch} » ${prep.created ? 'creee' : 'ouverte'} : ${paths.worktree}\nModifie les fichiers du projet DANS ce dossier (chemins absolus). Les commits et le push sont faits automatiquement a la fin ; pour commiter toi-meme : git -C "${paths.worktree}" add -A puis git -C "${paths.worktree}" commit -m "...". Ne fais jamais de git push.${first ? `\n\n${BALANCING_GUIDE}` : ''}`)
       }

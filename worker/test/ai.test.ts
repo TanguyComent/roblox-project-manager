@@ -7,6 +7,7 @@ import { test } from 'node:test'
 import { cleanTitle, aiHandlers, DEFAULT_ALLOW, DEFAULT_DENY, TOOL_ALLOW, describeStreamEvent, parseClaudeOutput, parseTriage } from '../src/ai.ts'
 import { createGit } from '../src/git.ts'
 import { JobCancelled, type JobContext } from '../src/jobs.ts'
+import type { ChatSession } from '../src/protocol.ts'
 import { ToolServer } from '../src/tools.ts'
 import type { BoardApi } from '../src/board-tools.ts'
 
@@ -703,4 +704,74 @@ test('relais : taille du contexte mesuree (agent principal seul) ; au-dela du se
   const r = await run(off.h, payload(null, { prompt: 'Gros tour CTX=900000' }, null))
   assert.equal(r.relay, null)
   assert.equal(off.calls().length, 1)
+})
+
+test('reponse coupee : la conversation est deja annoncee au Host (et la branche ouverte) ; pas quand l IA n a pas travaille', async () => {
+  const sid = '11111111-2222-3333-4444-555555555555'
+  const go = (t: ReturnType<typeof setup>, p: unknown, seen: ChatSession[], signal = new AbortController().signal) => t.h['ai.chat']({ ...ctx(p, [], signal), session: (s) => { seen.push(s) } })
+
+  // limite atteinte en plein travail : la vraie cause est donnee, pas l'avertissement de stderr
+  const cut: ChatSession[] = []
+  await rejects(go(setup(), payload(remote(), { prompt: 'Travaille\n@@open\nCOUPE' }), cut), /5-hour limit/)
+  assert.deepEqual(cut.map((s) => [s.provider, s.sessionId, s.contextSent, s.branch]), [['claude', sid, true, false], ['claude', sid, true, true]], 'de nouveau quand la branche s ouvre')
+  assert.match(cut[0].contextHash, /^[0-9a-f]{16}$/)
+
+  // arret par l'utilisateur pendant le travail
+  const stopped: ChatSession[] = []
+  const ac = new AbortController()
+  const t = setup()
+  const p = go(t, payload(null, { prompt: 'Travaille BLOQUE' }, null), stopped, ac.signal)
+  setTimeout(() => ac.abort(), 1500)
+  await rejects(p, /annulee/)
+  assert.equal(stopped.length, 1)
+
+  // limite deja atteinte au depart : rien n'a ete fait, la conversation precedente ne doit pas etre remplacee
+  const none: ChatSession[] = []
+  await rejects(go(setup(), payload(null, { prompt: 'Travaille PLEIN' }, null), none), /5-hour limit/)
+  assert.deepEqual(none, [])
+})
+
+test('reponse coupee : le message suivant porte ce que le Host en dit, separe de la demande, meme quand la conversation reprend', async () => {
+  const t = setup()
+  await run(t.h, payload(null, { prompt: 'Reprend', interrupted: 'Ta reponse precedente a ete coupee.', sessionId: '11111111-2222-3333-4444-555555555555' }, null))
+  assert.match(t.calls()[0].prompt, /\[Reponse interrompue\]\nTa reponse precedente a ete coupee\.\n\n\[Message actuel de l'utilisateur\]\nReprend$/)
+  await run(t.h, payload(null, { prompt: 'Suite' }, null))
+  assert.doesNotMatch(t.calls()[1].prompt, /Reponse interrompue|Message actuel/)
+})
+
+test('reponse coupee apres un commit : le message suivant pousse la branche, meme sans nouvelle modification', async () => {
+  const bare = remote()
+  const t = setup()
+  const open = { open: true }
+  const onGithub = () => git(bare, 'for-each-ref', '--format=%(objectname)', 'refs/heads/ai/chat-1')
+  const local = () => git(t.g.projectPaths('jeu', 'ai/chat-1').worktree, 'rev-parse', 'HEAD')
+
+  await rejects(run(t.h, payload(bare, { prompt: 'Travaille\n@@open\n@@write branch b.txt deux\n@@commit\nCOUPE' })), /5-hour limit/)
+  assert.equal(onGithub(), '', 'coupee : commitee mais pas poussee')
+
+  // branche jamais poussee
+  const events: string[] = []
+  const r = await run(t.h, payload(bare, { prompt: 'Ou en es-tu ?' }, open), events)
+  assert.deepEqual([r.commits, r.pushed, r.pushError], [[], true, null])
+  assert.equal(onGithub(), local())
+  assert.ok(events.some((e) => /^1 commit\(s\) d'une reponse precedente/.test(e)))
+
+  // branche deja sur GitHub, mais en retard
+  await rejects(run(t.h, payload(bare, { prompt: 'Travaille\n@@write branch c.txt trois\n@@commit\nCOUPE' }, open)), /5-hour limit/)
+  assert.notEqual(onGithub(), local())
+  assert.equal((await run(t.h, payload(bare, { prompt: 'Et la ?' }, open))).pushed, true)
+  assert.equal(onGithub(), local())
+
+  // rien en attente : pas de push ; branche supprimee de GitHub : pas recreee
+  assert.equal((await run(t.h, payload(bare, { prompt: 'Merci' }, open))).pushed, false)
+  git(bare, 'update-ref', '-d', 'refs/heads/ai/chat-1')
+  assert.equal((await run(t.h, payload(bare, { prompt: 'Merci encore' }, open))).pushed, false)
+  assert.equal(onGithub(), '')
+})
+
+test('branche ouverte sans aucun commit : rien n est pousse', async () => {
+  const bare = remote()
+  const r = await run(setup().h, payload(bare, { prompt: 'Regarde\n@@open' }))
+  assert.deepEqual([r.branchOpened, r.pushed], [true, false])
+  assert.match(git(bare, 'branch', '--list'), /^\*?\s*main$/)
 })

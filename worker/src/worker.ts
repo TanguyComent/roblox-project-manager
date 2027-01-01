@@ -69,6 +69,7 @@ export function startWorker(opts: WorkerOptions): RunningWorker {
       const output = await handler({
         jobId, payload, signal: abort.signal,
         event: (level, text, kind) => send({ type: 'event', jobId, level, text: mask(text), ...(kind ? { kind } : {}) }),
+        session: (s) => send({ type: 'session', jobId, ...s }),
         uploadPreview: (dir, meta) => uploadPreview(opts.hostUrl, opts.token, jobId, dir, meta),
         downloadAttachment: (id) => downloadAttachment(opts.hostUrl, opts.token, id),
         downloadLibraryImage: (id) => downloadLibraryImage(opts.hostUrl, opts.token, id),

@@ -6,7 +6,7 @@ import { WebSocketServer, type WebSocket } from 'ws'
 import type { Db } from './db.ts'
 import { CLOSE, JOB_KINDS, PROTOCOL_VERSION, WORKER_WS_PATH, type HostMessage, type WorkerMessage } from './worker-protocol.ts'
 import {
-  addJobEvent, failOrphanedJobs, finishJob, findWorkerByToken, getJob, getWorker, insertJob, markJobRunning, queuedJobs, runningJobOf, sanitizeCapabilities, setWorkerCapabilities, setWorkerModels, touchWorker,
+  addJobEvent, failOrphanedJobs, finishJob, findWorkerByToken, getJob, getWorker, insertJob, markJobRunning, queuedJobs, runningJobOf, sanitizeCapabilities, setJobSession, setWorkerCapabilities, setWorkerModels, touchWorker,
   type Job,
 } from './workers.ts'
 
@@ -105,6 +105,10 @@ export class WorkerHub {
     }
     if (msg.type === 'event') {
       if (this.owns(conn, msg.jobId)) addJobEvent(this.db, msg.jobId, msg.level, msg.text, msg.kind)
+      return
+    }
+    if (msg.type === 'session') {
+      if (this.owns(conn, msg.jobId)) setJobSession(this.db, msg.jobId, msg)
       return
     }
     if (msg.type === 'result') {

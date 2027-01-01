@@ -83,6 +83,7 @@ export const TOOL_ALLOW = ['mcp__rpm__ui_preview', 'mcp__rpm__project', 'mcp__rp
 const MAX_PROMPT = 20_000
 const MAX_DIFF = 30_000
 const MAX_TEXT = 40_000
+const MAX_NOTE = 16_000 // comptes rendus ecrits par le Host (relais, changement d'IA, tours coupes)
 // Premier caractere alphanumerique : une valeur ne peut jamais etre prise pour une option du CLI (« --... »).
 const SESSION_ID = /^[A-Za-z0-9][A-Za-z0-9-]{7,63}$/
 const MODEL = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/
@@ -301,11 +302,15 @@ export function runClaude(cmd: string, args: string[], cwd: string, prompt: stri
       handleLine(pendingLine)
       // un plafond (tours, budget) atteint : le CLI reel sort avec le code 1 mais ecrit un resultat « error_max_* » ; ce n'est pas un echec (voir parseClaudeOutput)
       if (code === 0 || /"subtype":"error_max_(turns|budget_usd)"/.test(lastResult)) return resolve(lastResult || out)
-      // sinon, l'erreur la plus utile : le resultat final du CLI, et non le debut de son flux
-      if (lastResult && !err.trim()) { try { const j = JSON.parse(lastResult) as { result?: unknown; subtype?: unknown; errors?: unknown }; const m = typeof j.result === 'string' && j.result ? j.result : Array.isArray(j.errors) ? j.errors.join(' | ') : String(j.subtype ?? ''); if (m) return reject(new GitError(`Claude s'est arrete avec le code ${code} : ${m.slice(0, 600)}`)) } catch { /* illisible */ } }
-      // Claude ecrit parfois son erreur en JSON sur stdout : on la lit pour un message utile.
-      let detail = err.trim() || out.trim()
-      try { const j = JSON.parse(out.trim()) as { result?: unknown }; if (typeof j.result === 'string') detail = j.result } catch { /* texte brut */ }
+      // sinon, l'erreur la plus utile : le resultat final du CLI (limite atteinte, connexion...), avant stderr qui peut ne contenir qu'un avertissement
+      let said = ''
+      let subtype = ''
+      try {
+        const j = JSON.parse(lastResult || out.trim()) as { result?: unknown; subtype?: unknown; errors?: unknown }
+        said = typeof j.result === 'string' && j.result ? j.result : Array.isArray(j.errors) ? j.errors.join(' | ') : ''
+        subtype = typeof j.subtype === 'string' ? j.subtype : ''
+      } catch { /* pas de resultat, ou texte brut */ }
+      const detail = said || err.trim() || subtype || out.trim()
       const hint = account?.label && /401|authenticat|not logged in|expired|invalid.{0,20}(token|key)/i.test(detail) ? ` Compte « ${account.label} » : remplace son jeton sur la page Compte du site.` : ''
       reject(new GitError(`Claude s'est arrete avec le code ${code} : ${detail.slice(0, 600)}${hint}`))
     }))
@@ -416,6 +421,13 @@ const BRANCH_OK = (b: string) => /^[A-Za-z0-9][A-Za-z0-9._/-]{0,99}$/.test(b) &&
 
 const reserve = (dir: string) => { if (!existsSync(dir)) mkdirSync(dir, { recursive: true }) }
 
+/** Commits de la branche absents de GitHub (d'apres le dernier fetch). Branche supprimee de GitHub apres un push : 0, elle n'est pas recreee sans nouveau travail. */
+async function unpushedCommits(git: (args: string[]) => Promise<string>, branch: string): Promise<number> {
+  const [upstream, track = ''] = (await git(['for-each-ref', '--format=%(upstream)%09%(upstream:track)', `refs/heads/${branch}`])).trim().split('\t')
+  if (upstream && track === '[gone]') return 0
+  return Number((await git(['rev-list', '--count', 'HEAD', '--not', ...(upstream ? [upstream] : ['--remotes=origin'])])).trim()) || 0
+}
+
 export function aiHandlers(o: AiOptions): Record<string, JobHandler> {
   const claude = o.claude ?? { cmd: 'claude', args: [] }
   const toolServer = o.toolServer ?? new ToolServer()
@@ -438,7 +450,10 @@ export function aiHandlers(o: AiOptions): Record<string, JobHandler> {
       const checkMode = field(ctx.payload, 'checkMode') === true
       const prevTokens = field(ctx.payload, 'contextTokens')
       const relayNoteRaw = field(ctx.payload, 'relayNote')
-      const relayNote = typeof relayNoteRaw === 'string' ? relayNoteRaw.slice(0, 6000).trim() : ''
+      const relayNote = typeof relayNoteRaw === 'string' ? relayNoteRaw.slice(0, MAX_NOTE).trim() : ''
+      // ce qui a ete coupe depuis la derniere reponse terminee (ecrit par le Host, voir interruptedNote dans host/src/chats.ts)
+      const interruptedRaw = field(ctx.payload, 'interrupted')
+      const interrupted = typeof interruptedRaw === 'string' ? interruptedRaw.slice(0, MAX_NOTE).trim() : ''
       const relayAt = o.relayTokens ?? envNum('AI_RELAY_TOKENS', RELAY_TOKENS)
       const maxTurns = o.maxTurns ?? envNum('AI_MAX_TURNS', 0)
       const maxBudget = o.maxBudgetUsd ?? envNum('AI_MAX_BUDGET_USD', 0)
@@ -573,12 +588,22 @@ export function aiHandlers(o: AiOptions): Record<string, JobHandler> {
           const mcp = join(dir, 'mcp.json')
           writeFileSync(mcp, JSON.stringify({ mcpServers: { rpm: { type: 'http', url: session.url, headers: { Authorization: `Bearer ${session.token}` } } } }), { mode: 0o600 })
           if (provider === 'codex' && (maxTurns > 0 || maxBudget > 0)) ctx.event('warn', 'AI_MAX_TURNS et AI_MAX_BUDGET_USD ne s\'appliquent pas a Codex : cette reponse n\'a pas de plafond.')
+          // La conversation est annoncee au Host des que l'IA y travaille, pas seulement a la fin : un tour coupe (arret, limite, panne) reste ainsi dans la conversation
+          // que le message suivant reprend. Pas avant : une IA qui refuse de demarrer ne doit pas remplacer la conversation precedente.
+          let conversation = typeof sessionId === 'string' ? sessionId : null
+          let working = false
+          const announce = () => { if (working && conversation) ctx.session?.({ provider, sessionId: conversation, contextHash, contextSent, branch: state.branchOpen }) }
+          const follow = (id: unknown, works: boolean) => {
+            if (typeof id === 'string' && SESSION_ID.test(id)) conversation = id
+            if (works && !working) { working = true; announce() }
+          }
+          state.onBranchOpen = announce
           const codexTurn = async (text: string, resume: string | null): Promise<ClaudeResult> => {
             const r = await runCodex({
               cli: codexFound!.cli, cwd, prompt: text, model: model as string | null, effort: effort as string | null, resume, timeoutMs: o.timeoutMs ?? 0, account: codexAccount!,
               writable: paths ? [paths.worktree] : [], gitDirs: [cwd, ...(paths ? [paths.worktree, paths.repo] : [])],
               tools: { url: session.url, token: session.token, names: ourTools.map((t) => t.replace('mcp__rpm__', '')) },
-              onEvent: (obj) => { for (const s of describeCodexEvent(obj, (name, input) => toolSummary(name, input, cwd))) ctx.event('info', s.text, s.kind) },
+              onEvent: (obj) => { const j = obj as { type?: string; thread_id?: unknown }; follow(j.thread_id, !!j.type?.startsWith('item.')); for (const s of describeCodexEvent(obj, (name, input) => toolSummary(name, input, cwd))) ctx.event('info', s.text, s.kind) },
             }, ctx)
             return { text: r.text.slice(0, MAX_TEXT), sessionId: r.sessionId, costUsd: null, durationMs: r.durationMs, turns: null, contextTokens: r.contextTokens }
           }
@@ -597,6 +622,9 @@ export function aiHandlers(o: AiOptions): Record<string, JobHandler> {
             let lastText = ''
             let tokens: number | null = null
             const parsed = parseClaudeOutput(await runClaude(claude.cmd, args, cwd, text, ctx, o.timeoutMs ?? 0, (obj) => {
+              // « <synthetic> » : message ecrit par le CLI lui-meme (limite atteinte...), l'IA n'a pas travaille
+              const j = obj as { type?: string; session_id?: unknown; message?: { model?: unknown } }
+              follow(j.session_id, j.type === 'assistant' && j.message?.model !== '<synthetic>')
               tokens = contextTokensOf(obj) ?? tokens
               for (const s of describeStreamEvent(obj, cwd)) { ctx.event('info', s.text, s.kind); if (s.kind === 'text') lastText = s.text }
             }, claudeAccount!))
@@ -620,10 +648,13 @@ export function aiHandlers(o: AiOptions): Record<string, JobHandler> {
           contextSent = !sessionId || previousHash !== contextHash || typeof age !== 'number' || age >= CONTEXT_REFRESH
           // apres un relais : la conversation neuve repart du compte rendu laisse par la precedente
           const relayBlock = !sessionId && relayNote ? `[Relais de la conversation precedente]\n${relayNote}\n\n` : ''
+          const interruptedBlock = interrupted ? `[Reponse interrompue]\n${interrupted}\n\n` : ''
+          const notes = relayBlock + interruptedBlock
           // orchestrateur : ses sous-agents ne voient pas la conversation ; ils lisent les regles du chat dans l'atelier
           if (mode === 'orchestrateur') { mkdirSync(join(cwd, '_rpm'), { recursive: true }); writeFileSync(join(cwd, '_rpm', 'contexte.md'), subagentContext(contextText)) }
           if (relayBlock) ctx.event('info', 'Conversation neuve : elle repart du compte rendu de relais.')
-          result = await turn((contextSent ? contextText : '[Demande]\n') + relayBlock + attachmentsBlock(delivered) + prompt, sessionId as string | null)
+          if (interrupted) ctx.event('info', "L'IA est prevenue que la reponse precedente a ete coupee, et de ce qui etait deja fait.")
+          result = await turn((contextSent ? contextText : '[Demande]\n') + notes + attachmentsBlock(delivered) + (notes ? `[Message actuel de l'utilisateur]\n` : '') + prompt, sessionId as string | null)
           if (result.limit) result.text = `${result.text ? `${result.text}\n\n` : ''}⚠️ ${result.limit === 'turns' ? `Limite de ${maxTurns} tours atteinte` : `Plafond de ${maxBudget} $ atteint`} : je me suis arrete ici pour controler la consommation. Ecris « continue » pour poursuivre (le travail deja fait est conserve).`
           previews = await build(result.text)
           if (modelSync) models = await uploadModels(result.text, modelSync, ctx.event)
@@ -699,7 +730,10 @@ export function aiHandlers(o: AiOptions): Record<string, JobHandler> {
           diffStat = changed ? (await git(['diff', '--stat', range])).trim().slice(0, 4000) : ''
           diff = changed ? (await git(['diff', range])).slice(0, MAX_DIFF) : ''
           leftover = (await git(status)).split('\n').filter(Boolean).length
-          if (push && changed) {
+          // commits d'une reponse coupee (arret, limite, panne) : deja la au debut de ce tour, donc invisibles pour `changed`, mais jamais pousses
+          const waiting = push && !changed ? await unpushedCommits(git, branch) : 0
+          if (waiting) ctx.event('info', `${waiting} commit(s) d'une reponse precedente ne sont pas encore sur GitHub : envoi de la branche.`)
+          if (push && (changed || waiting)) {
             try { await o.git.handlers['git.push']({ ...ctx, payload: { project: slug, branch, token: field(ctx.payload, 'token') } }); pushed = true }
             catch (e) { if (e instanceof JobCancelled) throw e; pushError = e instanceof Error ? e.message.slice(0, 400) : String(e) }
           }

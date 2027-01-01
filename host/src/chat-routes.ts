@@ -8,7 +8,7 @@ import { chatAccountsHtml } from './ai-account-views.ts'
 import { MAX_PAGE_BYTES, MAX_PAGES_PER_MESSAGE, chatCostLabel, chatListHtml, chatMetaHtml, chatPage, chatPaneHtml, threadHtml } from './chat-views.ts'
 import { pageBlocks } from './markdown.ts'
 import {
-  DEFAULT_TITLE, MAX_PROMPT, allJobIds, activityByJob, addExchange, aiCatalog, createChatIn, createFolder, deleteChat, deleteFolder, choiceOk, getChat, handoverNote, providerInfo, providerOk, setAiDefault, getFolder, hasPendingReply, listChats, listFolders, searchChats, SEARCH_LIMIT,
+  DEFAULT_TITLE, MAX_PROMPT, allJobIds, activityByJob, addExchange, aiCatalog, createChatIn, createFolder, deleteChat, deleteFolder, choiceOk, getChat, handoverNote, hasAnswer, interruptedNote, providerInfo, providerOk, setAiDefault, getFolder, hasPendingReply, listChats, listFolders, searchChats, SEARCH_LIMIT,
   listMessages, markSeen, moveChat, nextMode, setAgentMode, pendingJobIds, renameChat, renameFolder, setChatPrefs, syncChat, titleFromFirstMessage, titleProblem, wantsAiTitle, type Chat, type Provider,
 } from './chats.ts'
 import {
@@ -292,9 +292,9 @@ export function chatRoutes(app: Hono<Env>, ctx: Ctx) {
 
   /**
    * Lance la reponse de l'IA a un message (tache `ai.chat`). `checkMode` : le Worker verifie d'abord que la demande correspond au mode (premier message,
-   * ou chat executant) ; si non, il s'arrete sans rien lancer et l'utilisateur choisit (voir /mode-choice).
+   * ou chat executant) ; si non, il s'arrete sans rien lancer et l'utilisateur choisit (voir /mode-choice). `replay` : le message relance, deja enregistre.
    */
-  const launch = (a: Auth, project: Project, chatId: number, prompt: string, files: Attachment[], checkMode: boolean) => {
+  const launch = (a: Auth, project: Project, chatId: number, prompt: string, files: Attachment[], checkMode: boolean, replay: number | null = null) => {
     const current = getChat(db, project.id, chatId)!
     // Le Worker qui detient le dossier et la conversation Claude est reutilise ; s'il n'existe plus, un autre prend le relais (nouvelle conversation, meme branche).
     // Une conversation appartient a une IA : si l'utilisateur en a change, l'autre demarre une conversation neuve avec les derniers echanges.
@@ -303,6 +303,9 @@ export function chatRoutes(app: Hono<Env>, ctx: Ctx) {
     const accounts = jobAccounts(db, a.user.id, current.id)
     const switched = !!current.session_id && (current.session_provider !== current.provider || (current.provider === 'codex' && current.session_account !== (account?.id ?? null)))
     const sessionId = current.worker_id && !switched ? current.session_id : null
+    // conversation indisponible (autre IA, Worker supprime...) : tous les derniers echanges ; sinon, ce qui a ete coupe depuis la derniere reponse
+    const lost = !sessionId && (switched || (!current.relay_note && hasAnswer(db, current.id)))
+    const interrupted = lost ? null : interruptedNote(db, current, sessionId, replay) || null
     // Un chat ne demande rien d'avance : pas de branche, pas de depot. Le Worker lui donne un ATELIER (dossier libre, copie du depot de maquette du compte GitHub
     // s'il y en a un, jamais pousse). Le projet (depot GitHub) est lu et sa branche ouverte A LA DEMANDE de l'IA, quand elle doit vraiment le modifier ;
     // `open` dit si elle l'a deja fait. Un projet sans depot : l'atelier seul.
@@ -313,7 +316,7 @@ export function chatRoutes(app: Hono<Env>, ctx: Ctx) {
     return hub.enqueue(a.user.id, 'ai.chat', {
       chatId: current.id, prompt, sessionId, nameChat: wantsAiTitle(db, current.id), contextHash: ctxState.context_hash, contextAge: ctxState.context_age, provider: current.provider, model: current.model, effort: current.effort, push: true,
       mode: current.agent_mode, checkMode, contextTokens: switched ? null : current.context_tokens, software3d: defaultSoftwareOf(db, a.user.id),
-      relayNote: sessionId ? null : switched ? handoverNote(db, current, prompt) || null : current.relay_note,
+      relayNote: sessionId ? null : lost ? handoverNote(db, current, switched, replay) || null : current.relay_note, interrupted,
       project: project.github_repo ? { slug: project.slug, url: `https://github.com/${project.github_repo}.git`, branch: current.branch, base: current.base_branch, open: current.branch_open } : null,
       attachments: all.map((x) => ({ id: x.id, name: x.name, kind: x.kind, mime: x.mime, size: x.size, sha256: x.sha256, current: ids.has(x.id), ...refOf(a.user.id, x) })),
       ...(accounts ? { accounts } : {}),
@@ -377,7 +380,7 @@ export function chatRoutes(app: Hono<Env>, ctx: Ctx) {
     const mode = nextMode(current, wanted)
     setAgentMode(db, current.id, mode)
     const files = attachmentsForMessages(db, [user.id]).get(user.id) ?? []
-    const jobId = launch(a, project, current.id, user.content, files, false)
+    const jobId = launch(a, project, current.id, user.content, files, false, user.id)
     db.prepare("UPDATE chat_messages SET status = 'pending', content = '', job_id = ?, details_json = NULL WHERE id = ?").run(jobId, last.id)
     db.prepare('UPDATE chats SET updated_at = ? WHERE id = ?').run(Date.now(), current.id)
     return c.json({ ok: true, mode })

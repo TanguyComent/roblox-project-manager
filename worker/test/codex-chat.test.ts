@@ -144,3 +144,13 @@ test('evenements : enveloppe du shell retiree, evenements inconnus ignores', () 
   assert.deepEqual(describeCodexEvent({ type: 'item.started', item: { type: 'collab_tool_call', tool: 'spawn_agent', prompt: 'x' } }, sum), [{ kind: 'tool', text: 'Agent' }])
   for (const x of [null, {}, { type: 'item.completed' }, { type: 'item.completed', item: { type: 'autre' } }, { type: 'turn.completed', usage: {} }]) assert.deepEqual(describeCodexEvent(x, sum), [])
 })
+
+test('Codex : le fil est annonce au Host des que l IA travaille, pas si elle refuse de demarrer', async () => {
+  const t = setup()
+  const seen: unknown[] = []
+  const session = (s: { provider: string; sessionId: string }) => { seen.push([s.provider, s.sessionId]) }
+  await assert.rejects(t.run({ prompt: 'PANNE' }, { session }))
+  assert.deepEqual(seen, [])
+  await t.run({ prompt: 'Bonjour' }, { session })
+  assert.deepEqual(seen, [['codex', '01a2a7c2-75e7-76d0-a0ca-674d44b17d20']])
+})

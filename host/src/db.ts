@@ -872,6 +872,10 @@ export const MIGRATIONS = [
      genre_l2 TEXT NOT NULL DEFAULT '',
      fetched_at INTEGER NOT NULL
    );`,
+
+  // 56 : conversation annoncee par le Worker pendant une tache de chat (ChatSession, voir worker-protocol.ts) : une reponse coupee (arret, limite, panne)
+  // n'a pas de resultat, c'est ce qui permet au message suivant de reprendre la bonne conversation.
+  `ALTER TABLE jobs ADD COLUMN session_json TEXT;`,
 ]
 
 export function openDb(file?: string): Db {

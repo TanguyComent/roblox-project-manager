@@ -8,6 +8,7 @@
 //   @@commit                     git add / git commit dans le dossier de la branche
 //   @@show <story> [root]        ajoute un bloc rpm-ui a la reponse
 //   @@tool <nom> <json>          appelle n'importe quel outil du Worker avec ces arguments
+// PLEIN : limite de l'abonnement des le depart ; COUPE : l'IA travaille (les consignes @@ sont executees) puis s'arrete sur cette limite ; BLOQUE : elle travaille puis ne finit jamais.
 // Mots-cles : CRASH, SLOW, GARBAGE, ERROR (comme avant), MODIFIE (contenu du fichier d'essai), CTX=<n> (taille du contexte de l'agent principal ;
 // un sous-agent, plus gros, est ignore). Un prompt « [Relais automatique] » recoit un compte rendu de relais.
 import { execFileSync } from 'node:child_process'
@@ -48,10 +49,20 @@ const git = (cwd, ...a) => execFileSync('git', ['-C', cwd, '-c', 'user.name=ia',
 const user = prompt.split('[Demande]\n').pop() ?? ''
 if (user.includes('CRASH')) { flush(); process.stderr.write('boom: pas connecte'); process.exit(3) }
 if (user.includes('SLOW')) await new Promise((r) => setTimeout(r, 60_000))
+// comme le vrai CLI : un message « <synthetic> », un resultat en erreur, et sur stderr un avertissement sans rapport
+const limitHit = () => {
+  const text = "You've hit your 5-hour limit"
+  flush()
+  process.stderr.write('⚠ Permission mode forced to default\n')
+  console.log(JSON.stringify({ type: 'assistant', message: { model: '<synthetic>', content: [{ type: 'text', text }] } }))
+  console.log(JSON.stringify({ type: 'result', subtype: 'success', is_error: true, result: text }))
+  process.exit(1)
+}
 if (user.includes('GARBAGE')) { flush(); console.log('pas du json'); process.exit(0) }
 if (user.includes('ERROR')) { flush(); console.log(JSON.stringify({ type: 'result', subtype: 'error_during_execution', is_error: true, result: 'Not logged in' })); process.exit(0) }
 
 emit({ type: 'system', subtype: 'init', session_id: flag('--resume') ?? '11111111-2222-3333-4444-555555555555' })
+if (user.includes('PLEIN')) limitHit()
 emit({ type: 'assistant', message: { content: [{ type: 'thinking', thinking: 'Je dois d abord lire le fichier.' }] } })
 emit({ type: 'assistant', message: { content: [{ type: 'tool_use', id: 't1', name: 'Read', input: { file_path: process.cwd() + '/a.txt' } }] } })
 emit({ type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: 't1', content: 'un' }] } })
@@ -102,6 +113,8 @@ for (const raw of user.split('\n')) {
   else if (cmd === 'tool') await call(parts[0], JSON.parse(parts.slice(1).join(' ')))
 }
 entry.dirs = dirs
+if (user.includes('COUPE')) limitHit()
+if (user.includes('BLOQUE')) { flush(); await new Promise((r) => setTimeout(r, 60_000)) }
 
 // Retour automatique : une story qui marche.
 let text = 'Fait : un fichier ajoute.'
